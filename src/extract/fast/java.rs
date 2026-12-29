@@ -2231,7 +2231,8 @@ impl Skim<'_> {
                     Some(brace) => src.get(def.start..brace).unwrap_or_default(),
                     None => engine::first_header(node_text),
                 };
-                let text = engine::tidy_brackets(&facts::normalize_space(raw));
+                let raw = engine::without_comments(raw);
+                let text = engine::tidy_brackets(&facts::normalize_space(&raw));
                 text.trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())
                     .trim_end_matches(" =")
                     .to_owned()

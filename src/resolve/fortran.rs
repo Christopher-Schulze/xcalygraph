@@ -15,6 +15,8 @@ pub(super) struct Fortran<'a> {
     modules: HashMap<&'a str, u32>,
     /// Files of the submodules per parent.
     submodules: HashMap<&'a str, Ids>,
+    /// The file and place of the procedures outside of modules and programs.
+    externals: HashMap<&'a str, smallvec::SmallVec<[(u32, usize); 1]>>,
 }
 
 #[derive(Default)]
@@ -164,7 +166,12 @@ impl<'a> Index<'a> {
                             let Some(symbol) = symbol else {
                                 continue;
                             };
-                            found.procedures.entry(second).or_default().push(Procedure {
+                            let same = found.procedures.entry(second).or_default();
+                            if third != "declared" && facts.symbols[symbol].parent.is_none() {
+                                let places = fortran.externals.entry(second).or_default();
+                                places.push((file, same.len()));
+                            }
+                            same.push(Procedure {
                                 symbol: self.base[file as usize] + symbol as u32,
                                 declared: third == "declared",
                                 arguments: list(fourth)
@@ -410,6 +417,13 @@ impl<'a> Fortran<'a> {
             .filter_map(|file| self.files.get(file)?.procedures.get(name))
             .flatten()
             .find(|procedure| !procedure.declared)
+            .or_else(|| {
+                // The interface of an external procedure is written out where it is called.
+                let [(file, place)] = self.externals.get(name)?.as_slice() else {
+                    return None;
+                };
+                self.files.get(file)?.procedures.get(name)?.get(*place)
+            })
             .or_else(|| found.first())
     }
 

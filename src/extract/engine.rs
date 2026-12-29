@@ -1822,6 +1822,8 @@ fn collect(
                         if !impls.iter().any(|(node, _, _)| node.id() == key) {
                             let owner = if path.ends_with(".rs") {
                                 impl_owner(text(target))
+                            } else if path.ends_with(".swift") {
+                                swift_type_path(target, source)
                             } else {
                                 type_name(text(target))
                             };
@@ -3505,7 +3507,12 @@ fn assemble(assembly: Assembly) -> Parsed {
         let owner = def
             .owner
             .clone()
-            .or_else(|| enclosing_impl.map(|(_, target, _)| target.clone()))
+            .or_else(|| {
+                enclosing_impl
+                    // A type written in a Swift extension has its members itself.
+                    .filter(|_| !parent_is_type || !path.ends_with(".swift"))
+                    .map(|(_, target, _)| target.clone())
+            })
             .or_else(|| {
                 parent
                     .filter(|&p| kind == SymKind::Method && symbols[p].kind().is_type())
@@ -3638,6 +3645,12 @@ fn assemble(assembly: Assembly) -> Parsed {
                 }
             } else if path.ends_with(".py") || path.ends_with(".pyi") {
                 compact_python_parameters(&written, &def.name, 160)
+            } else if [".ex", ".exs", ".erl", ".hrl"]
+                .iter()
+                .any(|ending| path.ends_with(ending))
+            {
+                let elixir = path.ends_with(".ex") || path.ends_with(".exs");
+                compact_patterns(&written, &def.name, 160, elixir)
             } else {
                 compact_parameters(&written, &def.name, 160)
             };
@@ -5088,7 +5101,8 @@ fn julia_arity(call: Node) -> u8 {
         match argument.kind() {
             // `f(xs...)` passes any number.
             "splat_expression" => return facts::NO_ARITY,
-            "named_argument" => {}
+            // `f(row for row in rows if row > 1)` passes one generator.
+            "named_argument" | "for_clause" | "if_clause" => {}
             other if other.contains("comment") => {}
             _ => count += 1,
         }
@@ -5111,6 +5125,11 @@ fn julia_arguments(arguments: Node, source: &[u8]) -> Vec<(u8, String)> {
     let mut walker = arguments.walk();
     for argument in arguments.named_children(&mut walker) {
         if argument.kind() == "named_argument" || argument.kind().contains("comment") {
+            continue;
+        }
+        if matches!(argument.kind(), "for_clause" | "if_clause") {
+            // What stands in front of `for` is part of the generator.
+            result.retain(|&(at, _)| usize::from(at) + 1 != position);
             continue;
         }
         if position < usize::from(facts::NO_ARITY)
@@ -5335,6 +5354,19 @@ fn typescript_callable_identity(node: Node, source: &[u8]) -> Option<String> {
         crate::domain::facts::TYPESCRIPT_CALLABLE_IDENTITY_PREFIX,
         signature
     ))
+}
+
+/// `Row.Cell` of the Swift type `Row<Int>.Cell`, whose names stand side by side; `name` is one of
+/// them.
+fn swift_type_path(name: Node, source: &[u8]) -> String {
+    let first = std::iter::successors(Some(name), Node::prev_named_sibling)
+        .last()
+        .unwrap_or(name);
+    let names: Vec<&str> = std::iter::successors(Some(first), Node::next_named_sibling)
+        .filter(|node| node.kind() == "type_identifier")
+        .map(|node| node.utf8_text(source).unwrap_or_default())
+        .collect();
+    names.join(".")
 }
 
 fn swift_definition_identity(node: Node, name: &str, source: &[u8]) -> Option<String> {
@@ -6436,6 +6468,11 @@ fn signature(node: Node, source: &[u8], kind: SymKind, path: &str) -> String {
         None if declares_without_body(path) => first_header(&raw),
         None => raw.split(['{', '\n']).next().unwrap_or_default(),
     };
+    let bare = [".java", ".cs", ".swift"]
+        .iter()
+        .any(|suffix| path.ends_with(suffix))
+        .then(|| without_comments(raw));
+    let raw = bare.as_deref().unwrap_or(raw);
     let text = normalized_header(raw, path.ends_with(".py") || path.ends_with(".pyi"));
     text.trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())
         .trim_end_matches(" =")
@@ -6543,6 +6580,38 @@ pub(in crate::extract) fn first_header(text: &str) -> &str {
         at += 1;
     }
     if depth == 0 { text } else { line() }
+}
+
+/// A header of Java or C# without its comments, whose commas would count as parameters.
+pub(in crate::extract) fn without_comments(header: &str) -> std::borrow::Cow<'_, str> {
+    if !header.contains("//") && !header.contains("/*") {
+        return header.into();
+    }
+    let bytes = header.as_bytes();
+    let mut kept = String::with_capacity(header.len());
+    let (mut from, mut at) = (0, 0);
+    while at < bytes.len() {
+        let length = match bytes[at] {
+            b'"' => {
+                at = quoted(bytes, at).map_or(bytes.len(), |end| end + 1);
+                continue;
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'/') => header[at..].find('\n'),
+            b'/' if bytes.get(at + 1) == Some(&b'*') => {
+                header[at..].find("*/").map(|close| close + 2)
+            }
+            _ => {
+                at += 1;
+                continue;
+            }
+        };
+        kept.push_str(&header[from..at]);
+        kept.push(' ');
+        at = length.map_or(bytes.len(), |length| at + length);
+        from = at;
+    }
+    kept.push_str(&header[from..]);
+    kept.into()
 }
 
 /// The end quote of the string that starts at `open`, on the same line.
@@ -6793,6 +6862,104 @@ fn signature_identity_with_exclusion(
 /// clipping. Shorter signatures stay as written.
 pub(in crate::extract) fn compact_parameters(signature: &str, name: &str, max: usize) -> String {
     compact_signature(signature, name, max, name_of_parameter)
+}
+
+/// Elixir and Erlang: `row` of `%{id: id} = row`, `opts \\ …` of a parameter with a default and `_`
+/// of a pattern without a name. Only `elixir` has defaults.
+pub(in crate::extract) fn compact_patterns(
+    signature: &str,
+    name: &str,
+    max: usize,
+    elixir: bool,
+) -> String {
+    if signature.chars().count() <= max {
+        return signature.to_owned();
+    }
+    // Behind the bracket of the declared name, a whole word: `'pay-all'(` of Erlang is quoted.
+    let open = signature.match_indices(name).find_map(|(start, _)| {
+        let whole = !signature[..start].ends_with(|ch: char| ch.is_alphanumeric() || ch == '_');
+        let rest = &signature[start + name.len()..];
+        let list = rest.strip_prefix('\'').unwrap_or(rest).strip_prefix('(')?;
+        whole.then(|| signature.len() - list.len())
+    });
+    let Some((open, (parameters, close))) =
+        open.and_then(|open| Some((open, pattern_names(&signature[open..], elixir)?)))
+    else {
+        return signature.to_owned();
+    };
+    format!(
+        "{}{}{}",
+        &signature[..open],
+        parameters.join(", "),
+        &signature[open + close..]
+    )
+}
+
+/// The short forms of the parameters in front of the `)` that ends `list`, and its place. Brackets,
+/// quotes and characters (`?(`, `?\\` of Elixir, `$,` of Erlang) hold no separator.
+fn pattern_names(list: &str, elixir: bool) -> Option<(Vec<String>, usize)> {
+    let bytes = list.as_bytes();
+    let is_word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80;
+    let is_name = |text: &&str| !text.is_empty() && text.bytes().all(is_word);
+    let mark = if elixir { b'?' } else { b'$' };
+    let mut found = Vec::new();
+    let (mut depth, mut start, mut at) = (0_usize, 0_usize, 0_usize);
+    let (mut equals, mut default): (Option<usize>, Option<usize>) = (None, None);
+    while let Some(&byte) = bytes.get(at) {
+        let doubled = bytes.get(at + 1) == Some(&byte);
+        match byte {
+            b'"' | b'\'' => {
+                at += 1;
+                while bytes.get(at).is_some_and(|&inside| inside != byte) {
+                    at += if bytes[at] == b'\\' { 2 } else { 1 };
+                }
+            }
+            // `valid?` is a name.
+            _ if byte == mark && at.checked_sub(1).is_none_or(|last| !is_word(bytes[last])) => {
+                at += if bytes.get(at + 1) == Some(&b'\\') {
+                    2
+                } else {
+                    1
+                };
+            }
+            b'<' if doubled => {
+                depth += 1;
+                at += 1;
+            }
+            b'>' if doubled && depth > 0 => {
+                depth -= 1;
+                at += 1;
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b',' | b')' if depth == 0 => {
+                let pattern = &list[start..default.unwrap_or(at)];
+                let sides = match equals {
+                    Some(equals) => [&list[start..equals], &pattern[equals + 1 - start..]],
+                    None => [pattern, ""],
+                };
+                let named = sides.map(str::trim).into_iter().find(is_name);
+                let value = if default.is_some() { " \\\\ …" } else { "" };
+                if !pattern.trim().is_empty() {
+                    found.push(format!("{}{value}", named.unwrap_or("_")));
+                }
+                if byte == b')' {
+                    return Some((found, at));
+                }
+                (start, equals, default) = (at + 1, None, None);
+            }
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'\\' if elixir && doubled && depth == 0 => {
+                default.get_or_insert(at);
+                at += 1;
+            }
+            b'=' if depth == 0 && default.is_none() => {
+                equals.get_or_insert(at);
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    None
 }
 
 /// Python stars belong to the call contract, even without an annotation.

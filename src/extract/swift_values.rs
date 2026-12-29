@@ -6,7 +6,10 @@ use super::constant_reads::Scopes;
 use super::engine::{Spans, type_name};
 use super::fast::lexer::{Lexer, Tok, Token};
 use super::token_text::TokenText;
-use crate::domain::facts::{self, Binding, Facts, FieldName, Fields, NO_ARITY, Ref, RefKind};
+use crate::domain::facts::{
+    self, Binding, Facts, FieldName, Fields, NO_ARITY, Ref, RefKind, SourceIdentity,
+    SourceIdentityKind,
+};
 use crate::domain::hash::{FastMap, FastSet};
 
 /// Methods of a collection that give their closure one element.
@@ -31,13 +34,20 @@ const EACH: &[&str] = &[
     "sort",
 ];
 
-struct Words<'t>(TokenText<'t>);
+/// More arguments than any overload needs to be told apart.
+const ARGUMENTS: u8 = 12;
+
+struct Words<'t> {
+    inner: TokenText<'t>,
+    /// The bracket that belongs to each one, by token; `u32::MAX` for none and for other tokens.
+    partners: Vec<u32>,
+}
 
 impl<'t> std::ops::Deref for Words<'t> {
     type Target = TokenText<'t>;
 
     fn deref(&self) -> &TokenText<'t> {
-        &self.0
+        &self.inner
     }
 }
 
@@ -46,13 +56,19 @@ struct Open {
     callee: Option<String>,
     argument: usize,
     subject: Option<String>,
+    /// The bracket holds the parameters of a declaration.
+    parameters: bool,
+    /// The place that tells the type of the elements of a list.
+    item: Option<String>,
+    /// The `extension` whose body this is.
+    extends: Option<Binding>,
 }
 
 pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     let tokens: Vec<Token> = Lexer::new_sw(source.as_bytes())
         .filter(|token| !matches!(token.kind, Tok::LineComment | Tok::BlockComment))
         .collect();
-    let words = Words(TokenText {
+    let words = Words::new(TokenText {
         text: source,
         tokens,
     });
@@ -67,18 +83,37 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
             reference.name = reference.name.trim_matches('`').into();
         }
     }
+    // `Cell` of the written type `Row.Cell` says whose it is.
+    for reference in &mut facts.refs {
+        if reference.kind == RefKind::Type
+            && reference.qualifier.is_none()
+            && let Ok(at) = words
+                .tokens
+                .binary_search_by_key(&reference.byte, |token| token.start)
+            && let Some(outer) = at.checked_sub(2).filter(|_| words.at(at - 1) == ".")
+        {
+            reference.qualifier = words.value_before(outer).map(Into::into);
+        }
+    }
     let scopes = Scopes::new(spans);
     let elements = words.elements();
     let mut bindings: Vec<Binding> = Vec::new();
     let mut members: Vec<Ref> = Vec::new();
     let mut open: Vec<Open> = Vec::new();
     let mut subject = None;
+    let mut extends = None;
+    let mut constraints = None;
     for at in 0..words.tokens.len() {
         match words.at(at) {
             "(" | "[" => open.push(Open {
                 callee: (words.at(at) == "(").then(|| words.callee(at)).flatten(),
                 argument: 0,
                 subject: None,
+                parameters: words.at(at) == "(" && words.takes_parameters(at),
+                item: (words.at(at) == "[")
+                    .then(|| words.items(at, &open))
+                    .flatten(),
+                extends: None,
             }),
             // `if a.load() {` opens a body, `rows.map() {` a closure.
             "{" => {
@@ -96,14 +131,28 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
                 } else if !words.opens_body(at) {
                     bindings.extend(words.closure_parameters(at, &scopes, &open));
                 }
+                let constraints = constraints.take().filter(|_| extends.is_some());
+                if let Some(start) = constraints {
+                    let body = words.closure(at);
+                    bindings.extend(words.constraints(start..at).map(|(name, written)| Binding {
+                        name: format!("{}{}", facts::SWIFT_WHERE, words.at(name)).into(),
+                        ..words.binding(&scopes, name, written, true, Some(body.clone()))
+                    }));
+                }
                 open.push(Open {
                     callee: None,
                     argument: 0,
                     subject: subject.take(),
+                    parameters: false,
+                    item: None,
+                    extends: extends.take().map(|extended| Binding {
+                        visibility: Some(words.closure(at)),
+                        ..extended
+                    }),
                 });
             }
             ")" | "]" | "}" => {
-                open.pop();
+                bindings.extend(open.pop().and_then(|open| open.extends));
             }
             "," => {
                 if let Some(call) = open.last_mut() {
@@ -114,7 +163,9 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
                 subject = words.path(at + 1).map(|(path, _)| path);
             }
             "let" | "var" if words.is_word(at + 1) && words.assigns(at + 2) => {
-                if let Some((type_name, declared)) = words.value(at + 3, &elements) {
+                let made = words.made(at + 3).map(|made| (made, true));
+                if let Some((type_name, declared)) = made.or_else(|| words.value(at + 3, &elements))
+                {
                     bindings.push(words.binding(&scopes, at + 1, type_name, declared, None));
                 }
             }
@@ -134,10 +185,38 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
             }
             // `_ body: (Int, Token) -> Void`
             ":" if at > 0 && words.is_word(at - 1) => {
-                if let Some(types) = words.closure_types(at + 1) {
-                    let types = format!("{}{types}", facts::CLOSURE_TYPES);
-                    bindings.push(words.binding(&scopes, at - 1, types, true, None));
+                // No label of a call or of a function type.
+                let declares = matches!(words.at(at.wrapping_sub(2)), "let" | "var")
+                    || open.last().is_some_and(|open| open.parameters);
+                let written = declares
+                    .then(|| {
+                        // `_ rows: [Row]`, `logger: Logger? = nil`
+                        words
+                            .closure_types(at + 1)
+                            .map(|types| format!("{}{types}", facts::CLOSURE_TYPES))
+                            .or_else(|| words.list_type(at + 1))
+                            .or_else(|| words.optional_type(at + 1))
+                    })
+                    .flatten();
+                if let Some(written) = written {
+                    bindings.push(words.binding(&scopes, at - 1, written, true, None));
                 }
+            }
+            "where" if extends.is_some() => constraints = Some(at),
+            "associatedtype" if words.is_word(at + 1) => {
+                let written = (words.at(at + 2) == ":").then(|| words.bounds(at + 3));
+                bindings.push(Binding {
+                    name: format!("{}{}", facts::SWIFT_ASSOCIATED, words.at(at + 1)).into(),
+                    ..words.binding(&scopes, at + 1, written.unwrap_or_default(), true, None)
+                });
+            }
+            "extension" => {
+                constraints = None;
+                // The next `{` opens its body.
+                extends = words.written_type(at + 1).map(|written| Binding {
+                    name: facts::SWIFT_EXTENSION.into(),
+                    ..words.binding(&scopes, at, type_name(written), true, None)
+                });
             }
             // `split: inout Split`, which no query captures.
             "inout" if at > 1 && words.at(at - 1) == ":" && words.is_word(at - 2) => {
@@ -151,24 +230,275 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
             _ => {}
         }
     }
+    bindings.extend(open.into_iter().filter_map(|open| open.extends));
     words.properties(&scopes, facts);
-    for binding in bindings {
-        let known = facts.bindings.iter().any(|known| {
-            known.name == binding.name
-                && known.line == binding.line
-                && known.scope == binding.scope
-                && known.visibility == binding.visibility
-        });
-        if !known {
-            facts.bindings.push(binding);
-        }
-    }
+    let place = |binding: &Binding| {
+        (
+            binding.name,
+            binding.line,
+            binding.scope,
+            binding.visibility.clone(),
+        )
+    };
+    let mut known: FastSet<_> = facts.bindings.iter().map(place).collect();
+    bindings.retain(|binding| known.insert(place(binding)));
+    facts.bindings.extend(bindings);
+    // The resolver finds what a constant binds by its line.
+    facts.bindings.sort_by_key(|binding| binding.line);
     let known: FastSet<u32> = facts.refs.iter().map(|reference| reference.byte).collect();
     members.retain(|member| !known.contains(&member.byte));
     facts.refs.extend(members);
+    words.arguments(facts);
 }
 
 impl<'t> Words<'t> {
+    fn new(inner: TokenText<'t>) -> Self {
+        let mut partners = vec![u32::MAX; inner.tokens.len()];
+        let mut open: Vec<usize> = Vec::new();
+        for at in 0..inner.tokens.len() {
+            match inner.at(at) {
+                "(" | "[" | "{" => open.push(at),
+                ")" | "]" | "}" => {
+                    if let Some(start) = open.pop() {
+                        partners[start] = u32::try_from(at).unwrap_or(u32::MAX);
+                        partners[at] = u32::try_from(start).unwrap_or(u32::MAX);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Words { inner, partners }
+    }
+
+    fn partner(&self, bracket: usize) -> Option<usize> {
+        let partner = *self.partners.get(bracket)?;
+        (partner != u32::MAX).then_some(partner as usize)
+    }
+
+    /// Index behind the bracket group that starts at `open`, without a scan of the group.
+    fn behind(&self, open: usize) -> Option<usize> {
+        let close = self.partner(open).filter(|&close| close > open)?;
+        Some(close + 1)
+    }
+
+    /// Index of the bracket that `close` closes.
+    fn before(&self, close: usize) -> Option<usize> {
+        self.partner(close).filter(|&open| open < close)
+    }
+
+    /// Adds one file-level identity with a line `byte<TAB>label:form,label:form` per call with a
+    /// telling argument. Labels: `_` for none, `#` for the closure behind the brackets. Forms:
+    /// `=Range` for a known type, `@row.name()` for a path of names and calls, `nil`, `->` for a
+    /// closure, `"` and `1` for literals, `.name` and `.name()` for a member without its type,
+    /// `[form]` for a list by its first element, `[:]` for a dictionary, `?` for anything else.
+    /// The resolver tells overloads apart by them (`crate::resolve::swift_overloads`).
+    fn arguments(&self, facts: &mut Facts) {
+        let mut lines = String::new();
+        for reference in &facts.refs {
+            if reference.kind != RefKind::Call || !(1..=ARGUMENTS).contains(&reference.arity) {
+                continue;
+            }
+            let name = self
+                .tokens
+                .binary_search_by_key(&reference.byte, |token| token.start);
+            if let Some(forms) = name
+                .ok()
+                .and_then(|name| self.forms(name, usize::from(reference.arity)))
+            {
+                lines.push_str(&format!("{}\t{forms}\n", reference.byte));
+            }
+        }
+        if !lines.is_empty() {
+            let identity = SourceIdentity {
+                kind: SourceIdentityKind::CallArguments,
+                index: 0,
+                identity: lines,
+            };
+            super::push_identity(facts, identity);
+        }
+    }
+
+    /// The forms of the arguments of the call whose name is the token at `name`.
+    fn forms(&self, name: usize, arity: usize) -> Option<String> {
+        let mut at = name + 1;
+        if self.at(at) == "<" {
+            at = self.behind_types(at)?;
+        }
+        let mut forms: Vec<String> = Vec::with_capacity(arity);
+        if self.at(at) == "(" && self.joined(at - 1) {
+            let end = self.behind(at)?;
+            let (mut from, mut index) = (at + 1, at + 1);
+            while index < end {
+                match self.at(index) {
+                    "(" | "[" | "{" => {
+                        index = self.behind(index)?;
+                        continue;
+                    }
+                    "," | ")" => {
+                        if index > from {
+                            forms.push(self.labeled(from, index));
+                        }
+                        from = index + 1;
+                    }
+                    _ => {}
+                }
+                index += 1;
+            }
+            at = end;
+        }
+        // `rows.each(1) { .. } last: { .. }`
+        while forms.len() < arity {
+            let label = if self.at(at) == "{" {
+                "#"
+            } else if self.is_word(at) && self.at(at + 1) == ":" && self.at(at + 2) == "{" {
+                at += 2;
+                self.at(at - 2)
+            } else {
+                return None;
+            };
+            forms.push(format!("{label}:->"));
+            at = self.behind(at)?;
+        }
+        let telling = forms.iter().any(|form| !form.ends_with(":?"));
+        (forms.len() == arity && telling).then(|| forms.join(","))
+    }
+
+    /// `at:form` of `at: value`.
+    fn labeled(&self, from: usize, to: usize) -> String {
+        if self.is_word(from) && self.at(from + 1) == ":" {
+            let label = self.at(from).trim_matches('`');
+            return format!("{label}:{}", self.form(from + 2, to));
+        }
+        format!("_:{}", self.form(from, to))
+    }
+
+    fn form(&self, from: usize, to: usize) -> String {
+        self.known_form(from, to).unwrap_or_else(|| "?".to_owned())
+    }
+
+    /// What the text alone tells about the value between two tokens.
+    fn known_form(&self, from: usize, to: usize) -> Option<String> {
+        let from = from + usize::from(self.at(from) == "&");
+        let last = to.checked_sub(1).filter(|&last| last >= from)?;
+        let first = self.at(from);
+        if first == "{" {
+            return (self.behind(from) == Some(to)).then(|| "->".to_owned());
+        }
+        if first == "[" && self.behind(from) == Some(to) {
+            return self.list_form(from + 1, last);
+        }
+        let text = |index: usize| matches!(self.tokens[index].kind, Tok::Str | Tok::RawStr);
+        // A string with values in it has a token on both sides of each.
+        if text(from) && text(last) {
+            return Some("\"".to_owned());
+        }
+        if from == last {
+            match first {
+                "nil" => return Some("nil".to_owned()),
+                "true" | "false" => return Some("=Bool".to_owned()),
+                _ if self.tokens[from].kind == Tok::Number => {
+                    let whole = !first.contains('.');
+                    return Some(if whole { "1" } else { "1.5" }.to_owned());
+                }
+                _ => {}
+            }
+        }
+        if let Some(form) = self.operator_form(from, to)? {
+            return Some(form.to_owned());
+        }
+        if first == "." && self.is_word(from + 1) {
+            let name = self.at(from + 1).trim_matches('`');
+            if from + 2 == to {
+                return Some(format!(".{name}"));
+            }
+            let called = matches!(self.at(from + 2), "(" | "{");
+            return (called && self.behind(from + 2) == Some(to)).then(|| format!(".{name}()"));
+        }
+        let (path, end) = self.path(from)?;
+        if end == to {
+            return Some(format!("@{path}"));
+        }
+        // `rows[1 ..< 3]`; one element has no form of its own.
+        let slice = self.at(end) == "["
+            && self.behind(end) == Some(to)
+            && self.operator_form(end + 1, last).flatten() == Some("=Range");
+        slice.then(|| "=ArraySlice".to_owned())
+    }
+
+    /// The form of a list by its first element.
+    fn list_form(&self, from: usize, end: usize) -> Option<String> {
+        let (mut index, mut first) = (from, end);
+        while index < end {
+            match self.at(index) {
+                "(" | "[" | "{" => {
+                    index = self.behind(index)?;
+                    continue;
+                }
+                // `[a ? b : c]`
+                "?" if !self.joined(index - 1) => return None,
+                ":" => return Some("[:]".to_owned()),
+                "," => {
+                    first = index;
+                    break;
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        if first == from {
+            return Some("[]".to_owned());
+        }
+        // A list of lists tells enough; deep nesting would cost the stack.
+        if self.at(from) == "[" {
+            return Some("[?]".to_owned());
+        }
+        Some(format!("[{}]", self.form(from, first)))
+    }
+
+    /// The type that an operator outside of brackets gives; the outer `None` for a value whose
+    /// type two sides decide.
+    fn operator_form(&self, from: usize, to: usize) -> Option<Option<&'static str>> {
+        let mut found = (self.at(from) == "!").then_some("=Bool");
+        let mut index = from;
+        while index < to {
+            match self.at(index) {
+                "(" | "[" | "{" => {
+                    index = self.behind(index)?;
+                    continue;
+                }
+                // `a ?? b`, `a ? b : c`; `a?.b` has no space.
+                "?" if index > from && !self.joined(index - 1) => return None,
+                "as" => return None,
+                "." if self.at(index + 1) == "." && self.joined(index) => {
+                    let half = self.at(index + 2) == "<";
+                    found = Some(if half { "=Range" } else { "=ClosedRange" });
+                    index += 2;
+                }
+                "=" | "!" if self.at(index + 1) == "=" && self.joined(index) => {
+                    found = Some("=Bool");
+                    index += 1;
+                }
+                "&" | "|" if self.at(index + 1) == self.at(index) => found = Some("=Bool"),
+                "<" | ">" if index > from && !self.joined(index - 1) => found = Some("=Bool"),
+                "+" | "-" | "*" | "/" if found.is_none() && !self.joined(index) => {
+                    let number = |index: usize| {
+                        let token = self.tokens.get(index);
+                        token.is_some_and(|token| token.kind == Tok::Number)
+                    };
+                    // `index + 1`
+                    if number(index + 1) && !self.at(index + 1).contains('.') {
+                        found = Some("1");
+                    } else {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        Some(found)
+    }
+
     /// Stored and computed properties with their type: `var split: Split`, `let tree = Tree()`.
     fn properties(&self, scopes: &Scopes<'_>, facts: &mut Facts) {
         for at in 0..self.tokens.len() {
@@ -183,6 +513,9 @@ impl<'t> Words<'t> {
                 continue;
             };
             let name = self.at(at + 1);
+            let list = (self.at(at + 2) == ":")
+                .then(|| self.list_type(at + 3))
+                .flatten();
             let written = if self.at(at + 2) == ":" {
                 self.written_type(at + 3)
             } else if self.assigns(at + 2)
@@ -205,7 +538,10 @@ impl<'t> Words<'t> {
             } else {
                 None
             };
-            let Some(written) = written.map(type_name).filter(|name| !name.is_empty()) else {
+            let Some(written) = list
+                .or_else(|| written.map(type_name))
+                .filter(|name| !name.is_empty())
+            else {
                 continue;
             };
             let group = match facts.fields.iter_mut().find(|group| group.owner == owner) {
@@ -225,6 +561,111 @@ impl<'t> Words<'t> {
                 group.types.push(written);
             }
         }
+    }
+
+    /// Whether the `(` at `open` begins the parameters of a `func` or an `init`.
+    fn takes_parameters(&self, open: usize) -> bool {
+        let mut name = open.wrapping_sub(1);
+        if self.at(name) == ">"
+            && let Some(start) = (name.saturating_sub(64)..name)
+                .rev()
+                .find(|&start| self.at(start) == "<" && self.behind_types(start) == Some(name + 1))
+        {
+            name = start.wrapping_sub(1);
+        }
+        if matches!(self.at(name), "?" | "!") {
+            name = name.wrapping_sub(1);
+        }
+        let before = self.at(name.wrapping_sub(1));
+        before == "func" || self.at(name) == "init" && before != "."
+    }
+
+    /// `type:[Row]` for the list or dictionary type at `start`.
+    fn list_type(&self, start: usize) -> Option<String> {
+        if self.at(start) != "[" {
+            return None;
+        }
+        let written = self.spelled(start, self.behind(start)?)?;
+        (!written.contains('\n')).then(|| format!("{}{written}", facts::FULL_TYPE_PREFIX))
+    }
+
+    /// `Row` for the type `Row?` at `start`; the readers bind a plain type themselves.
+    fn optional_type(&self, start: usize) -> Option<String> {
+        let start = start + usize::from(matches!(self.at(start), "any" | "some"));
+        let mut end = start;
+        loop {
+            if !self.is_word(end) {
+                return None;
+            }
+            end += 1;
+            if self.at(end) == "<" {
+                end = self.behind_types(end)?;
+            }
+            if self.at(end) != "." {
+                break;
+            }
+            end += 1;
+        }
+        (matches!(self.at(end), "?" | "!") && self.joined(end - 1))
+            .then(|| self.spelled(start, end))
+            .flatten()
+            .map(type_name)
+    }
+
+    /// The type that the text of a value states: `[Row]()`, `1 ... 3`, `"text"`.
+    fn made(&self, start: usize) -> Option<String> {
+        if let Some(list) = self.list_type(start)
+            && self.behind(start).is_some_and(|end| self.at(end) == "(")
+        {
+            return Some(list);
+        }
+        let mut end = start;
+        loop {
+            match self.at(end) {
+                "" | "," | ";" | "{" | "}" | ")" | "]" | "else" | "let" | "var" => break,
+                "(" | "[" => end = self.behind(end)?,
+                _ => end += 1,
+            }
+            if self.ends_line(end - 1) && !matches!(self.at(end - 1), "." | "<" | "=") {
+                break;
+            }
+        }
+        let form = self.known_form(start, end)?;
+        match form.as_str() {
+            "\"" => Some("String".to_owned()),
+            "1" if end == start + 1 => Some("Int".to_owned()),
+            _ => form.strip_prefix('=').map(str::to_owned),
+        }
+    }
+
+    /// The names of `where Value: Flagged, Key: Row & Cell` with what each has to be.
+    fn constraints(&self, clause: std::ops::Range<usize>) -> impl Iterator<Item = (usize, String)> {
+        clause
+            .filter(|&at| {
+                matches!(self.at(at), "where" | ",")
+                    && self.is_word(at + 1)
+                    && self.at(at + 2) == ":"
+            })
+            .map(|at| (at + 1, self.bounds(at + 3)))
+    }
+
+    /// `Row&Cell` of the constraint `Row & Cell` at `start`.
+    fn bounds(&self, start: usize) -> String {
+        let (mut names, mut at) = (Vec::new(), start);
+        while let Some(written) = self.written_type(at) {
+            names.push(type_name(written));
+            while self.is_word(at) || self.at(at) == "." {
+                at += 1;
+                if self.at(at) == "<" {
+                    at = self.behind_types(at).unwrap_or(at + 1);
+                }
+            }
+            if self.at(at) != "&" {
+                break;
+            }
+            at += 1;
+        }
+        names.join("&")
     }
 
     /// The type that starts at `start`; nothing for a list, tuple or function.
@@ -311,6 +752,16 @@ impl<'t> Words<'t> {
     fn place(&self, dot: usize, open: &[Open]) -> String {
         let before = dot - 1;
         let last = open.last();
+        if matches!(self.at(before), "[" | ",")
+            && let Some(item) = last.and_then(|open| open.item.as_ref())
+        {
+            return item.clone();
+        }
+        let of = |path: String| format!("of:{path}");
+        // `row.name ?? .none`
+        if self.at(before) == "?" && before > 1 && self.at(before - 1) == "?" {
+            return self.value_before(before - 2).map_or_else(String::new, of);
+        }
         match self.at(before) {
             "case" => {
                 return last
@@ -323,9 +774,18 @@ impl<'t> Words<'t> {
                 let compared = before > 0
                     && matches!(self.at(before - 1), "=" | "!")
                     && self.joined(before - 1);
-                return before
-                    .checked_sub(if compared { 2 } else { 1 })
-                    .map_or_else(String::new, |left| self.left(left, compared));
+                let Some(left) = before.checked_sub(if compared { 2 } else { 1 }) else {
+                    return String::new();
+                };
+                let place = if compared {
+                    String::new()
+                } else {
+                    self.left(left)
+                };
+                if !place.is_empty() {
+                    return place;
+                }
+                return self.value_before(left).map_or_else(String::new, of);
             }
             _ => {}
         }
@@ -350,8 +810,81 @@ impl<'t> Words<'t> {
         String::new()
     }
 
+    /// The place that tells the type of the elements of the list literal at `open`; nothing for
+    /// an index.
+    fn items(&self, open: usize, around: &[Open]) -> Option<String> {
+        let before = open.checked_sub(1);
+        if before.is_some_and(|before| {
+            let value = self.is_word(before) || matches!(self.at(before), ")" | "]" | "?" | "!");
+            value && self.joined(before)
+        }) {
+            return None;
+        }
+        // `[.short, .long].contains(name)`
+        let behind = self.behind(open)?;
+        if self.at(behind) == "." && self.at(behind + 1) == "contains" && self.at(behind + 2) == "("
+        {
+            let (path, end) = self.path(behind + 3)?;
+            if self.at(end) == ")" {
+                return Some(format!("of:{path}"));
+            }
+            let indexed =
+                self.at(end) == "[" && self.behind(end).is_some_and(|end| self.at(end) == ")");
+            return indexed.then(|| format!("of:{path}[]"));
+        }
+        // `let names: [Name] = [.short]`
+        let before = before?;
+        if self.at(before) == "="
+            && let Some(last) = before.checked_sub(1)
+            && self.at(last) == "]"
+            && let Some(start) = self.before(last)
+            && self.at(start.wrapping_sub(1)) == ":"
+        {
+            return Some(format!("item:type:{}", self.spelled(start, last + 1)?));
+        }
+        let place = self.place(open, around);
+        (!place.is_empty()).then(|| format!("item:{place}"))
+    }
+
+    /// The value that ends at `end`: `a.b()[]` of `a.b(1)[2]`, `a[..]` of a part of a list.
+    fn value_before(&self, end: usize) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        let mut at = end;
+        loop {
+            let mut marks = String::new();
+            loop {
+                match self.at(at) {
+                    "?" | "!" => {}
+                    ")" => {
+                        marks.insert_str(0, "()");
+                        at = self.before(at)?;
+                    }
+                    "]" => {
+                        let open = self.before(at)?;
+                        let index = self.operator_form(open + 1, at).flatten();
+                        let part = index.is_some_and(|form| form.ends_with("Range"));
+                        marks.insert_str(0, if part { "[..]" } else { "[]" });
+                        at = open;
+                    }
+                    _ => break,
+                }
+                at = at.checked_sub(1)?;
+            }
+            if !self.is_word(at) {
+                return None;
+            }
+            parts.push(format!("{}{marks}", self.at(at).trim_matches('`')));
+            match at.checked_sub(1) {
+                Some(dot) if self.at(dot) == "." => at = dot.checked_sub(1)?,
+                _ => break,
+            }
+        }
+        parts.reverse();
+        Some(parts.join("."))
+    }
+
     /// What stands left of an `=`: a declared type, or a value.
-    fn left(&self, end: usize, compared: bool) -> String {
+    fn left(&self, end: usize) -> String {
         let mut start = end;
         while start > 0
             && !self.ends_line(start - 1)
@@ -370,7 +903,7 @@ impl<'t> Words<'t> {
             return String::new();
         };
         let written = &self.text[first.start as usize..last.end as usize];
-        if start > 0 && self.at(start - 1) == ":" && !compared {
+        if start > 0 && self.at(start - 1) == ":" {
             return format!("type:{}", type_name(written));
         }
         let path = written
@@ -473,9 +1006,20 @@ impl<'t> Words<'t> {
                 (type_name(written), true)
             });
         }
-        let done = matches!(self.at(end), "" | "," | ";" | ")" | "}" | "else")
-            || self.at(end) == "{"
-            || self.ends_line(end - 1);
+        let ends = |end: usize| {
+            matches!(self.at(end), "" | "," | ";" | ")" | "}" | "else" | "{")
+                || self.ends_line(end - 1)
+        };
+        // `let row = store.rows[1]`
+        if self.at(end) == "["
+            && let Some(behind) = self.behind(end).filter(|&behind| ends(behind))
+        {
+            let range = self.operator_form(end + 1, behind - 1).flatten();
+            return range
+                .is_none_or(|form| !form.ends_with("Range"))
+                .then(|| (format!("{}{path}[]", facts::TYPEOF_PREFIX), false));
+        }
+        let done = ends(end);
         if !done || !path.contains('.') {
             return None;
         }
@@ -642,7 +1186,7 @@ impl<'t> Words<'t> {
                 _ => {}
             }
         }
-        (types.iter().any(|name| name != "?")).then(|| types.join(","))
+        Some(types.join(","))
     }
 
     /// Whether the `{` at `brace` begins the body of a statement or declaration: a word of one
@@ -664,7 +1208,8 @@ impl<'t> Words<'t> {
                 "if" | "guard" | "while" | "for" | "switch" | "func" | "init" | "catch" | "var"
                 | "subscript" | "struct" | "class" | "enum" | "extension" | "protocol"
                 | "actor"
-                    if depth == 0 =>
+                    // `rows.find(if: {` takes a closure under a label.
+                    if depth == 0 && self.at(index + 1) != ":" =>
                 {
                     // `let rows = load().map {` has no such word; `x.init {` is a call.
                     let value = assigned && self.at(index) == "var";
@@ -722,9 +1267,14 @@ impl<'t> Words<'t> {
                     self.at(before - 1).to_owned(),
                 )
             }
+            // `rows.each { row in`, `Rule { row in`
             _ if self.is_word(before)
                 && before > 0
-                && self.at(before - 1) == "."
+                && (self.at(before - 1) == "."
+                    || !implicit
+                        && self
+                            .at(before)
+                            .starts_with(|ch: char| ch.is_ascii_uppercase()))
                 && !self.ends_line(before) =>
             {
                 (self.callee(brace), "last".to_owned())
@@ -778,6 +1328,11 @@ impl<'t> Words<'t> {
             while end != open && matches!(self.at(name), "?" | "!") {
                 name = name.checked_sub(1)?;
             }
+            let mut index = "";
+            if end != open && self.at(name) == "]" {
+                name = self.before(name)?.checked_sub(1)?;
+                index = "[]";
+            }
             if end != open && self.at(name) == ")" {
                 name = self.before(name)?.checked_sub(1)?;
                 call = true;
@@ -798,7 +1353,11 @@ impl<'t> Words<'t> {
             {
                 return None;
             }
-            parts.push(format!("{}{}", self.at(name), if call { "()" } else { "" }));
+            parts.push(format!(
+                "{}{}{index}",
+                self.at(name),
+                if call { "()" } else { "" }
+            ));
             match name.checked_sub(1) {
                 Some(before) if self.at(before) == "func" => return None,
                 Some(before) if self.at(before) == "." => end = before,
@@ -861,18 +1420,54 @@ mod tests {
                 "func f(_ a: @escaping (Int, inout Row) throws -> Void) {}",
                 &["a silphscope:closure:Int,Row"],
             ),
+            (
+                "rows.find(if: { $0.a })",
+                &["$0 silphscope:chain:rows,find,#argifx0"],
+            ),
+            (
+                "rows.suffix(1, while: { a in a.b })",
+                &["a silphscope:chain:rows,suffix,#argwhilex0"],
+            ),
+            (
+                "func f(a: () -> Void, b: ((_ c: (Row) -> Void) -> Void)?) {}",
+                &["a silphscope:closure:?", "b silphscope:closure:?"],
+            ),
+            (
+                "protocol P { associatedtype A: Row & b.Cell<Int>\n  associatedtype B }",
+                &["associatedtype A Row&b.Cell", "associatedtype B "],
+            ),
+            (
+                "extension Box where Value: Row & Cell, Key.Part: Row, Key: Hold { }",
+                &["where Value Row&Cell", "where Key Hold", "extension Box"],
+            ),
             ("guard let a = b.c as? Row else { }", &["a Row"]),
             ("let a = b.c + 1", &[]),
             ("let a = load()", &[]),
-            ("var rows: [Row]\nfor a in rows { }", &["a Row"]),
+            (
+                "var rows: [Row]\nfor a in rows { }",
+                &["rows type:[Row]", "a Row"],
+            ),
             ("func rows() -> [Row]\nlet a = x.rows().first", &["a Row"]),
-            ("var rows: [Row]\nrows.map { a in a.b }", &["a Row"]),
+            (
+                "var rows: [Row]\nrows.map { a in a.b }",
+                &["rows type:[Row]", "a Row"],
+            ),
             (
                 "var rows: Set<Row>\nx.rows.first(where: { $0.b })",
                 &["$0 Row"],
             ),
-            ("var rows: [String: Row]\nfor a in rows { }", &[]),
-            ("var rows: [Row]\nvar rows: [Cell]\nfor a in rows { }", &[]),
+            (
+                "var rows: [String: Row]\nfor a in rows { }",
+                &["rows type:[String: Row]"],
+            ),
+            (
+                "var rows: [Row]\nvar rows: [Cell]\nfor a in rows { }",
+                &["rows type:[Row]", "rows type:[Cell]"],
+            ),
+            (
+                "let a = b.c[1]\nlet d = 1 ... 3\nlet e = [Row]()",
+                &["a typeof:b.c[]", "d ClosedRange", "e type:[Row]"],
+            ),
         ] {
             assert_eq!(read(code).0, expected, "{code}");
         }
@@ -893,6 +1488,26 @@ mod tests {
                 "switch a.b { case .long(let c): x; case .d, .e: y }",
                 &["Value long of:a.b", "Value d of:a.b", "Value e of:a.b"],
             ),
+            ("if a.b[1] == .none { }", &["Value none of:a.b[]"]),
+            (
+                "if a.last(1)?.b != .none { }",
+                &["Value none of:a.last().b"],
+            ),
+            ("a ?? .none", &["Value none of:a"]),
+            (
+                "a = [.b(1), .c]",
+                &["Call b item:of:a", "Value c item:of:a"],
+            ),
+            ("let a: [Name] = [.b]", &["Value b item:type:[Name]"]),
+            ("return [.b]", &["Value b item:result"]),
+            (
+                "[.b, .c].contains(a.d)",
+                &["Value b of:a.d", "Value c of:a.d"],
+            ),
+            (
+                "a.b[1].contains(.c)",
+                &["Value c argument:a.b[].contains#0"],
+            ),
             ("a?.b; a.b; 1.5; x\n  .c()", &[]),
         ] {
             assert_eq!(read(code).1, expected, "{code}");
@@ -901,6 +1516,21 @@ mod tests {
 
     #[test]
     fn cut_code_ends() {
+        // Damaged text costs time in proportion to its length and no stack.
+        for piece in [
+            "extension a ",
+            "extension a {",
+            "a(",
+            "[",
+            "f([",
+            "let a = ",
+        ] {
+            assert_eq!(
+                read(&piece.repeat(20_000)).1,
+                Vec::<String>::new(),
+                "{piece}"
+            );
+        }
         let code = "func f(a: Name = .b) -> [Row] { switch try? a?.b(<c>) { case .d(let e), .f: rows.map({ (x) in .init(y: .z) }) } guard let g = h.i as? J<K> else { } }";
         for end in 0..code.len() {
             read(&code[..end]);

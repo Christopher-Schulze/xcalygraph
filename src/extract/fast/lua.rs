@@ -158,6 +158,10 @@ struct Arguments<'a> {
     first: Option<&'a str>,
     /// The last argument that is a text.
     text: Option<&'a str>,
+    /// The table that the last argument names: `Row` or `{ __index = Row }`.
+    class: Option<&'a str>,
+    /// The first argument is the function `require`.
+    loads: bool,
     /// A comment stands in front of the first argument.
     commented: bool,
     head: Option<usize>,
@@ -219,7 +223,7 @@ struct Skim<'a> {
 
 const MAX_DEPTH: usize = 200;
 
-fn is_keyword(word: &str) -> bool {
+pub(in crate::extract) fn is_keyword(word: &str) -> bool {
     matches!(
         word,
         "and"
@@ -655,6 +659,13 @@ impl<'a> Skim<'a> {
             values = self.values()?;
         }
         self.eat(";");
+        if let Some(value) = values.first() {
+            let nothing = matches!(self.text_of(first), "nil" | "false")
+                && matches!(value.form, Form::Other | Form::Literal);
+            if !nothing {
+                self.steps.push(Step::Returned(value.given));
+            }
+        }
         if place != Place::File {
             return Ok(());
         }
@@ -816,7 +827,7 @@ impl<'a> Skim<'a> {
         };
         let mut pairs: SmallVec<[(Target<'a>, Given<'a>); 1]> = SmallVec::new();
         for (index, &name) in names.iter().enumerate() {
-            let given = values.get(index).map_or(Given::Other, |value| value.given);
+            let given = lua::given_at(|index| values.get(index).map(|value| value.given), index);
             pairs.push((Target::Name(self.text_of(name)), given));
         }
         self.steps.push(Step::Assign {
@@ -901,7 +912,7 @@ impl<'a> Skim<'a> {
         let values = self.values()?;
         let mut pairs = SmallVec::new();
         for (index, target) in targets.iter().enumerate() {
-            let given = values.get(index).map_or(Given::Other, |value| value.given);
+            let given = lua::given_at(|index| values.get(index).map(|value| value.given), index);
             pairs.push((self.target(target), given));
         }
         self.assign(start, pairs);
@@ -1122,6 +1133,7 @@ impl<'a> Skim<'a> {
         self.pos += 1;
         let mut functions = Functions::default();
         let (mut count, mut last, mut head) = (0, open, None);
+        let mut given = Given::Other;
         while !self.at("}") {
             let start = self.pos;
             let mut name = None;
@@ -1151,6 +1163,12 @@ impl<'a> Skim<'a> {
                     behind: last,
                 });
             }
+            if name.is_some_and(|name| self.text_of(name) == "__index") {
+                given = match value.given {
+                    Given::Name(table) => Given::Indexed(table),
+                    _ => Given::Other,
+                };
+            }
             count += 1;
             last = self.pos - 1;
             head = value.head;
@@ -1168,7 +1186,7 @@ impl<'a> Skim<'a> {
         self.functions = functions;
         Ok(Expr {
             form: Form::Table(count > 0),
-            given: Given::Other,
+            given,
             head: head.filter(|_| !commented),
         })
     }
@@ -1293,6 +1311,12 @@ impl<'a> Skim<'a> {
                 }
                 list.first.map_or(Given::Made("require"), Given::Loaded)
             }
+            Given::Name("pcall") if list.loads && list.count == 2 => {
+                list.text.map_or(Given::Made("pcall"), Given::Tried)
+            }
+            Given::Name("setmetatable") if list.count == 2 => list
+                .class
+                .map_or(Given::Made("setmetatable"), Given::Object),
             Given::Name(name) => Given::Made(name),
             Given::Member(table, field) => {
                 if let ("os", "getenv", false, Some(name)) =
@@ -1359,6 +1383,7 @@ impl<'a> Skim<'a> {
         loop {
             let argument = self.expression()?;
             if let Form::Name(name) = argument.form {
+                list.loads |= list.count == 0 && self.text_of(name) == "require";
                 self.refs.push(RawRef {
                     kind: RefKind::Value,
                     name,
@@ -1366,6 +1391,10 @@ impl<'a> Skim<'a> {
                     arity: NO_ARITY,
                 });
             }
+            list.class = match argument.given {
+                Given::Name(table) | Given::Indexed(table) => Some(table),
+                _ => None,
+            };
             let text = self.content(argument.form);
             if list.count == 0 {
                 list.first = text;

@@ -50,6 +50,7 @@
 (abstract_definition (type_head (binary_expression (operator) (parametrized_type_expression . (field_expression value: (_) @qualifier (identifier) @name .)))) @reference.inherit)
 (abstract_definition (type_head (binary_expression (operator) (parametrized_type_expression . (identifier) @name))) @reference.inherit)
 (const_statement (assignment . (identifier) @name)) @definition.constant
+(const_statement (assignment . (parametrized_type_expression . (identifier) @name))) @definition.constant
 (const_statement (assignment . [(open_tuple (identifier) @name) (tuple_expression (identifier) @name)])) @definition.constant
 
 ; One import per module (`using A, B`).

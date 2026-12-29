@@ -934,6 +934,52 @@ fn an_ocaml_name_leads_to_the_definition_above_it() -> TestResult {
     Ok(())
 }
 
+/// OCaml: what a file reads outside of its definitions counts, a local of the same name does not;
+/// an opened module gives operators and names that the language has as well.
+#[test]
+fn ocaml_reads_outside_of_definitions_count() -> TestResult {
+    let root = support::exclusive_dir("ocaml-file-reads")?;
+    let tree = root.join("tree");
+    fs::create_dir_all(&tree)?;
+    fs::write(
+        tree.join("deque.ml"),
+        "let compare ~cmp a b = cmp a b\nlet min a b = a\nlet ( * ) a b = a\n",
+    )?;
+    fs::write(
+        tree.join("a.ml"),
+        "open Deque\nlet small = make 3\nlet limit = 4\nlet shown i = i\nlet quiet = 5\nmodule I64 = struct\n  let ( + ) a b = a\n  let ( - ) a b = a\nend\nlet count b =\n  let open I64 in\n  b - 1\nlet add b = I64.(b + 1)\nlet plain a b = a + b\nlet sorted a b = compare ~cmp:1 a b;;\nq small (fun l -> l);;\nlet () = run ~print:shown 1\nlet _ =\n  let quiet = 1 in\n  suite (small @ limit) quiet\nlet area a b = Deque.(a * b)\nlet wide a b = let open Deque in a * b\n",
+    )?;
+    for (name, expected) in [
+        ("small", &[16, 20][..]),
+        ("limit", &[20]),
+        ("shown", &[17]),
+        ("quiet", &[]),
+        ("I64.-", &[12]),
+        ("I64.+", &[13]),
+        ("compare", &[15]),
+        ("deque.ml:3", &[21, 22]),
+        ("min", &[]),
+    ] {
+        let output = support::command(BINARY, &root)
+            .args(["show", name, "-C"])
+            .arg(&tree)
+            .output()?;
+        let card = String::from_utf8(output.stdout)?;
+        let mut lines: Vec<u32> = card
+            .lines()
+            .filter(|line| line.starts_with("< "))
+            .flat_map(|line| line.split_whitespace())
+            .filter_map(|word| word.rsplit_once(':'))
+            .flat_map(|(_, places)| places.split(','))
+            .filter_map(|place| place.parse().ok())
+            .collect();
+        lines.sort_unstable();
+        assert_eq!(lines, expected, "{name}: {card}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 #[test]
 fn a_type_argument_in_visual_basic_declares_nothing() -> TestResult {
     let root = support::exclusive_dir("vb-type-argument")?;

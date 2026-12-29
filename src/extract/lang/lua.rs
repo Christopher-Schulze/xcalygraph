@@ -47,7 +47,6 @@ pub static PACK: Pack = Pack {
                     | "getmetatable"
                     | "rawget"
                     | "rawset"
-                    | "unpack"
                     | "next"
             )
         },
@@ -88,8 +87,30 @@ pub(in crate::extract) enum Given<'a> {
     MadeMember(&'a str, &'a str),
     /// `require("rows").new(1)`
     MadeLoaded(&'a str, &'a str),
+    /// `pcall(require, "rows")`, which gives the module to the second name.
+    Tried(&'a str),
+    /// `{ __index = Row }`
+    Indexed(&'a str),
+    /// `setmetatable({}, Row)` or `setmetatable({}, { __index = Row })`: an object of `Row`.
+    Object(&'a str),
     Function,
     Other,
+}
+
+/// What the name at `index` gets from the values behind `=`.
+pub(in crate::extract) fn given_at<'a>(
+    value: impl Fn(usize) -> Option<Given<'a>>,
+    index: usize,
+) -> Given<'a> {
+    match value(index) {
+        Some(Given::Tried(_)) => Given::Other,
+        Some(given) => given,
+        // `local ok, rows = pcall(require, "rows")`
+        None => match index.checked_sub(1).and_then(value) {
+            Some(Given::Tried(spec)) => Given::Loaded(spec),
+            _ => Given::Other,
+        },
+    }
 }
 
 /// What gets a value: the left side of `=` or the name of a function.
@@ -113,6 +134,8 @@ pub(in crate::extract) enum Step<'a> {
     /// The start of a function, and its end.
     Function(usize),
     FunctionEnd(usize),
+    /// `return row`, except for `nil` and `false`.
+    Returned(Given<'a>),
     /// `if` and `while`
     Branch,
     BranchEnd(usize),
@@ -162,7 +185,7 @@ pub(in crate::extract) fn bind<'a>(
             } => pass.declared(start, name_end, local, target),
             Step::Function(start) => {
                 pass.advance(start);
-                pass.closures.push(pass.locals.len());
+                pass.enter();
                 pass.flow.enter();
                 frames.push(pass.locals.len());
             }
@@ -189,9 +212,10 @@ pub(in crate::extract) fn bind<'a>(
                     pass.flow.path.pop();
                 }
                 if matches!(step, Step::FunctionEnd(_)) {
-                    pass.closures.pop();
+                    pass.exit(end);
                 }
             }
+            Step::Returned(given) => pass.returns(given),
             Step::Names(names, end) => {
                 pass.advance(end);
                 for name in names {
@@ -212,6 +236,7 @@ pub(in crate::extract) fn bind<'a>(
     }
     pass.advance(source.len());
     pass.leave(0);
+    pass.finish();
 }
 
 /// The table that a file returns names its functions for others, not for the file itself.
@@ -267,7 +292,7 @@ pub fn scope_bindings(
         }
         if matches!(kind, "function_definition" | "function_declaration") {
             pass.advance(node.start_byte());
-            pass.closures.push(pass.locals.len());
+            pass.enter();
         }
         if branches(kind) {
             pass.flow.enter();
@@ -327,6 +352,11 @@ pub fn scope_bindings(
                 "assignment_statement" if path.last() != Some(&"variable_declaration") => {
                     pass.assignment(finished, false)
                 }
+                "return_statement" => {
+                    if let Some(given) = pass.given_back(finished) {
+                        pass.returns(given);
+                    }
+                }
                 "for_numeric_clause" => {
                     if let Some(name) = finished.child_by_field_name("name") {
                         pass.advance(finished.end_byte());
@@ -352,13 +382,14 @@ pub fn scope_bindings(
                 pass.advance(finished.end_byte());
                 pass.flow.path.pop();
                 if matches!(kind, "function_definition" | "function_declaration") {
-                    pass.closures.pop();
+                    pass.exit(finished.end_byte());
                 }
             }
             if cursor.goto_next_sibling() {
                 break;
             }
             if !cursor.goto_parent() {
+                pass.finish();
                 return;
             }
             path.pop();
@@ -513,18 +544,39 @@ impl Local<'_> {
     }
 }
 
+/// A function whose body is read.
+struct Open {
+    /// The number of locals around it.
+    locals: usize,
+    /// How calls name it: `#3`, `open` or `M.open`; empty for a function without a name yet.
+    name: Name,
+    /// The object that every `return` so far gives back, empty for anything else.
+    gives: Option<Name>,
+}
+
 struct Scopes<'a> {
     source: &'a [u8],
     refs: &'a mut [facts::Ref],
     symbols: &'a mut [facts::Symbol],
     returned: Option<&'a str>,
+    /// The file declares a function `unpack` itself.
+    unpacks: bool,
+    identities: &'a mut Option<Box<[facts::SourceIdentity]>>,
+    /// What the file assigns to members, `?` for anything but one function.
+    members: Vec<(String, String)>,
     position: usize,
     spans: &'a [(usize, usize)],
     symbol: usize,
     active: crate::domain::hash::FastMap<&'a str, Option<usize>>,
     locals: Vec<Local<'a>>,
     flow: Flow,
-    closures: Vec<usize>,
+    closures: Vec<Open>,
+    /// The name of the function that starts next.
+    declaring: Name,
+    /// The end of the last function without a name, and what it gives back.
+    finished: Option<(usize, Name)>,
+    /// The object that a function gives back, `(=Row)`, per name of the function.
+    results: crate::domain::hash::FastMap<Name, Name>,
 }
 
 impl<'a> Scopes<'a> {
@@ -539,11 +591,15 @@ impl<'a> Scopes<'a> {
             return None;
         }
         facts.refs.sort_by_key(|reference| reference.byte);
+        let unpacks = facts.symbols.iter().any(|symbol| symbol.name == *"unpack");
         Some(Scopes {
+            unpacks,
             source,
             refs: &mut facts.refs,
             symbols: &mut facts.symbols,
             returned,
+            identities: &mut facts.source_identities,
+            members: Vec::new(),
             position: 0,
             spans: &parsed.spans,
             symbol: 0,
@@ -551,7 +607,97 @@ impl<'a> Scopes<'a> {
             locals: Vec::new(),
             flow: Flow::default(),
             closures: Vec::new(),
+            declaring: Name::default(),
+            finished: None,
+            results: crate::domain::hash::FastMap::default(),
         })
+    }
+
+    fn finish(self) {
+        let Scopes {
+            identities,
+            members,
+            ..
+        } = self;
+        // A member that gets another value elsewhere keeps both lines and names no function.
+        let functions: crate::domain::hash::FastSet<&str> = members
+            .iter()
+            .filter(|(_, value)| value != "?")
+            .map(|(member, _)| member.as_str())
+            .collect();
+        if functions.is_empty() {
+            return;
+        }
+        let lines: String = members
+            .iter()
+            .filter(|(member, _)| functions.contains(member.as_str()))
+            .map(|(member, value)| format!("{member}\t{value}\n"))
+            .collect();
+        let mut known = identities.take().unwrap_or_default().into_vec();
+        known.push(facts::SourceIdentity {
+            kind: facts::SourceIdentityKind::LuaMembers,
+            index: 0,
+            identity: lines,
+        });
+        known.sort_by_key(|identity| (identity.kind, identity.index));
+        *identities = Some(known.into_boxed_slice());
+    }
+
+    fn enter(&mut self) {
+        self.closures.push(Open {
+            locals: self.locals.len(),
+            name: std::mem::take(&mut self.declaring),
+            gives: None,
+        });
+    }
+
+    fn exit(&mut self, end: usize) {
+        let Some(open) = self.closures.pop() else {
+            return;
+        };
+        let gives = open.gives.unwrap_or_default();
+        if open.name.is_empty() {
+            self.finished = Some((end, gives));
+        } else {
+            self.note_result(open.name, gives);
+        }
+    }
+
+    /// Two functions of one name that give back different things say nothing.
+    fn note_result(&mut self, function: Name, gives: Name) {
+        self.results
+            .entry(function)
+            .and_modify(|known| {
+                if *known != gives {
+                    *known = Name::default();
+                }
+            })
+            .or_insert(gives);
+    }
+
+    fn returns(&mut self, given: Given<'a>) {
+        if self.closures.is_empty() {
+            return;
+        }
+        let value = self.value(given);
+        let object = match value.split_once('=') {
+            _ if value.starts_with("(@") => value,
+            Some((_, class)) if value.starts_with('(') => format!("(={class}").into(),
+            _ => Name::default(),
+        };
+        if let Some(open) = self.closures.last_mut() {
+            open.gives = Some(match open.gives {
+                Some(known) if known != object => Name::default(),
+                _ => object,
+            });
+        }
+    }
+
+    /// The first value of a `return`, unless it is `nil` or `false`.
+    fn given_back(&self, node: tree_sitter::Node) -> Option<Given<'a>> {
+        let list = *parts(node).first()?;
+        let value = *parts(list).first()?;
+        (!matches!(value.kind(), "nil" | "false")).then(|| self.given(value))
     }
 
     fn advance(&mut self, boundary: usize) {
@@ -579,7 +725,34 @@ impl<'a> Scopes<'a> {
                             )
                             .into(),
                         );
+                    } else if let Some(choices) = member_of_each(&local.value, &reference.name) {
+                        reference.qualifier =
+                            Some(format!("{}{choices}", facts::LUA_LOCAL_PREFIX).into());
                     }
+                } else if let Some((head, _)) = receiver.as_str().split_once(':')
+                    && let Some(&Some(index)) = self.active.get(head.trim_end())
+                {
+                    // `parser:option("-a"):args(1)` behind `local parser = cli.new()`
+                    let local = &mut self.locals[index];
+                    self.flow.settle(local);
+                    if local.value.starts_with("(@") {
+                        reference.qualifier = Some(
+                            format!(
+                                "{}{}{}",
+                                facts::LUA_LOCAL_PREFIX,
+                                local.value,
+                                reference.name
+                            )
+                            .into(),
+                        );
+                    }
+                } else if let Some(spec) = required(receiver.as_str())
+                    && self.active.get("require").copied().flatten().is_none()
+                {
+                    // `require "rows".open()`
+                    reference.qualifier = Some(
+                        format!("{}@{spec}/{}", facts::LUA_LOCAL_PREFIX, reference.name).into(),
+                    );
                 } else if let Some(made) = made_by(receiver.as_str()) {
                     let (owner, member) = made.split_once('.').unwrap_or((made, ""));
                     let value = match self.active.get(owner) {
@@ -596,18 +769,34 @@ impl<'a> Scopes<'a> {
                         }
                         _ => made.to_owned(),
                     };
+                    // `new_row():open()` with `local function new_row()`
+                    let function = match self.active.get(owner) {
+                        Some(&Some(index)) if member.is_empty() => self.locals[index].value,
+                        _ => Name::default(),
+                    };
+                    let function = if function.is_empty() {
+                        value.as_str()
+                    } else {
+                        function.as_str()
+                    };
+                    let object =
+                        object_of(&self.results, function).unwrap_or_else(|| format!("({value})"));
                     reference.qualifier = Some(
-                        format!("{}({value}){}", facts::LUA_LOCAL_PREFIX, reference.name).into(),
+                        format!("{}{object}{}", facts::LUA_LOCAL_PREFIX, reference.name).into(),
                     );
                 }
                 continue;
             }
             let Some(&Some(index)) = self.active.get(reference.name.as_str()) else {
+                // The global function of Lua 5.1, which 5.2 moved to `table`.
+                if reference.name == *"unpack" && !self.unpacks {
+                    reference.qualifier = Some(Name::from(facts::LUA_LOCAL_PREFIX));
+                }
                 continue;
             };
             let local = &mut self.locals[index];
             self.flow.settle(local);
-            if self.closures.last().is_some_and(|&limit| index < limit) {
+            if self.closures.last().is_some_and(|open| index < open.locals) {
                 local.captures.push(Capture::Use(position));
             }
             reference.qualifier = Some(if local.value.is_empty() {
@@ -676,7 +865,13 @@ impl<'a> Scopes<'a> {
         };
         let target = match self.identifier(id) {
             Some(name) => Target::Name(name),
-            None => Target::Member(self.table(id), ""),
+            None => {
+                let field = id
+                    .child_by_field_name("field")
+                    .or_else(|| id.child_by_field_name("method"))
+                    .and_then(|field| self.identifier(field));
+                Target::Member(self.table(id), field.unwrap_or_default())
+            }
         };
         let local = node.child(0).is_some_and(|child| child.kind() == "local");
         self.declared(node.start_byte(), id.end_byte(), local, target);
@@ -701,6 +896,18 @@ impl<'a> Scopes<'a> {
             .spans
             .get(self.symbol)
             .is_some_and(|&(first, _)| first == start);
+        self.declaring = match target {
+            Target::Name(name) if local || matches!(self.active.get(name), Some(Some(_))) => {
+                if matched {
+                    format!("#{}", self.symbol).into()
+                } else {
+                    Name::default()
+                }
+            }
+            Target::Name(name) => name.into(),
+            Target::Member(Some(table), field) => format!("{table}.{field}").into(),
+            _ => Name::default(),
+        };
         match target {
             Target::Name(name) => {
                 self.advance(name_end);
@@ -781,9 +988,10 @@ impl<'a> Scopes<'a> {
             };
             let names = names.iter().filter(|name| name.kind() != "attribute");
             for (index, &name) in names.enumerate() {
-                let given = values
-                    .get(index)
-                    .map_or(Given::Other, |&value| self.given(value));
+                let given = given_at(
+                    |index| values.get(index).map(|&value| self.given(value)),
+                    index,
+                );
                 pairs.push((self.target(name), given));
             }
         }
@@ -819,9 +1027,10 @@ impl<'a> Scopes<'a> {
                 _ => continue,
             };
             if !local && !matches!(self.active.get(name), Some(Some(_))) {
-                // `d = Date()` of a script: the file reads its global like a local.
+                // `d = Date()` or `T = require "pl.tablex"` of a script: the file reads its global
+                // like a local.
                 let made = self.value(given);
-                if made.starts_with('(') {
+                if made.starts_with(['(', '@']) {
                     pending.push((name, made));
                 }
                 continue;
@@ -846,11 +1055,35 @@ impl<'a> Scopes<'a> {
                 self.local(name, value);
             }
         }
+        // `M.new = function() return setmetatable({}, Row) end`
+        if let (&[(target, Given::Function)], Some((at, gives))) = (pairs, self.finished.take())
+            && at == end
+        {
+            let function = match target {
+                Target::Name(name) => self.value(Given::Name(name)),
+                Target::Member(Some(table), field) => format!("{table}.{field}").into(),
+                _ => Name::default(),
+            };
+            if !function.is_empty() && !function.contains(facts::LUA_LOCAL_SEPARATOR) {
+                self.note_result(function, gives);
+            }
+        }
     }
 
     /// `Other.open = function` beside `return M`, and `M.open = open`, which gives a function to
     /// others.
     fn assign_member(&mut self, start: usize, table: &str, field: &str, given: Given<'a>) {
+        // `Map.keys = tablex.keys`
+        let value = self.value(given);
+        let function = self.flow.path.is_empty()
+            && !matches!(given, Given::Function)
+            && (value.starts_with('#')
+                || value.starts_with('@') && !value.ends_with('/')
+                || value.contains('.') && !value.contains(['(', '@', facts::LUA_LOCAL_SEPARATOR]));
+        let shared = u8::from(self.returned == Some(table));
+        let value = if function { value.as_str() } else { "?" };
+        self.members
+            .push((format!("{shared}\t{table}\t{field}"), value.to_owned()));
         let Some(returned) = self.returned else {
             return;
         };
@@ -897,7 +1130,11 @@ impl<'a> Scopes<'a> {
         match callee.map(|callee| (callee.kind(), self.plain(callee))) {
             Some(("identifier", Given::Name(name))) => match self.plain(node) {
                 Given::Loaded(spec) => Given::Loaded(spec),
-                _ => Given::Made(name),
+                _ => self
+                    .tried(node, name)
+                    .map(Given::Tried)
+                    .or_else(|| self.object(node, name).map(Given::Object))
+                    .unwrap_or(Given::Made(name)),
             },
             Some(("dot_index_expression", Given::Member(table, field))) => {
                 Given::MadeMember(table, field)
@@ -931,6 +1168,40 @@ impl<'a> Scopes<'a> {
             (None, Some(spec)) => Given::LoadedMember(spec, field),
             _ => Given::Other,
         }
+    }
+
+    /// `rows` of `pcall(require, "rows")`
+    fn tried(&self, call: tree_sitter::Node, name: &str) -> Option<&'a str> {
+        let arguments = parts(call.child_by_field_name("arguments")?);
+        let [loader, spec] = arguments.as_slice() else {
+            return None;
+        };
+        if name != "pcall" || self.identifier(*loader)? != "require" {
+            return None;
+        }
+        spec.child_by_field_name("content")?
+            .utf8_text(self.source)
+            .ok()
+    }
+
+    /// `Row` of `setmetatable({}, Row)` and `setmetatable({}, { __index = Row })`
+    fn object(&self, call: tree_sitter::Node, name: &str) -> Option<&'a str> {
+        let arguments = parts(call.child_by_field_name("arguments")?);
+        let [_, class] = arguments.as_slice() else {
+            return None;
+        };
+        if name != "setmetatable" {
+            return None;
+        }
+        if class.kind() != "table_constructor" {
+            return self.identifier(*class);
+        }
+        let indexed = parts(*class).into_iter().rev().find(|field| {
+            field
+                .child_by_field_name("name")
+                .is_some_and(|name| self.identifier(name) == Some("__index"))
+        })?;
+        self.identifier(indexed.child_by_field_name("value")?)
     }
 
     fn spec(&self, call: tree_sitter::Node) -> Option<&'a str> {
@@ -976,7 +1247,19 @@ impl<'a> Scopes<'a> {
             Given::Made(name) => self.made(Given::Name(name)),
             Given::MadeMember(owner, field) => self.made(Given::Member(owner, field)),
             Given::MadeLoaded(spec, field) => self.made(Given::LoadedMember(spec, field)),
-            Given::LoadedMember(..) | Given::Function | Given::Other => Name::default(),
+            Given::Object(table) => {
+                let class = self.value(Given::Name(table));
+                if class.starts_with('@') && class.ends_with('/') {
+                    format!("({class})").into()
+                } else {
+                    format!("(={table})").into()
+                }
+            }
+            Given::LoadedMember(..)
+            | Given::Tried(_)
+            | Given::Indexed(_)
+            | Given::Function
+            | Given::Other => Name::default(),
         }
     }
 
@@ -985,7 +1268,9 @@ impl<'a> Scopes<'a> {
         let made = self.value(callee);
         let plain = !made.is_empty() && !made.contains(['(', facts::LUA_LOCAL_SEPARATOR]);
         if plain {
-            format!("({made})").into()
+            object_of(&self.results, &made)
+                .unwrap_or_else(|| format!("({made})"))
+                .into()
         } else {
             Name::default()
         }
@@ -1032,6 +1317,42 @@ fn parts(node: tree_sitter::Node<'_>) -> NodeList<'_> {
     node.named_children(&mut cursor)
         .filter(|child| !child.is_extra())
         .collect()
+}
+
+/// `(#3=Row)`: the object that a function of the file gives back, when it says which.
+fn object_of(results: &crate::domain::hash::FastMap<Name, Name>, function: &str) -> Option<String> {
+    let object = results.get(function).filter(|object| !object.is_empty())?;
+    Some(match object.strip_prefix("(=") {
+        Some(class) => format!("({function}={class}"),
+        None => object.to_string(),
+    })
+}
+
+/// `rows` of the receiver `require "rows"` or `require("rows")`.
+fn required(receiver: &str) -> Option<&str> {
+    let text = receiver.strip_prefix("require")?.trim();
+    let text = match text.strip_prefix('(') {
+        Some(inside) => inside.strip_suffix(')')?.trim(),
+        None => text,
+    };
+    let quote = text.chars().next().filter(|ch| matches!(ch, '"' | '\''))?;
+    let spec = text.strip_prefix(quote)?.strip_suffix(quote)?;
+    let plain = !spec.is_empty() && !spec.contains(['"', '\'', '\u{1e}', '\u{1f}']);
+    plain.then_some(spec)
+}
+
+/// The member of every module and object that a conditional value can be.
+fn member_of_each(value: &str, member: &str) -> Option<String> {
+    let mut choices = String::new();
+    for one in value
+        .strip_prefix(facts::LUA_LOCAL_SEPARATOR)?
+        .split(facts::LUA_LOCAL_SEPARATOR)
+    {
+        if one.starts_with('(') || one.starts_with('@') && one.ends_with('/') {
+            merge_choices(&mut choices, &format!("{one}{member}"));
+        }
+    }
+    (!choices.is_empty()).then_some(choices)
 }
 
 /// `xml.new` of `xml.new 'top' : addtag 'child'` and `Date` of `Date(2024):next()`: the first call

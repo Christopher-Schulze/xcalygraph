@@ -2,7 +2,7 @@
 //! An overload leaves when one argument cannot be passed to its parameter by the rules of the
 //! language; what the text does not tell leaves nobody out.
 
-use super::{Imports, Index, NONE, Outcome, Targets, split_list};
+use super::{Ids, Imports, Index, NONE, Outcome, Target, Targets, split_list};
 use crate::domain::facts::{self, Ref, SymKind};
 use crate::domain::filetype::FileType;
 use crate::domain::graph::Confidence;
@@ -13,14 +13,68 @@ use crate::extract::call_arguments::{csharp_type, jvm_type, kotlin_form};
 enum Argument<'t> {
     Unknown,
     Null,
-    /// A lambda or method reference.
-    Function,
-    Type(&'t str),
+    /// A lambda, with the number of its parameters, or a method reference.
+    Function(Option<usize>),
+    /// The name of a type, and the class of the project behind it where one is known.
+    Type(&'t str, u32),
+}
+
+/// A type by its name and its class of the project, `NONE` for one of the platform.
+type Held<'t> = (&'t str, u32);
+
+/// An overload that takes the arguments.
+struct Taking<'t> {
+    symbol: u32,
+    fits: Vec<Fit<'t>>,
+    /// The written type of the parameter of each argument, with its type arguments.
+    types: Vec<&'t str>,
+    /// The type parameters of the method itself.
+    variables: Vec<&'t str>,
+    /// A parameter goes without an argument: an optional one or an empty list.
+    spare: bool,
+}
+
+impl Taking<'_> {
+    /// Whether the type of a parameter names a type parameter of the method.
+    fn is_open(&self, at: usize) -> bool {
+        self.types
+            .get(at)
+            .is_some_and(|written| type_words(written).any(|word| self.variables.contains(&word)))
+    }
+
+    /// Whether two overloads take the same type for an argument: `List<Row>` is no `List<Cell>`,
+    /// a type parameter can be either.
+    fn same_type(&self, other: &Self, at: usize) -> bool {
+        match (self.types.get(at), other.types.get(at)) {
+            (Some(ours), Some(theirs)) => {
+                let (mut left, mut right) = (type_words(ours), type_words(theirs));
+                loop {
+                    match (left.next(), right.next()) {
+                        (None, None) => return true,
+                        (Some(one), Some(next)) => {
+                            let open =
+                                self.variables.contains(&one) || other.variables.contains(&next);
+                            if one != next && !open {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            _ => match (self.fits.get(at), other.fits.get(at)) {
+                (Some(ours), Some(theirs)) => ours.1 == theirs.1,
+                _ => false,
+            },
+        }
+    }
 }
 
 /// How well an argument fits a parameter: the type itself, a wider number (the nearest first),
 /// a type above it (the nearest first), its wrapper, or nothing that speaks against it.
-const SAME: u8 = 40;
+const SAME: u8 = 41;
+/// A type parameter of C# becomes the type itself; the same type without one comes first.
+const GENERIC: u8 = 40;
 const WIDER: u8 = 39;
 const ABOVE: u8 = 20;
 const WRAPPED: u8 = 5;
@@ -58,7 +112,8 @@ const FINAL: [&str; 12] = [
     "Guid",
 ];
 
-/// Interfaces of final classes of the platform that parameters name.
+/// All types above final classes of the platform. The type that the text states decides, so only a
+/// complete list may exclude a parameter.
 const INTERFACES: [(&str, &[&str]); 4] = [
     (
         "String",
@@ -66,18 +121,34 @@ const INTERFACES: [(&str, &[&str]); 4] = [
             "CharSequence",
             "Comparable",
             "Serializable",
+            "Constable",
+            "ConstantDesc",
             "Object",
             "IEnumerable",
+            "ICloneable",
             "IComparable",
             "IConvertible",
             "IEquatable",
+            "IParsable",
+            "ISpanParsable",
             "ReadOnlySpan",
+            // Types of .NET that a string becomes without a cast.
+            "PathString",
+            "StringSegment",
+            "StringValues",
+            "XName",
+            "XNamespace",
         ],
     ),
     // `typeof(Row)` in C#
     (
         "Type",
-        &["MemberInfo", "ICustomAttributeProvider", "Object"],
+        &[
+            "MemberInfo",
+            "ICustomAttributeProvider",
+            "IReflect",
+            "Object",
+        ],
     ),
     (
         "Class",
@@ -86,13 +157,126 @@ const INTERFACES: [(&str, &[&str]); 4] = [
             "GenericDeclaration",
             "AnnotatedElement",
             "Serializable",
+            "Constable",
+            "TypeDescriptor",
+            "OfField",
             "Object",
         ],
     ),
     (
         "StringBuilder",
-        &["CharSequence", "Appendable", "Serializable", "Object"],
+        &[
+            "CharSequence",
+            "Appendable",
+            "Comparable",
+            "Serializable",
+            "ISerializable",
+            "Object",
+        ],
     ),
+];
+
+const NUMBER: &[&str] = &[
+    "Number",
+    "Comparable",
+    "Serializable",
+    "Constable",
+    "ConstantDesc",
+    "Object",
+];
+const BOXED: &[&str] = &["Comparable", "Serializable", "Constable", "Object"];
+const READER: &[&str] = &["Reader", "Readable", "Closeable", "AutoCloseable", "Object"];
+const WRITER: &[&str] = &[
+    "Writer",
+    "Appendable",
+    "Closeable",
+    "Flushable",
+    "AutoCloseable",
+    "Object",
+];
+
+/// All types above some more types of Java. Other languages use the same names for their own.
+const JAVA_TYPES: [(&str, &[&str]); 20] = [
+    ("Byte", NUMBER),
+    ("Short", NUMBER),
+    ("Integer", NUMBER),
+    ("Long", NUMBER),
+    ("Float", NUMBER),
+    ("Double", NUMBER),
+    ("Boolean", BOXED),
+    ("Character", BOXED),
+    ("Closeable", &["AutoCloseable", "Object"]),
+    ("AutoCloseable", &["Object"]),
+    ("StringReader", READER),
+    ("BufferedReader", READER),
+    ("StringWriter", WRITER),
+    ("PrintWriter", WRITER),
+    ("BufferedWriter", WRITER),
+    ("Collection", &["Iterable", "Object"]),
+    (
+        "List",
+        &["Collection", "SequencedCollection", "Iterable", "Object"],
+    ),
+    ("Set", &["Collection", "Iterable", "Object"]),
+    (
+        "ArrayList",
+        &[
+            "List",
+            "AbstractList",
+            "AbstractCollection",
+            "Collection",
+            "SequencedCollection",
+            "Iterable",
+            "RandomAccess",
+            "Cloneable",
+            "Serializable",
+            "Object",
+        ],
+    ),
+    (
+        "HashMap",
+        &["Map", "AbstractMap", "Cloneable", "Serializable", "Object"],
+    ),
+];
+
+/// All types above some more types of C#.
+const CSHARP_TYPES: [(&str, &[&str]); 2] = [
+    (
+        "List",
+        &[
+            "IList",
+            "ICollection",
+            "IEnumerable",
+            "IReadOnlyList",
+            "IReadOnlyCollection",
+            "Object",
+        ],
+    ),
+    (
+        "Dictionary",
+        &[
+            "IDictionary",
+            "IReadOnlyDictionary",
+            "ICollection",
+            "IReadOnlyCollection",
+            "IEnumerable",
+            "ISerializable",
+            "IDeserializationCallback",
+            "Object",
+        ],
+    ),
+];
+
+/// Types that every array of C# has or becomes without a cast.
+const ARRAY: [&str; 8] = [
+    "Array",
+    "IList",
+    "ICollection",
+    "IEnumerable",
+    "IReadOnlyList",
+    "IReadOnlyCollection",
+    "ReadOnlySpan",
+    "Span",
 ];
 
 impl Index<'_> {
@@ -107,6 +291,7 @@ impl Index<'_> {
         targets: &Targets,
         confidence: Confidence,
     ) -> Option<Outcome> {
+        let (types, forms) = counted(forms);
         let forms: Vec<&str> = forms.split(',').filter(|form| !form.is_empty()).collect();
         let names: Vec<Option<&str>> = forms.iter().map(|form| named(form).0).collect();
         let arguments: Vec<Argument<'_>> = forms
@@ -118,11 +303,29 @@ impl Index<'_> {
             .flatten()
             .unwrap_or_default();
         let receiver = self.argument(file, imports, reference, &receiver_form);
-        let telling = arguments
+        let mut open: Vec<u32> = targets.iter().map(|&(symbol, _)| symbol).collect();
+        // `Load<Row>()` means a method with one type parameter.
+        let generic = |symbol: &u32| {
+            let name = &self.symbols[*symbol as usize].name;
+            csharp_variables(self.header(*symbol), name).len() == types
+        };
+        if types > 0 && open.iter().any(generic) {
+            open.retain(generic);
+        }
+        // An implementation that takes another number of arguments is none of this call.
+        if open
             .iter()
-            .chain([&receiver])
-            .any(|argument| *argument != Argument::Unknown);
-        if !telling && names.iter().all(Option::is_none) {
+            .any(|&symbol| self.takes(symbol, reference.arity))
+        {
+            open.retain(|&symbol| self.takes(symbol, reference.arity));
+        }
+        if open
+            .iter()
+            .any(|&symbol| self.accessible(file, reference, symbol))
+        {
+            open.retain(|&symbol| self.accessible(file, reference, symbol));
+        }
+        if arguments.is_empty() && receiver == Argument::Unknown && open.len() == targets.len() {
             return None;
         }
         let owner = |symbol: u32| {
@@ -133,14 +336,13 @@ impl Index<'_> {
         };
         let mut kept: Targets = Targets::new();
         let mut owners = 0;
-        let mut open: Vec<u32> = targets.iter().map(|&(symbol, _)| symbol).collect();
         while let Some(&first) = open.first() {
             let (group, rest): (Vec<u32>, Vec<u32>) = open
                 .iter()
                 .partition(|&&symbol| owner(symbol) == owner(first));
             open = rest;
             owners += 1;
-            let fitting: Vec<(u32, Vec<Fit<'_>>)> = group
+            let fitting: Vec<Taking<'_>> = group
                 .iter()
                 .filter(|&&symbol| self.takes(symbol, reference.arity))
                 .filter(|&&symbol| {
@@ -153,54 +355,42 @@ impl Index<'_> {
                 })
                 .filter_map(|&symbol| {
                     self.fit(file, imports, reference, &arguments, &names, symbol)
-                        .map(|fit| (symbol, fit))
                 })
                 .collect();
-            // The most specific one fits every argument at least as well as each other. Of an
-            // unknown argument nothing is learned unless both take the same type.
-            // `log(String, T)` comes before `log(String, Object...)` for all but an array.
-            let plain = |argument: &Argument<'_>, ours: &Fit<'_>, theirs: &Fit<'_>| {
-                // One `object` is an element of the list before it is a type argument.
-                ours.0 != UNSEEN
-                    && matches!(argument, Argument::Type(name)
-                    if !name.ends_with("[]") && *name != "Object")
-                    && theirs.1.ends_with("...")
-                    && !ours.1.ends_with("...")
-            };
-            let beats = |ours: &[Fit<'_>], theirs: &[Fit<'_>]| {
-                !theirs.iter().any(|theirs| theirs.0 == UNSEEN)
-                    && arguments.iter().zip(ours.iter().zip(theirs)).any(
-                        |(argument, (ours, theirs))| {
-                            ours.0 > theirs.0 || plain(argument, ours, theirs)
-                        },
-                    )
-                    && arguments.iter().zip(ours.iter().zip(theirs)).all(
-                        |(argument, (ours, theirs))| match argument {
-                            Argument::Type(_) => {
-                                ours.0 >= theirs.0 || plain(argument, ours, theirs)
-                            }
-                            _ => ours.1 == theirs.1,
-                        },
-                    )
-            };
-            let best = fitting.iter().find(|(symbol, fit)| {
-                fitting
-                    .iter()
-                    .all(|(other, theirs)| symbol == other || beats(fit, theirs))
-            });
+            // Java chooses among the methods of the class and of all above it.
+            let mut all: Vec<Taking<'_>> = Vec::new();
+            if self.file_type(file) == Some(FileType::Java) && !fitting.is_empty() {
+                let above = self.methods_above(first, &group).into_iter();
+                let above = above.filter(|&method| self.takes(method, reference.arity));
+                all.extend(above.filter_map(|method| {
+                    self.fit(file, imports, reference, &arguments, &names, method)
+                }));
+            }
+            let candidates: Vec<&Taking<'_>> = fitting.iter().chain(&all).collect();
+            let best = self.best(file, imports, reference, &arguments, &candidates);
             match best {
-                Some((symbol, _)) => kept.push((*symbol, confidence)),
+                Some(best) => kept.push((best, confidence)),
                 None if fitting.is_empty() => {
-                    kept.extend(group.iter().map(|&symbol| (symbol, Confidence::Inferred)));
+                    // `Visit(node)` beside `override Visit(Leaf leaf)` runs the method above.
+                    let above =
+                        self.inherited_method(file, imports, reference, &arguments, &names, first);
+                    match above {
+                        Some(above) if kept.iter().any(|&(symbol, _)| symbol == above) => {}
+                        Some(above) => kept.push((above, confidence)),
+                        None => {
+                            kept.extend(group.iter().map(|&symbol| (symbol, Confidence::Inferred)));
+                        }
+                    }
                 }
                 None => kept.extend(
                     fitting
                         .iter()
-                        .map(|&(symbol, _)| (symbol, Confidence::Inferred)),
+                        .map(|taking| (taking.symbol, Confidence::Inferred)),
                 ),
             }
         }
-        if kept.len() == targets.len() {
+        let same = |&(symbol, _): &(u32, Confidence)| targets.iter().any(|it| it.0 == symbol);
+        if kept.len() == targets.len() && kept.iter().all(same) {
             return None;
         }
         // Overloads of one class were inferred only because there were several.
@@ -219,6 +409,193 @@ impl Index<'_> {
             target.1 = confidence;
         }
         Some(Outcome::Targets(kept, confidence))
+    }
+
+    /// The overload that comes before all others.
+    fn best(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        arguments: &[Argument<'_>],
+        candidates: &[&Taking<'_>],
+    ) -> Option<u32> {
+        let best = candidates.iter().find(|ours| {
+            candidates.iter().all(|theirs| {
+                ours.symbol == theirs.symbol
+                    || self.beats(file, imports, reference, arguments, ours, theirs)
+            })
+        });
+        best.map(|best| best.symbol)
+    }
+
+    /// The methods of the name of one in the classes above its own, without those that a method
+    /// below overrides.
+    fn methods_above(&self, method: u32, own: &[u32]) -> Vec<u32> {
+        let name = self.symbols[method as usize].name;
+        let shape = |method: u32| {
+            let list = parameters(self.header(method), &name)?;
+            Some(list.into_iter().map(simple).collect::<Vec<_>>())
+        };
+        let mut shapes: Vec<_> = own.iter().map(|&method| shape(method)).collect();
+        let mut found = Vec::new();
+        let class = self.symbols[method as usize].parent;
+        let mut classes: Vec<u32> = self
+            .supertypes
+            .get(&class)
+            .map_or_else(Vec::new, |ids| ids.to_vec());
+        let mut at = 0;
+        while at < classes.len() {
+            let class = classes[at];
+            at += 1;
+            for method in self.members_direct(class, name.as_str()) {
+                let own = shape(method);
+                let hidden = before_name(&self.symbols[method as usize].signature, &name)
+                    .split_whitespace()
+                    .any(|word| word == "private");
+                if own.is_some() && !hidden && !shapes.contains(&own) {
+                    shapes.push(own);
+                    found.push(method);
+                }
+            }
+            for &parent in self.supertypes.get(&class).into_iter().flatten() {
+                if !classes.contains(&parent) {
+                    classes.push(parent);
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether a call can name a method: a private one belongs to its class, in Java to its file.
+    fn accessible(&self, file: u32, reference: &Ref, method: u32) -> bool {
+        let symbol = &self.symbols[method as usize];
+        let head = before_name(&symbol.signature, &symbol.name);
+        let states = |word: &str| head.split_whitespace().any(|stated| stated == word);
+        if self.file_type(symbol.file) == Some(FileType::Java) {
+            return symbol.file == file || !states("private");
+        }
+        // `void IStore.Load()` belongs to the interface.
+        if self.file_type(symbol.file) != Some(FileType::CSharp)
+            || symbol.parent == NONE
+            || head.is_empty()
+            || head.ends_with('.')
+            || ["public", "protected", "internal"].into_iter().any(states)
+            || self.symbols[symbol.parent as usize].kind == SymKind::Iface
+        {
+            return true;
+        }
+        // Parts of one class stand in several files.
+        let class = &self.symbols[symbol.parent as usize].name;
+        let around = |&class: &u32| self.type_around(self.symbols[class as usize].parent);
+        std::iter::successors(self.enclosing_type(file, reference.scope), around)
+            .any(|own| self.symbols[own as usize].name == *class)
+    }
+
+    /// Whether one overload comes before another: it fits every argument at least as well and one
+    /// better, or takes the same types and has no type parameters or leaves no parameter without an
+    /// argument.
+    fn beats(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        arguments: &[Argument<'_>],
+        ours: &Taking<'_>,
+        theirs: &Taking<'_>,
+    ) -> bool {
+        if theirs.fits.iter().any(|fit| fit.0 == UNSEEN) {
+            return false;
+        }
+        let own = self.symbols[ours.symbol as usize].file;
+        let csharp = self.file_type(own) == Some(FileType::CSharp);
+        let java = self.file_type(own) == Some(FileType::Java);
+        let (mut better, mut same) = (false, true);
+        let fits = arguments.iter().zip(ours.fits.iter().zip(&theirs.fits));
+        for (at, (argument, (left, right))) in fits.enumerate() {
+            let equal = ours.same_type(theirs, at);
+            same &= equal;
+            let single = left.0 != UNSEEN && right.1.ends_with("...") && !left.1.ends_with("...");
+            let array = matches!(argument, Argument::Type(name, _) if name.ends_with("[]"));
+            let last = java && left.1.ends_with("...") && !right.1.ends_with("...");
+            if last && !array && right.0 != UNSEEN {
+                // Java looks for a method of variable arity only where no other takes the arguments.
+                return false;
+            }
+            let ahead = match argument {
+                // `log(String, T)` comes before `log(String, Object...)` for all but an array; in C#
+                // the list only loses where its element fits no better.
+                Argument::Type(..) if csharp => left.0 > right.0 || single && left.0 == right.0,
+                Argument::Type(name, _) => {
+                    left.0 > right.0 || single && !array && (java || *name != "Object")
+                }
+                Argument::Function(_) if csharp => left.0 > right.0,
+                // `Source` and `lib.Source` have one short name.
+                Argument::Function(_) | Argument::Null => {
+                    !equal
+                        && self.narrower(
+                            file,
+                            imports,
+                            reference,
+                            (ours.symbol, left.1),
+                            (theirs.symbol, right.1),
+                        )
+                }
+                Argument::Unknown => false,
+            };
+            // Of an unknown argument nothing is learned unless both take the same type, nor of a
+            // known one where only the type arguments differ.
+            let level = match argument {
+                Argument::Type(..) => left.0 == right.0 && (equal || left.1 != right.1),
+                // `T` becomes the type of the argument, `object` only takes it.
+                Argument::Unknown if ours.is_open(at) != theirs.is_open(at) => false,
+                _ => equal && left.1.ends_with("...") == right.1.ends_with("..."),
+            };
+            if !ahead && !level {
+                return false;
+            }
+            better |= ahead;
+        }
+        // C# takes the method without type parameters first.
+        let plain = csharp && ours.variables.is_empty() && !theirs.variables.is_empty();
+        let generic = csharp && !ours.variables.is_empty() && theirs.variables.is_empty();
+        better || same && !generic && (plain || !ours.spare && theirs.spare)
+    }
+
+    /// Whether a parameter takes only values that another takes too: `null` and a lambda go to the
+    /// narrower.
+    fn narrower(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        ours: (u32, &str),
+        theirs: (u32, &str),
+    ) -> bool {
+        let shown = |name: &str| name != "?" && !name.ends_with("...");
+        if !shown(ours.1) || !shown(theirs.1) {
+            return false;
+        }
+        let fit = |from: (u32, &str), to: (u32, &str)| {
+            let own = self.symbols[from.0 as usize].file;
+            let scope = Some(from.0 - self.base[own as usize]);
+            let class = self.held_class(own, None, scope, from.1);
+            self.passes(
+                file,
+                imports,
+                reference,
+                &Argument::Type(from.1, class),
+                to.1,
+                to.0,
+                &[],
+            )
+        };
+        match (fit(ours, theirs), fit(theirs, ours)) {
+            (Some(_), None) => true,
+            // What the project states to stand below cannot stand above as well.
+            (Some(up), Some(down)) => up > POSSIBLE && down == POSSIBLE,
+            _ => false,
+        }
     }
 
     /// The member `to` of `bind(row).to(..)`: the result of the method that `bind` was found to be
@@ -262,12 +639,13 @@ impl Index<'_> {
             self.file_type(self.symbols[symbol as usize].file),
             Some(FileType::CSharp | FileType::Kotlin | FileType::Scala | FileType::Groovy)
         );
+        let header = self.header(symbol);
         if counted {
             let symbol = &self.symbols[symbol as usize];
             // `store.Save(1)` of `Save(this Store store, int id)`
             let extension = symbol.signature.contains("(this ");
             let arity = usize::from(arity);
-            return super::parameter_count(&symbol.signature, &symbol.name).is_none_or(
+            return super::parameter_count(header, &symbol.name).is_none_or(
                 |(required, total, open)| {
                     arity == usize::from(facts::NO_ARITY)
                         || (required..=total).contains(&arity)
@@ -277,7 +655,7 @@ impl Index<'_> {
             );
         }
         let symbol = &self.symbols[symbol as usize];
-        let count = parameters(&symbol.signature, &symbol.name).map(|list| {
+        let count = parameters(header, &symbol.name).map(|list| {
             (
                 list.len(),
                 list.last().is_some_and(|last| last.ends_with("...")),
@@ -290,9 +668,51 @@ impl Index<'_> {
         })
     }
 
+    /// Puts the inherited method in the place of one that does not take the arguments and drops what
+    /// takes another number of them: `rows.add(1)` is no `add(int, int)`, but the method of a library.
+    pub(super) fn retain_callable(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        forms: Option<&str>,
+        targets: &mut Targets,
+    ) {
+        let parent = |symbol: u32| self.symbols[symbol as usize].parent;
+        let taking: Vec<u32> = targets
+            .iter()
+            .filter(|(symbol, _)| self.takes(*symbol, reference.arity))
+            .map(|&(symbol, _)| parent(symbol))
+            .collect();
+        let several = targets.len() > 1;
+        let mut changed = false;
+        for (symbol, _) in targets.iter_mut() {
+            // Another overload of the class takes them.
+            if several && taking.contains(&parent(*symbol)) {
+                continue;
+            }
+            let inherited = self.inherited_overload(file, imports, reference, forms, *symbol);
+            if let Some(inherited) = inherited {
+                *symbol = inherited;
+                changed = true;
+            }
+        }
+        if changed && several {
+            targets.sort_unstable();
+            targets.dedup_by_key(|(symbol, _)| *symbol);
+        }
+        targets.retain(|(symbol, _)| {
+            let target = &self.symbols[*symbol as usize];
+            // Kotlin and Groovy have parameters that Java does not see as such.
+            !target.kind.is_callable()
+                || self.file_type(target.file) != self.file_type(file)
+                || self.takes(*symbol, reference.arity)
+        });
+    }
+
     /// The inherited method that takes the arguments where the method of that name in the class
     /// itself does not: `json.getAsObject()` beside `getAsObject(String)`.
-    pub(super) fn inherited_overload(
+    fn inherited_overload(
         &self,
         file: u32,
         imports: &Imports,
@@ -300,24 +720,46 @@ impl Index<'_> {
         forms: Option<&str>,
         symbol: u32,
     ) -> Option<u32> {
-        let arguments: Vec<Argument<'_>> = forms
-            .map(|forms| {
-                let forms = forms.split(',');
-                forms
-                    .map(|form| self.argument(file, imports, reference, form))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let takes = |symbol: u32| {
+        let (_, forms) = counted(forms.unwrap_or_default());
+        let forms = forms.split(',').filter(|form| !form.is_empty()).map(named);
+        let (names, arguments): (Vec<Option<&str>>, Vec<Argument<'_>>) = forms
+            .map(|(name, form)| (name, self.argument(file, imports, reference, form)))
+            .unzip();
+        self.inherited_method(file, imports, reference, &arguments, &names, symbol)
+    }
+
+    fn inherited_method(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        arguments: &[Argument<'_>],
+        names: &[Option<&str>],
+        symbol: u32,
+    ) -> Option<u32> {
+        let fit = |symbol: u32| {
             self.takes(symbol, reference.arity)
-                && (arguments.is_empty()
-                    || self
-                        .fit(file, imports, reference, &arguments, &[], symbol)
-                        .is_some())
+                .then(|| self.fit(file, imports, reference, arguments, names, symbol))
+                .flatten()
         };
         let class = self.symbols[symbol as usize].parent;
-        if class == NONE || !self.symbols[symbol as usize].kind.is_callable() || takes(symbol) {
+        if class == NONE || !self.symbols[symbol as usize].kind.is_callable() {
             return None;
+        }
+        if let Some(own) = fit(symbol) {
+            // `visit(Object)` of the class comes behind `visit(Node)` of one above in Java.
+            if self.file_type(file) != Some(FileType::Java) || arguments.is_empty() {
+                return None;
+            }
+            let above: Vec<Taking<'_>> = self
+                .methods_above(symbol, &[symbol])
+                .into_iter()
+                .filter_map(fit)
+                .collect();
+            let candidates: Vec<&Taking<'_>> = above.iter().chain([&own]).collect();
+            return self
+                .best(file, imports, reference, arguments, &candidates)
+                .filter(|best| *best != symbol);
         }
         let name = self.symbols[symbol as usize].name;
         let mut classes: Vec<u32> = self.supertypes.get(&class)?.to_vec();
@@ -325,12 +767,13 @@ impl Index<'_> {
         while at < classes.len() {
             let class = classes[at];
             at += 1;
-            let fitting = self
-                .members_direct(class, name.as_str())
-                .into_iter()
-                .find(|&member| takes(member));
-            if fitting.is_some() {
-                return fitting;
+            let members = self.members_direct(class, name.as_str());
+            let fitting: Vec<Taking<'_>> = members.into_iter().filter_map(fit).collect();
+            let candidates: Vec<&Taking<'_>> = fitting.iter().collect();
+            if let Some(first) = fitting.first() {
+                let best = self.best(file, imports, reference, arguments, &candidates);
+                // Of several that fit alike none is certain.
+                return best.or_else(|| (fitting.len() == 1).then_some(first.symbol));
             }
             for &parent in self.supertypes.get(&class).into_iter().flatten() {
                 if !classes.contains(&parent) {
@@ -348,94 +791,164 @@ impl Index<'_> {
         reference: &Ref,
         form: &'t str,
     ) -> Argument<'t> {
+        if form.contains('|') {
+            let mut sides = form
+                .split('|')
+                .map(|side| self.argument(file, imports, reference, side));
+            let first = sides.next().unwrap_or(Argument::Unknown);
+            return sides.fold(first, either);
+        }
+        if let Some(parts) = form.strip_prefix('+') {
+            let parts = parts.split('+');
+            let parts = parts.map(|part| self.argument(file, imports, reference, part));
+            return arithmetic(self.file_type(file), parts);
+        }
         if let Some(name) = form.strip_prefix('=') {
-            return Argument::Type(name);
+            return Argument::Type(name, NONE);
+        }
+        if let Some(parameters) = form.strip_prefix("->") {
+            return Argument::Function(parameters.parse().ok());
         }
         let Some(path) = form.strip_prefix('@') else {
-            return match form {
-                "null" => Argument::Null,
-                "->" => Argument::Function,
-                _ => Argument::Unknown,
+            return if form == "null" {
+                Argument::Null
+            } else {
+                Argument::Unknown
             };
         };
         let own = self.enclosing_type(file, reference.scope);
+        let csharp = self.file_type(file) == Some(FileType::CSharp);
         let kotlin = matches!(
             self.file_type(file),
             Some(FileType::Kotlin | FileType::Scala | FileType::Groovy)
         );
+        // The keywords of the languages in the words that they share here.
+        let shared = |name: &'t str| {
+            if csharp {
+                csharp_type(simple(name))
+            } else if name.ends_with("[]") {
+                name
+            } else if kotlin {
+                jvm_type(simple(name))
+            } else {
+                simple(name)
+            }
+        };
+        let held = |name: &'t str| {
+            let class = self.held_class(file, Some(imports), reference.scope, name);
+            (name, class)
+        };
         let mut parts = path.split('.');
         let first = parts.next().unwrap_or_default();
-        let mut found = if first == "this" {
-            own.map(|class| self.symbols[class as usize].name.as_str())
+        let mut found: Option<Held<'t>> = if first == "this" {
+            own.map(|class| (self.symbols[class as usize].name.as_str(), class))
         } else if let Some(called) = first.strip_suffix("()") {
             own.and_then(|class| self.part_type(class, first))
+                .or_else(|| {
+                    // `named("x")` of a class around this one or of a static import
+                    let mut methods = self.enclosing_members(file, reference.scope, called);
+                    if let Some(Target::Symbols(imported)) = imports.names.get(called)
+                        && methods.is_empty()
+                    {
+                        methods = imported.clone();
+                    }
+                    self.shared_result(&methods, called)
+                })
                 // `Row(1)`
                 .or_else(|| {
                     let class = kotlin && called.starts_with(char::is_uppercase);
-                    (class && self.types_by_name.contains_key(called)).then_some(called)
+                    (class && self.types_by_name.contains_key(called)).then(|| held(called))
                 })
-                .or_else(|| kotlin.then(|| self.function_result("", called)).flatten())
-        } else if kotlin && matches!(first, "KClass" | "Class") {
-            Some(first)
-        } else {
-            self.binding(file, reference.scope, first, reference.line, reference.byte)
-                .filter(|binding| binding.declared)
-                .map(|binding| binding.type_name.as_str())
-                // `val row = Row(1)`
                 .or_else(|| {
-                    let binding = kotlin
-                        .then(|| {
-                            self.binding(
-                                file,
-                                reference.scope,
-                                first,
-                                reference.line,
-                                reference.byte,
-                            )
-                        })
-                        .flatten()?;
-                    let (types, _) = self.binding_type(file, imports, reference.scope, binding)?;
-                    let name = self.symbols[*types.first()? as usize].name.as_str();
-                    let same = |&class: &u32| self.symbols[class as usize].name.as_str() == name;
-                    types.iter().all(same).then_some(name)
+                    kotlin
+                        .then(|| self.function_result("", called))
+                        .flatten()
+                        .map(held)
                 })
-                .or_else(|| self.field_type(own?, first))
+        } else if kotlin && matches!(first, "KClass" | "Class") {
+            Some((first, NONE))
+        } else if let Some(binding) =
+            self.binding(file, reference.scope, first, reference.line, reference.byte)
+        {
+            let name = binding.type_name.as_str();
+            let kept = name.strip_prefix(facts::FULL_TYPE_PREFIX);
+            let name = kept.map_or(name, |kept| kept.split('<').next().unwrap_or(kept));
+            if binding.declared && !name.contains(':') {
+                Some(held(name))
+            } else {
+                // `var row = Row(1)`, `var row = store.open()`
+                self.binding_type(file, imports, reference.scope, binding)
+                    .and_then(|(types, _)| self.one_name(&types))
+            }
+        } else {
+            let around = |&class: &u32| self.type_around(self.symbols[class as usize].parent);
+            std::iter::successors(own, around)
+                .find_map(|class| self.held_field(class, first))
                 // `Color.RED`, `Rows.of(1)`
-                .or_else(|| self.types_by_name.get(first).map(|_| first))
+                .or_else(|| {
+                    let class = self.types_by_name.contains_key(first);
+                    class.then(|| held(first))
+                })
                 .or_else(|| {
                     let class = self.constant_class(file, imports, reference, first)?;
-                    Some(self.symbols[class as usize].name.as_str())
+                    Some((self.symbols[class as usize].name.as_str(), class))
+                })
+                // `Integer.valueOf(1)`
+                .or_else(|| {
+                    let class = path.contains('.') && first.starts_with(char::is_uppercase);
+                    class.then_some((first, NONE))
                 })
         };
         for part in parts {
-            found = found.and_then(|name| {
-                match self
-                    .types_by_name
-                    .get(simple(name))
-                    .map(|ids| ids.as_slice())
-                {
-                    Some([only]) => self.part_type(*only, part).or_else(|| {
-                        let called = part.strip_suffix("()").filter(|_| kotlin)?;
-                        self.function_result(simple(name), called)
-                    }),
-                    None if kotlin => self.function_result(simple(name), part.strip_suffix("()")?),
-                    _ => None,
+            // `table.rows[0]` is an element where the class says that `rows` is an array.
+            let read = part;
+            let part = part.trim_end_matches("[]");
+            found = found.and_then(|(name, class)| {
+                if name.ends_with("[]") {
+                    return matches!(part, "length" | "Length").then_some(("int", NONE));
                 }
+                let stated = (class != NONE)
+                    .then(|| self.part_type(class, part))
+                    .flatten();
+                stated
+                    .or_else(|| {
+                        let called = part.strip_suffix("()").filter(|_| kotlin)?;
+                        self.function_result(simple(name), called).map(held)
+                    })
+                    .or_else(|| platform_result(shared(name), part).map(|name| (name, NONE)))
             });
-        }
-        match found.map(simple) {
-            Some(name) if !name.is_empty() && !is_variable(name) => {
-                let csharp = self.file_type(file) == Some(FileType::CSharp);
-                Argument::Type(if csharp {
-                    csharp_type(name)
-                } else if kotlin {
-                    jvm_type(name)
-                } else {
-                    name
-                })
+            let pairs = (read.len() - part.len()) / 2;
+            for _ in 0..pairs {
+                found = found.and_then(|(name, _)| Some(held(name.strip_suffix("[]")?)));
             }
+        }
+        match found {
+            Some((name, class)) if !name.is_empty() => Argument::Type(shared(name), class),
             _ => Argument::Unknown,
         }
+    }
+
+    /// The class of the project that a type name means in a file; `NONE` for no or several ones and
+    /// for a type of a library that has the name of one.
+    fn held_class(
+        &self,
+        file: u32,
+        imports: Option<&Imports>,
+        scope: Option<u32>,
+        name: &str,
+    ) -> u32 {
+        match self.resolve_type(file, imports, scope, name) {
+            Some((types, _)) if types.len() == 1 => types[0],
+            _ => NONE,
+        }
+    }
+
+    /// The name that all of some classes have, with the class if it is one.
+    fn one_name(&self, classes: &[u32]) -> Option<Held<'_>> {
+        let &first = classes.first()?;
+        let name = |class: u32| self.symbols[class as usize].name.as_str();
+        let same = classes.iter().all(|&class| name(class) == name(first));
+        same.then(|| (name(first), if classes.len() == 1 { first } else { NONE }))
     }
 
     /// The result that all Kotlin functions `name` outside of a class share, or all that extend the
@@ -461,39 +974,55 @@ impl Index<'_> {
 
     /// The type of `name` or `name()` of a class: a field, a constant of an enum, or the result
     /// that all methods of the name share.
-    fn part_type(&self, class: u32, part: &str) -> Option<&str> {
+    fn part_type(&self, class: u32, part: &str) -> Option<Held<'_>> {
+        let symbol = &self.symbols[class as usize];
         let Some(method) = part.strip_suffix("()") else {
-            let symbol = &self.symbols[class as usize];
             let constant = symbol.kind == SymKind::Enum
                 && self
                     .members(class, part)
                     .iter()
                     .any(|&member| self.symbols[member as usize].kind == SymKind::Const);
             return if constant {
-                Some(symbol.name.as_str())
+                Some((symbol.name.as_str(), class))
             } else {
-                self.field_type(class, part)
+                self.held_field(class, part)
             };
         };
-        let mut results = self.members(class, method).into_iter().map(|member| {
-            let symbol = &self.symbols[member as usize];
+        let methods = self.members(class, method);
+        match method {
+            "name" if methods.is_empty() && symbol.kind == SymKind::Enum => Some(("String", NONE)),
+            "ordinal" if methods.is_empty() && symbol.kind == SymKind::Enum => Some(("int", NONE)),
+            _ => self.shared_result(&methods, method),
+        }
+    }
+
+    /// The result that all methods of a name share. An argument is no call of one without a result.
+    fn shared_result(&self, methods: &[u32], name: &str) -> Option<Held<'_>> {
+        let mut results = methods.iter().filter_map(|&method| {
+            let symbol = &self.symbols[method as usize];
+            let signature = symbol.signature.as_str();
+            let head = before_name(signature, name);
+            if head.ends_with("void") {
+                return None;
+            }
             // A result with type arguments of its own, or an array, says too little.
-            let plain = !type_variables(&symbol.signature)
-                .iter()
-                .any(|variable| self.returns.get(&member) == Some(variable))
-                && !symbol
-                    .signature
-                    .split(&format!(" {method}("))
-                    .next()
-                    .unwrap_or_default()
-                    .ends_with("[]");
-            self.returns.get(&member).copied().filter(|_| plain)
+            let result = self.returns.get(&method).copied().filter(|result| {
+                !head.trim_end_matches('?').ends_with("[]")
+                    && !self.is_type_variable(symbol.file, result)
+                    && !type_variables(signature).contains(result)
+                    && !csharp_variables(signature, name).contains(result)
+            });
+            Some(result.map(|result| {
+                let scope = Some(method - self.base[symbol.file as usize]);
+                (result, self.held_class(symbol.file, None, scope, result))
+            }))
         });
         let first = results.next()??;
         results.all(|result| result == Some(first)).then_some(first)
     }
 
-    fn field_type(&self, class: u32, field: &str) -> Option<&str> {
+    /// The type of a field of a class or of one above it.
+    fn held_field(&self, class: u32, field: &str) -> Option<Held<'_>> {
         let mut classes = vec![class];
         let mut at = 0;
         while at < classes.len() {
@@ -502,7 +1031,17 @@ impl Index<'_> {
             if let Some(&name) = self.field_types.get(&(class, field)) {
                 // `type:List<Row>` is a `List` here.
                 let kept = name.strip_prefix(facts::FULL_TYPE_PREFIX);
-                return Some(kept.map_or(name, |kept| kept.split('<').next().unwrap_or(kept)));
+                if kept.is_some_and(|kept| kept.contains('<') && kept.ends_with("[]")) {
+                    return None;
+                }
+                let name = kept.map_or(name, |kept| kept.split('<').next().unwrap_or(kept));
+                let file = self.symbols[class as usize].file;
+                // The class below says what the type parameter of the one above is.
+                if at > 1 && self.is_type_variable(file, name) {
+                    return None;
+                }
+                let scope = Some(class - self.base[file as usize]);
+                return Some((name, self.held_class(file, None, scope, name)));
             }
             for &parent in self.supertypes.get(&class).into_iter().flatten() {
                 if !classes.contains(&parent) {
@@ -513,8 +1052,22 @@ impl Index<'_> {
         None
     }
 
+    /// `T`, `E1` and in C# `TRow`: a type parameter, not a class.
+    fn is_type_variable(&self, file: u32, name: &str) -> bool {
+        let long = self.file_type(file) == Some(FileType::CSharp)
+            && name
+                .strip_prefix('T')
+                .is_some_and(|rest| rest.starts_with(char::is_uppercase))
+            && !self.types_by_name.contains_key(name);
+        long || is_variable(name)
+    }
+
     fn enclosing_type(&self, file: u32, scope: Option<u32>) -> Option<u32> {
-        let mut symbol = scope? + self.base[file as usize];
+        self.type_around(scope? + self.base[file as usize])
+    }
+
+    /// The type that a symbol is or stands in.
+    fn type_around(&self, mut symbol: u32) -> Option<u32> {
         while symbol != NONE && !self.symbols[symbol as usize].kind.is_type() {
             symbol = self.symbols[symbol as usize].parent;
         }
@@ -530,22 +1083,23 @@ impl Index<'_> {
         arguments: &[Argument<'_>],
         names: &[Option<&str>],
         symbol: u32,
-    ) -> Option<Vec<Fit<'_>>> {
+    ) -> Option<Taking<'_>> {
         let candidate = &self.symbols[symbol as usize];
         let csharp = self.file_type(candidate.file) == Some(FileType::CSharp);
+        let header = self.header(symbol);
         let colon = matches!(
             self.file_type(candidate.file),
             Some(FileType::Kotlin | FileType::Scala)
         );
         let stated = colon
-            .then(|| colon_parameters(&candidate.signature, &candidate.name))
+            .then(|| colon_parameters(header, &candidate.name))
             .flatten();
         let parameters = if colon {
             stated
                 .as_ref()
                 .map(|list| list.iter().map(|&(_, written)| written).collect())
         } else if csharp {
-            csharp_parameters(&candidate.signature, &candidate.name).map(|mut list| {
+            csharp_parameters(header, &candidate.name).map(|mut list| {
                 // `store.Load(1)` of `Load(this Store store, int id)`
                 let through_class = reference.qualifier.as_deref().is_some_and(|qualifier| {
                     candidate.parent != NONE
@@ -562,69 +1116,145 @@ impl Index<'_> {
                 list
             })
         } else {
-            parameters(&candidate.signature, &candidate.name)
+            parameters(header, &candidate.name)
+        };
+        let own = if csharp {
+            csharp_variables(header, &candidate.name)
+        } else if colon {
+            colon_variables(header)
+        } else {
+            type_variables(header)
+        };
+        let taking = |fits, types, spare| Taking {
+            symbol,
+            fits,
+            types,
+            variables: own.clone(),
+            spare,
         };
         let Some(parameters) = parameters else {
-            return Some(vec![
-                (UNSEEN, candidate.signature.as_str());
-                arguments.len()
-            ]);
+            let unseen = vec![(UNSEEN, candidate.signature.as_str()); arguments.len()];
+            return Some(taking(unseen, Vec::new(), false));
         };
-        let mut variables = if csharp {
-            Vec::new()
-        } else if colon {
-            colon_variables(&candidate.signature)
-        } else {
-            type_variables(&candidate.signature)
-        };
-        if csharp {
-            let class = (candidate.parent != NONE)
-                .then(|| &self.symbols[candidate.parent as usize])
-                .into_iter();
-            for symbol in class.chain([candidate]) {
-                variables.extend(csharp_variables(&symbol.signature, &symbol.name));
-            }
+        let mut variables = own.clone();
+        if csharp && candidate.parent != NONE {
+            let class = &self.symbols[candidate.parent as usize];
+            variables.extend(csharp_variables(&class.signature, &class.name));
         }
         let passes = |argument, parameter| {
             self.passes(
                 file, imports, reference, argument, parameter, symbol, &variables,
             )
         };
+        let spare =
+            reference.arity != facts::NO_ARITY && parameters.len() > usize::from(reference.arity);
         if arguments.is_empty() {
-            return Some(Vec::new());
+            return Some(taking(Vec::new(), Vec::new(), spare));
         }
         let last = *parameters.last()?;
-        let place = |at: usize| match names.get(at).copied().flatten() {
-            // `f(name = x)` needs a parameter of that name.
-            Some(name) => stated.as_ref().map_or(Some(usize::MAX), |list| {
-                list.iter().position(|&(known, _)| known == name)
-            }),
-            None => Some(at),
+        // `f(name = x)` and `f(name: x)` need a parameter of that name.
+        let known: Option<Vec<&str>> = match &stated {
+            Some(list) => Some(list.iter().map(|&(name, _)| name).collect()),
+            None if csharp && names.iter().any(Option::is_some) => {
+                // The receiver of an extension method is no argument.
+                csharp_names(header, &candidate.name)
+                    .map(|mut list| list.split_off(list.len().saturating_sub(parameters.len())))
+            }
+            None => None,
         };
-        arguments
+        // The receiver of an extension method is no argument.
+        let whole = parameter_list(header, &candidate.name, colon)
+            .map(|mut list| list.split_off(list.len().saturating_sub(parameters.len())))
+            .filter(|list| list.len() == parameters.len());
+        let place = |at: usize| match (names.get(at).copied().flatten(), &known) {
+            (None, _) => Some(Some(at)),
+            (Some(name), Some(list)) => list.iter().position(|known| *known == name).map(Some),
+            (Some(_), None) => Some(None),
+        };
+        if let Some(whole) = whole.as_ref().filter(|_| names.iter().any(Option::is_some)) {
+            // Named arguments leave out any parameter with a default value, but no other.
+            let given: Vec<usize> = (0..arguments.len()).filter_map(|at| place(at)?).collect();
+            let needed = |parameter: &str| {
+                !(parameter.contains('=')
+                    || ["params ", "vararg "]
+                        .iter()
+                        .any(|word| parameter.contains(word)))
+            };
+            let missing =
+                |(at, parameter): (usize, &&str)| needed(parameter) && !given.contains(&at);
+            if given.len() == arguments.len() && whole.iter().enumerate().any(missing) {
+                return None;
+            }
+        }
+        let types: Vec<&str> = whole.as_ref().map_or_else(Vec::new, |whole| {
+            let last = whole.len().saturating_sub(1);
+            (0..arguments.len())
+                .filter_map(|at| whole.get(place(at)??.min(last)))
+                .map(|parameter| written_type(parameter, colon))
+                .collect()
+        });
+        let types = if types.len() == arguments.len() {
+            types
+        } else {
+            Vec::new()
+        };
+        let fits: Option<Vec<Fit<'_>>> = arguments
             .iter()
             .enumerate()
-            .map(|(at, argument)| match parameters.get(place(at)?) {
-                Some(parameter) if !parameter.ends_with("...") => {
-                    Some((passes(argument, parameter)?, *parameter))
-                }
-                // Each further argument is an element, a single one may be the array.
-                _ if last.ends_with("...") => {
-                    let element = last.trim_end_matches("...");
-                    if element == "?" {
-                        return Some((POSSIBLE, last));
+            .map(|(at, argument)| {
+                let Some(place) = place(at)? else {
+                    return Some((POSSIBLE, "?"));
+                };
+                match parameters.get(place) {
+                    Some(parameter) if !parameter.ends_with("...") => {
+                        Some((passes(argument, parameter)?, *parameter))
                     }
-                    let array = matches!(argument, Argument::Type(name) if name.strip_suffix("[]").is_some_and(|of| of == element || of == "?"));
-                    let fit = if array {
-                        WRAPPED
-                    } else {
-                        passes(argument, element)?.min(WRAPPED)
-                    };
-                    Some((fit, last))
+                    // Each further argument is an element, a single one may be the array.
+                    _ if last.ends_with("...") => {
+                        let element = last.trim_end_matches("...");
+                        if element == "?" {
+                            let list = types.get(at).copied().unwrap_or_default();
+                            let list = list.trim_start_matches("params ");
+                            let array = list.ends_with("[]");
+                            let head = simple(list.split('<').next().unwrap_or(list));
+                            return match argument {
+                                // `params ReadOnlySpan<Row> rows` takes such a value as it is.
+                                Argument::Type(name, _) if csharp && !array && *name == head => {
+                                    Some((SAME, last))
+                                }
+                                Argument::Type("ReadOnlySpan" | "Span", _) if csharp && array => {
+                                    None
+                                }
+                                _ => Some((POSSIBLE, last)),
+                            };
+                        }
+                        let array = match argument {
+                            Argument::Type(name, _) => name.strip_suffix("[]"),
+                            _ => None,
+                        };
+                        let fit = match array {
+                            Some(of) if csharp && of == element => SAME,
+                            Some(of) if of == element || of == "?" => WRAPPED,
+                            // Java passes any array of objects as the list, C# makes a list of it
+                            // only where nothing else takes it.
+                            Some(of) if element == "Object" && !is_primitive(of) => {
+                                if csharp {
+                                    POSSIBLE
+                                } else {
+                                    WRAPPED
+                                }
+                            }
+                            // In C# the element decides like a parameter of its own.
+                            _ if csharp => passes(argument, element)?,
+                            _ => passes(argument, element)?.min(WRAPPED),
+                        };
+                        Some((fit, last))
+                    }
+                    _ => None,
                 }
-                _ => None,
             })
-            .collect()
+            .collect();
+        Some(taking(fits?, types, spare))
     }
 
     #[allow(
@@ -642,11 +1272,27 @@ impl Index<'_> {
         variables: &[&str],
     ) -> Option<u8> {
         let primitive = |name: &str| PRIMITIVES.iter().find(|(plain, _)| *plain == name);
+        let target_file = self.symbols[candidate as usize].file;
+        let target_scope = candidate - self.base[target_file as usize];
+        let csharp = self.file_type(target_file) == Some(FileType::CSharp);
+        // `jakarta.inject.Provider` of a library beside a `Provider` of the project
+        let written = parameter;
+        let parameter = if csharp { written } else { simple(written) };
         let open = variables.contains(&parameter) || is_variable(parameter);
-        let given = match argument {
+        let (given, class) = match argument {
             Argument::Unknown => return Some(POSSIBLE),
-            Argument::Null => return primitive(parameter).is_none().then_some(POSSIBLE),
-            Argument::Function => {
+            Argument::Null => return (!is_primitive(parameter)).then_some(POSSIBLE),
+            Argument::Function(count) => {
+                let takes = csharp
+                    .then(|| {
+                        delegate(parameter)
+                            .or_else(|| self.declared_delegate(target_file, target_scope, written))
+                    })
+                    .flatten();
+                if let Some(takes) = takes {
+                    // `(a, b) => a` is no `Action<Row>`.
+                    return count.is_none_or(|count| count == takes).then_some(ABOVE);
+                }
                 let value = primitive(parameter).is_some()
                     || FINAL.contains(&parameter)
                     || parameter == "Object"
@@ -654,10 +1300,7 @@ impl Index<'_> {
                     || parameter.ends_with("[]");
                 // A lambda is no value of a class of the project.
                 let class = !value && !open && {
-                    let target_file = self.symbols[candidate as usize].file;
-                    let scope = candidate - self.base[target_file as usize];
-                    let csharp = self.file_type(target_file) == Some(FileType::CSharp);
-                    self.resolve_type(target_file, None, Some(scope), parameter)
+                    self.resolve_type(target_file, None, Some(target_scope), written)
                         .is_some_and(|(types, _)| {
                             types.iter().all(|&class| {
                                 let kind = self.symbols[class as usize].kind;
@@ -668,9 +1311,24 @@ impl Index<'_> {
                 };
                 return (!value && !class).then_some(POSSIBLE);
             }
-            Argument::Type(name) => *name,
+            Argument::Type(name, class) => (*name, *class),
         };
-        if given == parameter {
+        // A number in the text: `small` fits every type of number, `constant` maybe.
+        let (given, constant) = match given {
+            "small" => ("int", Some(true)),
+            "constant" => ("int", Some(false)),
+            _ => (given, None),
+        };
+        let language = self.file_type(file);
+        if csharp && open {
+            return Some(GENERIC);
+        }
+        let delegate = csharp && parameter.split('<').next() == Some(given);
+        let same = given == parameter
+            && (csharp
+                || primitive(given).is_some()
+                || self.means_same(file, imports, reference, (given, class), candidate, written));
+        if same || delegate {
             return Some(SAME);
         }
         // `(Row) -> Unit` takes no value, a cut signature shows no type.
@@ -683,24 +1341,28 @@ impl Index<'_> {
         if parameter == "Object" || open {
             return Some(POSSIBLE);
         }
-        if let Some((plain, boxed)) = primitive(given) {
-            let wider: &[&str] = match *plain {
-                "byte" => &["short", "int", "long", "float", "double"],
-                "short" | "char" => &["int", "long", "float", "double"],
-                "int" => &["long", "float", "double", "decimal"],
-                "long" => &["float", "double", "decimal"],
-                "float" => &["double"],
-                _ => &[],
-            };
-            if let Some(steps) = wider.iter().position(|wide| *wide == parameter) {
-                return Some(WIDER - steps as u8);
-            }
-            if parameter == *boxed {
-                return Some(WRAPPED);
-            }
-            let shared = matches!(parameter, "Comparable" | "Serializable")
-                || parameter == "Number" && !matches!(*plain, "char" | "boolean");
-            return shared.then_some(POSSIBLE);
+        // A value of a type parameter is any class, but no number and no array.
+        if class == NONE && self.is_type_variable(file, given) {
+            let closed = primitive(parameter).is_some()
+                || FINAL.contains(&parameter)
+                || parameter.ends_with("[]");
+            return (!closed).then_some(POSSIBLE);
+        }
+        let numeric = primitive(given).is_some()
+            || language == Some(FileType::CSharp) && csharp_wider(given).is_some();
+        if numeric {
+            let declared = self.resolve_type(target_file, None, Some(target_scope), written);
+            let made = declared.is_some_and(|(types, _)| self.converts(&[], given, &types));
+            return number_fit(language, given, constant, parameter)
+                .or_else(|| made.then_some(WRAPPED));
+        }
+        if csharp && class != NONE && self.converts(&[class], parameter, &[]) {
+            return Some(WRAPPED);
+        }
+        if csharp && csharp_wider(parameter).is_some() {
+            // Only a type of a library that is not here can become a number.
+            let known = class != NONE || given.ends_with("[]") || is_platform(given);
+            return (!known).then_some(POSSIBLE);
         }
         if primitive(parameter).is_some() {
             // Only its own wrapper is unpacked.
@@ -710,34 +1372,188 @@ impl Index<'_> {
         if given == "Object" || FINAL.contains(&parameter) {
             return None;
         }
-        if let Some((_, interfaces)) = INTERFACES.iter().find(|(name, _)| *name == given) {
-            return interfaces.contains(&parameter).then_some(ABOVE);
+        let (mut given, mut parameter) = (given, parameter);
+        while let (Some(of), Some(to)) = (given.strip_suffix("[]"), parameter.strip_suffix("[]"))
+            && of.ends_with("[]")
+            && to.ends_with("[]")
+        {
+            (given, parameter) = (of, to);
         }
-        if given.ends_with("[]") != parameter.ends_with("[]") {
-            return None;
+        match (given.strip_suffix("[]"), parameter.strip_suffix("[]")) {
+            (None, None) => {}
+            (Some("?"), Some(_)) => return Some(POSSIBLE),
+            (Some(of), Some(to)) => {
+                let to = if csharp {
+                    csharp_type(to.trim_end_matches('?'))
+                } else {
+                    to
+                };
+                if of == to {
+                    return Some(SAME);
+                }
+                if is_primitive(of) || is_primitive(to) {
+                    return None;
+                }
+                let of = Argument::Type(of, NONE);
+                return self.passes(file, imports, reference, &of, to, candidate, variables);
+            }
+            (Some(_), None) if csharp && !ARRAY.contains(&parameter) => {
+                // A library can turn an array into a type of its own.
+                let own = self.types_by_name.contains_key(parameter);
+                return (!own).then_some(POSSIBLE);
+            }
+            (Some(_), None) => {
+                let above = csharp || matches!(parameter, "Cloneable" | "Serializable");
+                return above.then_some(ABOVE);
+            }
+            (None, Some(_)) => return None,
         }
-        if given.ends_with("[]") {
-            return (given == "?[]").then_some(POSSIBLE);
+        let known = if class == NONE {
+            let known = self.resolve_type(file, Some(imports), reference.scope, given);
+            known.map(|(types, _)| types)
+        } else {
+            Some(smallvec::smallvec![class])
+        };
+        if known.is_none()
+            && let Some(above) = self.platform_types(file, given)
+        {
+            let fit = above.contains(&parameter).then_some(ABOVE);
+            return fit.or_else(|| {
+                let types = self
+                    .resolve_type(target_file, None, Some(target_scope), written)?
+                    .0;
+                self.converts(&[], given, &types).then_some(WRAPPED)
+            });
         }
-        let target_file = self.symbols[candidate as usize].file;
-        let target_scope = candidate - self.base[target_file as usize];
-        let wanted = self.resolve_type(target_file, None, Some(target_scope), parameter);
-        let known = self.resolve_type(file, Some(imports), reference.scope, given);
+        let wanted = self.resolve_type(target_file, None, Some(target_scope), written);
+        let wanted: Option<Ids> = wanted.map(|(wanted, _)| wanted);
+        let made = wanted.as_deref().is_some_and(|wanted| {
+            self.converts(known.as_deref().unwrap_or_default(), given, wanted)
+        });
         match (known, wanted) {
             // A class of the platform never extends one of the project.
-            // Several classes of the name: one of them has to fit.
-            (None, Some((wanted, _))) => self
-                .types_by_name
-                .get(given)?
-                .iter()
-                .any(|&class| self.inherits(&[class], parameter, Some(&wanted)).is_some())
-                .then_some(POSSIBLE),
+            (None, Some(_)) if made => Some(WRAPPED),
+            (None, Some(wanted)) => match imports.names.get(given) {
+                Some(Target::External(library)) if library.is_empty() => None,
+                // A class of code that is not here can extend one of the project.
+                Some(Target::External(_)) => self.extensible(&wanted).then_some(POSSIBLE),
+                _ => match self.types_by_name.get(given) {
+                    // Several classes of the name: one of them has to fit.
+                    Some(classes) => classes
+                        .iter()
+                        .any(|&class| self.inherits(&[class], parameter, Some(&wanted)).is_some())
+                        .then_some(POSSIBLE),
+                    None => (!is_platform(given) && self.extensible(&wanted)).then_some(POSSIBLE),
+                },
+            },
             (None, None) => Some(POSSIBLE),
-            (Some((given, _)), wanted) => {
-                let wanted = wanted.map(|(wanted, _)| wanted);
-                self.inherits(&given, parameter, wanted.as_deref())
-            }
+            (Some(known), wanted) => self
+                .inherits(&known, written, wanted.as_deref())
+                .or_else(|| made.then_some(WRAPPED)),
         }
+    }
+
+    /// The number of parameters of `delegate bool Pick(Row row, int place)`.
+    fn declared_delegate(&self, file: u32, scope: u32, name: &str) -> Option<usize> {
+        let (types, _) = self.resolve_type(file, None, Some(scope), name)?;
+        let [only] = types.as_slice() else {
+            return None;
+        };
+        let header = self.header(*only);
+        let states = header.split_whitespace().any(|word| word == "delegate");
+        let list = parameter_list(header, &self.symbols[*only as usize].name, false);
+        list.filter(|_| states).map(|list| list.len())
+    }
+
+    /// Whether other classes can stand below one of some types.
+    fn extensible(&self, types: &[u32]) -> bool {
+        types.iter().any(|&class| {
+            let symbol = &self.symbols[class as usize];
+            let head = before_type(&symbol.signature, &symbol.name);
+            let closed = |word: &str| matches!(word, "final" | "record" | "sealed" | "static");
+            !matches!(symbol.kind, SymKind::Enum | SymKind::Struct)
+                && !head.split_whitespace().any(closed)
+        })
+    }
+
+    /// Whether a class of C# declares that a type becomes another one without a cast: `from` is
+    /// given by its classes or its name, `to` by its classes, a number by `from` alone.
+    fn converts(&self, from: &[u32], name: &str, to: &[u32]) -> bool {
+        from.iter().chain(to).any(|&class| {
+            let symbol = &self.symbols[class as usize];
+            let index = class - self.base[symbol.file as usize];
+            let kind = facts::SourceIdentityKind::Conversions;
+            let lines = self
+                .surface(symbol.file)
+                .and_then(|surface| surface.source_identity(kind, index));
+            let named = |classes: &[u32], name: &str| {
+                classes
+                    .iter()
+                    .any(|&class| self.symbols[class as usize].name.as_str() == name)
+            };
+            lines.into_iter().flat_map(str::lines).any(|line| {
+                line.split_once('\t').is_some_and(|(before, behind)| {
+                    if to.is_empty() {
+                        behind == name
+                    } else {
+                        (before == name || named(from, before)) && named(to, behind)
+                    }
+                })
+            })
+        })
+    }
+
+    /// Whether an import of the file takes a name from a library.
+    fn is_outside(&self, imports: &Imports, name: &str) -> bool {
+        matches!(imports.names.get(name), Some(Target::External(_)))
+    }
+
+    /// Whether a type of an argument and a parameter of the same simple name are one type: both are
+    /// the class of the project or neither is one.
+    fn means_same(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        (given, class): (&str, u32),
+        candidate: u32,
+        written: &str,
+    ) -> bool {
+        if !self.types_by_name.contains_key(given) {
+            return true;
+        }
+        let own = self.symbols[candidate as usize].file;
+        let scope = Some(candidate - self.base[own as usize]);
+        let wanted = self.resolve_type(own, None, scope, written);
+        if class != NONE {
+            return wanted.map_or(!is_packaged(written), |(types, _)| types.contains(&class));
+        }
+        let known = self.resolve_type(file, Some(imports), reference.scope, given);
+        match (known, wanted) {
+            (Some((known, _)), Some((wanted, _))) => known.iter().any(|it| wanted.contains(it)),
+            (None, Some(_)) => !self.is_outside(imports, given),
+            (Some(_), None) => !is_packaged(written),
+            (None, None) => true,
+        }
+    }
+
+    /// The types above one of the platform, where they are all known and the file does not take the
+    /// name from another library.
+    fn platform_types(&self, file: u32, name: &str) -> Option<&'static [&'static str]> {
+        let more: &[(&str, &[&str])] = match self.file_type(file) {
+            Some(FileType::Java) => &JAVA_TYPES,
+            Some(FileType::CSharp) => &CSHARP_TYPES,
+            _ => &[],
+        };
+        let imports = self.file_imports.get(file as usize);
+        let imported = imports.and_then(|imports| imports.names.get(name));
+        if matches!(imported, Some(Target::External(library)) if !library.is_empty()) {
+            return None;
+        }
+        let mut known = INTERFACES.iter().chain(more);
+        known
+            .find(|(known, _)| *known == name)
+            .map(|(_, above)| *above)
     }
 
     /// Whether a class of the project is the wanted type or has it above itself.
@@ -745,6 +1561,9 @@ impl Index<'_> {
         let mut classes: Vec<(u32, u8)> = given.iter().map(|&class| (class, 0)).collect();
         let mut at = 0;
         let mut platform = false;
+        // `jakarta.inject.Provider` is no `Provider` of the project.
+        let library = is_packaged(parameter);
+        let parameter = simple(parameter);
         while at < classes.len() {
             let (class, steps) = classes[at];
             at += 1;
@@ -766,12 +1585,30 @@ impl Index<'_> {
                 stated_parents(&symbol.signature)
             };
             for name in stated {
-                if wanted.is_none() && name == parameter {
-                    return Some(above);
+                let project = |&parent: &u32| *self.symbols[parent as usize].name == *name;
+                let project = parents.iter().any(project);
+                // The parent stands one step above.
+                if wanted.is_none() && name == parameter && !(library && project) {
+                    return Some(above.saturating_sub(1).max(WRAPPED + 1));
                 }
-                platform |= !parents
-                    .iter()
-                    .any(|&parent| *self.symbols[parent as usize].name == *name);
+                if project {
+                    continue;
+                }
+                // `class Row implements Closeable` is no `Reader`.
+                match self.platform_types(symbol.file, name) {
+                    Some(all) if wanted.is_none() && all.contains(&parameter) => {
+                        return Some(above);
+                    }
+                    Some(_) => {}
+                    None => platform = true,
+                }
+            }
+            // `@interface Named` is an `Annotation`.
+            if parameter == "Annotation"
+                && wanted.is_none()
+                && symbol.signature.contains("@interface ")
+            {
+                return Some(above);
             }
             for &parent in parents {
                 if !classes.iter().any(|(known, _)| *known == parent) {
@@ -781,6 +1618,413 @@ impl Index<'_> {
         }
         // `class Row extends ArrayList` may be any interface of the platform.
         (wanted.is_none() && platform).then_some(POSSIBLE)
+    }
+}
+
+/// The parameters of a method as they are written; `None` for a signature that was cut.
+fn parameter_list<'t>(signature: &'t str, name: &str, colon: bool) -> Option<Vec<&'t str>> {
+    let open = signature
+        .match_indices(name)
+        .map(|(at, _)| at + name.len())
+        .find(|&at| signature[at..].starts_with(['(', '<', '[']))?;
+    let open = open + signature[open..].find('(')?;
+    let close = super::chains::closing(signature.as_bytes(), open, b'(', b')')?;
+    let list = &signature[open + 1..close];
+    Some(if colon {
+        split_colon(list)
+    } else {
+        split_list(list)
+    })
+}
+
+/// `Map<String, Row>` of `final Map<String, Row> rows` and `rows: Map<String, Row> = null`.
+fn written_type(parameter: &str, colon: bool) -> &str {
+    let text = parameter.split(" = ").next().unwrap_or(parameter).trim();
+    if colon {
+        return text
+            .split_once(':')
+            .map_or(text, |(_, written)| written.trim());
+    }
+    if names_parameter(text) {
+        text.trim_end_matches(|ch: char| !ch.is_whitespace() && !matches!(ch, '.' | '>' | ']'))
+    } else {
+        text
+    }
+}
+
+/// The names in a type without the words that do not change it.
+fn type_words(written: &str) -> impl Iterator<Item = &str> {
+    written
+        .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+        .filter(|word| {
+            !matches!(
+                *word,
+                "" | "final" | "in" | "out" | "params" | "readonly" | "ref" | "scoped" | "this"
+            )
+        })
+}
+
+/// The number of type arguments of a C# call and the forms behind it: `<2>=String`.
+fn counted(forms: &str) -> (usize, &str) {
+    match forms
+        .strip_prefix('<')
+        .and_then(|rest| rest.split_once('>'))
+    {
+        Some((types, forms)) => (types.parse().unwrap_or(0), forms),
+        None => (0, forms),
+    }
+}
+
+/// Whether a type is written with its package: `jakarta.inject.Provider`, not `Map.Entry`.
+fn is_packaged(name: &str) -> bool {
+    name.contains('.') && name.starts_with(char::is_lowercase)
+}
+
+/// The modifiers in front of the name of a type.
+fn before_type<'t>(signature: &'t str, name: &str) -> &'t str {
+    let place = signature.match_indices(name).map(|(at, _)| at);
+    let mut place = place.filter(|&at| signature[..at].ends_with(' '));
+    place.next().map_or("", |at| &signature[..at])
+}
+
+/// The modifiers and the result in front of the name of a method.
+fn before_name<'t>(signature: &'t str, name: &str) -> &'t str {
+    signature
+        .match_indices(name)
+        .find(|&(at, _)| {
+            signature[..at].ends_with([' ', '.'])
+                && signature[at + name.len()..].starts_with(['(', '<'])
+        })
+        .map_or("", |(at, _)| signature[..at].trim_end())
+}
+
+fn is_primitive(name: &str) -> bool {
+    PRIMITIVES.iter().any(|(plain, _)| *plain == name) || csharp_wider(name).is_some()
+}
+
+/// The numbers that a number of C# becomes without a cast, the best first; nothing for a name that
+/// is no number of C# alone.
+fn csharp_wider(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "sbyte" => &["short", "int", "long", "float", "double", "decimal"],
+        "byte" => &[
+            "short", "ushort", "int", "uint", "long", "ulong", "float", "double", "decimal",
+        ],
+        "short" => &["int", "long", "float", "double", "decimal"],
+        "ushort" => &["int", "uint", "long", "ulong", "float", "double", "decimal"],
+        "char" => &[
+            "ushort", "int", "uint", "long", "ulong", "float", "double", "decimal",
+        ],
+        "int" => &["long", "float", "double", "decimal"],
+        "uint" => &["long", "ulong", "float", "double", "decimal"],
+        "long" | "ulong" => &["float", "double", "decimal"],
+        "float" => &["double"],
+        "double" | "decimal" => &[],
+        _ => return None,
+    })
+}
+
+/// How a number or truth value fits a parameter that is none of the types above all others.
+/// `constant` tells of a number in the text whether it fits each type.
+fn number_fit(
+    language: Option<FileType>,
+    given: &str,
+    constant: Option<bool>,
+    parameter: &str,
+) -> Option<u8> {
+    /// The types that a constant of C# becomes, the best first; `long` is the first that every one
+    /// fits.
+    const CONSTANT: [&str; 10] = [
+        "sbyte", "byte", "short", "ushort", "uint", "long", "ulong", "float", "double", "decimal",
+    ];
+    const FIRST_WIDE: u8 = 5;
+    let boxed = PRIMITIVES.iter().find(|(plain, _)| *plain == given);
+    let shared = matches!(parameter, "Comparable" | "Serializable")
+        || parameter == "Number" && !matches!(given, "char" | "boolean");
+    match language {
+        Some(FileType::CSharp) => {
+            // `int?` takes what `int` takes.
+            let nullable = PRIMITIVES.iter().find(|(_, boxed)| *boxed == parameter);
+            let target = nullable.map_or(parameter, |(plain, _)| *plain);
+            let place = |types: &[&str]| types.iter().position(|wide| *wide == target);
+            let fit = if target == given {
+                Some(SAME)
+            } else if let Some(small) = constant {
+                place(&CONSTANT).map(|at| {
+                    let narrow = at < usize::from(FIRST_WIDE) || target == "ulong";
+                    let at = if narrow && !small {
+                        FIRST_WIDE
+                    } else {
+                        at as u8
+                    };
+                    WIDER - at
+                })
+            } else {
+                csharp_wider(given)
+                    .and_then(place)
+                    .map(|at| WIDER - at as u8)
+            };
+            let other = matches!(
+                parameter,
+                "BigInteger"
+                    | "Complex"
+                    | "Half"
+                    | "IComparable"
+                    | "IConvertible"
+                    | "IEquatable"
+                    | "IFormattable"
+                    | "Index"
+                    | "ValueType"
+                    | "nint"
+                    | "nuint"
+            );
+            let fit = fit.map(|fit| if nullable.is_some() { WRAPPED } else { fit });
+            fit.or_else(|| other.then_some(POSSIBLE))
+        }
+        // Kotlin widens no value, only a number in the text takes the type that is asked for.
+        Some(FileType::Kotlin) => {
+            let target = PRIMITIVES.iter().find(|(_, boxed)| *boxed == parameter);
+            let target = target.map_or(parameter, |(plain, _)| *plain);
+            if parameter == given {
+                Some(SAME)
+            } else if boxed.is_some_and(|(_, boxed)| *boxed == parameter) {
+                Some(WRAPPED)
+            } else if constant.is_some() && matches!(target, "byte" | "short" | "long") {
+                Some(POSSIBLE + 1)
+            } else {
+                shared.then_some(POSSIBLE)
+            }
+        }
+        _ => {
+            let wider: &[&str] = match given {
+                "byte" => &["short", "int", "long", "float", "double"],
+                "short" | "char" => &["int", "long", "float", "double"],
+                "int" => &["long", "float", "double"],
+                "long" => &["float", "double"],
+                "float" => &["double"],
+                _ => &[],
+            };
+            if parameter == given {
+                Some(SAME)
+            } else if let Some(steps) = wider.iter().position(|wide| *wide == parameter) {
+                Some(WIDER - steps as u8)
+            } else if boxed.is_some_and(|(_, boxed)| *boxed == parameter) {
+                Some(WRAPPED)
+            } else {
+                shared.then_some(POSSIBLE)
+            }
+        }
+    }
+}
+
+/// Whether a type is one of the platform by its name, so that it is none of the project.
+fn is_platform(name: &str) -> bool {
+    name.ends_with("Exception")
+        || name.ends_with("Error")
+        || PRIMITIVES
+            .iter()
+            .any(|(plain, boxed)| [*plain, *boxed].contains(&name))
+        || INTERFACES.iter().any(|(known, _)| *known == name)
+        || JAVA_TYPES
+            .iter()
+            .chain(&CSHARP_TYPES)
+            .any(|(known, _)| *known == name)
+        || matches!(
+            name,
+            "Array"
+                | "CancellationToken"
+                | "CultureInfo"
+                | "DateOnly"
+                | "DateTime"
+                | "DateTimeOffset"
+                | "Encoding"
+                | "Enum"
+                | "Guid"
+                | "HashSet"
+                | "ReadOnlySpan"
+                | "Span"
+                | "IEnumerable"
+                | "Iterable"
+                | "KClass"
+                | "Map"
+                | "MemoryStream"
+                | "MutableList"
+                | "MutableMap"
+                | "MutableSet"
+                | "Number"
+                | "Object"
+                | "Pair"
+                | "Regex"
+                | "Runnable"
+                | "Stopwatch"
+                | "Stream"
+                | "StringBuffer"
+                | "Task"
+                | "TextWriter"
+                | "Thread"
+                | "Throwable"
+                | "TimeSpan"
+                | "Triple"
+                | "Unit"
+                | "Uri"
+                | "Void"
+        )
+}
+
+/// The type of `c ? left : right`.
+fn either<'t>(left: Argument<'t>, right: Argument<'t>) -> Argument<'t> {
+    match (left, right) {
+        _ if left == right => left,
+        (Argument::Null, Argument::Type(name, class))
+        | (Argument::Type(name, class), Argument::Null) => {
+            // `c ? 1 : null` is an `Integer`.
+            let boxed = PRIMITIVES.iter().find(|(plain, _)| *plain == name);
+            Argument::Type(boxed.map_or(name, |(_, boxed)| *boxed), class)
+        }
+        (Argument::Type(left, _), Argument::Type(right, _)) if left == right => {
+            Argument::Type(left, NONE)
+        }
+        (Argument::Type(left, _), Argument::Type(right, _)) => {
+            wider(left, right).map_or(Argument::Unknown, |name| Argument::Type(name, NONE))
+        }
+        _ => Argument::Unknown,
+    }
+}
+
+/// The type of `a + b`: a string with one, else the wider number. Outside of Java and C# the first
+/// operand has the operator: `rows + "x"` is a list, `letter + 1` a letter in Kotlin.
+fn arithmetic<'t>(
+    language: Option<FileType>,
+    parts: impl Iterator<Item = Argument<'t>>,
+) -> Argument<'t> {
+    let everywhere = matches!(language, Some(FileType::Java | FileType::CSharp));
+    let parts: smallvec::SmallVec<[Argument<'_>; 4]> = parts.collect();
+    let is = |part: &Argument<'_>, name: &str| matches!(part, Argument::Type(it, _) if *it == name);
+    let text = Argument::Type("String", NONE);
+    if parts.first().is_some_and(|part| is(part, "String")) {
+        return text;
+    }
+    if parts.iter().any(|part| is(part, "String")) {
+        return if everywhere { text } else { Argument::Unknown };
+    }
+    let constant = |part: &Argument<'_>| is(part, "small") || is(part, "constant");
+    if language == Some(FileType::CSharp) && parts.iter().all(constant) {
+        return Argument::Type("constant", NONE);
+    }
+    if language == Some(FileType::Kotlin) && parts.iter().any(|part| is(part, "char")) {
+        let letter = parts.first().is_some_and(|part| is(part, "char"))
+            && parts[1..]
+                .iter()
+                .all(|part| constant(part) || is(part, "int"));
+        return if letter {
+            Argument::Type("char", NONE)
+        } else {
+            Argument::Unknown
+        };
+    }
+    let number = parts.iter().try_fold("int", |known, part| match part {
+        Argument::Type(name, _) => wider(known, name),
+        _ => None,
+    });
+    number.map_or(Argument::Unknown, |name| Argument::Type(name, NONE))
+}
+
+/// The type of an operation on two numbers.
+fn wider(left: &str, right: &str) -> Option<&'static str> {
+    const ORDER: [&str; 4] = ["int", "long", "float", "double"];
+    let place = |name: &str| {
+        let boxed = PRIMITIVES.iter().find(|(_, boxed)| *boxed == name);
+        match boxed.map_or(name, |(plain, _)| *plain) {
+            "byte" | "short" | "char" | "small" | "constant" => Some(0),
+            plain => ORDER.iter().position(|wide| *wide == plain),
+        }
+    };
+    ORDER.get(place(left)?.max(place(right)?)).copied()
+}
+
+/// The type of a step on a class of the platform, which the project cannot show.
+fn platform_result(class: &str, step: &str) -> Option<&'static str> {
+    let failure = class == "Throwable" || class.ends_with("Exception") || class.ends_with("Error");
+    let Some(method) = step.strip_suffix("()") else {
+        return match (class, step) {
+            ("String", "Length") => Some("int"),
+            ("Math", "PI" | "E") => Some("double"),
+            (_, "Message") if failure => Some("String"),
+            _ => None,
+        };
+    };
+    let wrapper = PRIMITIVES.iter().find(|(_, boxed)| *boxed == class);
+    let number = wrapper.is_some()
+        || matches!(
+            class,
+            "Number" | "AtomicInteger" | "AtomicLong" | "BigDecimal" | "BigInteger"
+        );
+    Some(match (class, method) {
+        (_, "byteValue") if number => "byte",
+        (_, "shortValue") if number => "short",
+        (_, "intValue") if number => "int",
+        (_, "longValue") if number => "long",
+        (_, "floatValue") if number => "float",
+        (_, "doubleValue") if number => "double",
+        (_, "valueOf") if let Some((_, boxed)) = wrapper => *boxed,
+        ("Integer", "parseInt") => "int",
+        ("Long", "parseLong") => "long",
+        ("Double", "parseDouble") => "double",
+        ("Boolean", "parseBoolean" | "booleanValue") => "boolean",
+        ("BigInteger", "valueOf") => "BigInteger",
+        ("BigDecimal", "valueOf") => "BigDecimal",
+        ("AtomicInteger" | "AtomicIntegerArray", "get" | "incrementAndGet" | "getAndIncrement") => {
+            "int"
+        }
+        ("AtomicLong" | "AtomicLongArray", "get" | "incrementAndGet" | "getAndIncrement") => "long",
+        ("AtomicBoolean", "get" | "getAndSet") => "boolean",
+        (
+            "String",
+            "valueOf" | "format" | "join" | "concat" | "intern" | "repeat" | "replace"
+            | "replaceAll" | "replaceFirst" | "strip" | "substring" | "toLowerCase" | "toUpperCase"
+            | "trim" | "Concat" | "Format" | "Join" | "Replace" | "Substring" | "ToLower"
+            | "ToLowerInvariant" | "ToUpper" | "ToUpperInvariant" | "Trim" | "TrimEnd"
+            | "TrimStart",
+        ) => "String",
+        ("String", "charAt") => "char",
+        ("String", "length" | "indexOf" | "lastIndexOf" | "IndexOf" | "LastIndexOf") => "int",
+        (_, "getMessage" | "getLocalizedMessage") if failure => "String",
+        ("Class", "getName" | "getSimpleName" | "getTypeName" | "getCanonicalName") => "String",
+        ("Class", "getSuperclass" | "getComponentType" | "getEnclosingClass") => "Class",
+        ("Class" | "Constructor" | "Field" | "Member" | "Method", "getDeclaringClass") => "Class",
+        ("Annotation", "annotationType") => "Class",
+        ("Currency", "getCurrencyCode") | ("ZoneId" | "ZoneOffset", "getId") => "String",
+        ("ZoneOffset", "getTotalSeconds") => "int",
+        ("InetAddress", "getHostAddress" | "getHostName") => "String",
+        ("File", "getName" | "getPath" | "getAbsolutePath") => "String",
+        ("Principal" | "Thread", "getName") | ("URL", "toExternalForm") => "String",
+        ("Arrays", "asList") | ("List", "of" | "copyOf") => "List",
+        ("Collections", "emptyList" | "singletonList" | "unmodifiableList") => "List",
+        ("Collections", "emptySet" | "singleton" | "unmodifiableSet")
+        | ("Set", "of" | "copyOf") => "Set",
+        ("Collections", "emptyMap" | "singletonMap" | "unmodifiableMap") | ("Map", "of") => "Map",
+        (_, "hashCode" | "GetHashCode") => "int",
+        (_, "equals" | "Equals") => "boolean",
+        _ => return None,
+    })
+}
+
+/// The number of parameters of a delegate type: `Action<Row, int>`, `Expression<Func<Row, int>>`.
+fn delegate(parameter: &str) -> Option<usize> {
+    let written = parameter.strip_prefix("Expression<").unwrap_or(parameter);
+    let (name, types) = match written.split_once('<') {
+        Some((name, rest)) => {
+            let close = super::chains::closing(written.as_bytes(), name.len(), b'<', b'>')?;
+            let types = rest.get(..close.checked_sub(name.len() + 1)?)?;
+            (name, split_list(types).len())
+        }
+        None => (written, 0),
+    };
+    match name {
+        "Action" | "Predicate" => Some(types),
+        // The last one is the result.
+        "Func" => types.checked_sub(1),
+        _ => None,
     }
 }
 
@@ -833,6 +2077,12 @@ fn colon_parameters<'t>(signature: &'t str, name: &str) -> Option<Vec<(&'t str, 
                 .find(['<', '[', '?', '*', ' '])
                 .unwrap_or(written.len());
             let class = jvm_type(simple(&written[..end]));
+            // `Int?` takes `null`, `Int` does not.
+            let nullable = written[end..].starts_with('?');
+            let boxed = PRIMITIVES.iter().find(|(plain, _)| *plain == class);
+            let class = boxed
+                .filter(|_| nullable)
+                .map_or(class, |(_, boxed)| *boxed);
             if !list {
                 return Some((name, class));
             }
@@ -923,10 +2173,16 @@ fn parameters<'t>(signature: &'t str, name: &str) -> Option<Vec<&'t str>> {
     if list.trim().is_empty() {
         return Some(Vec::new());
     }
-    split_list(list).into_iter().map(parameter_type).collect()
+    split_list(list)
+        .into_iter()
+        // `Row this` states the type of the receiver.
+        .filter(|parameter| !parameter.ends_with(" this"))
+        .map(parameter_type)
+        .collect()
 }
 
-/// `String` of `final @Nullable String name`, `Map` of `Map<String, Row> rows`.
+/// `String` of `final @Nullable String name`, `Map` of `Map<String, Row> rows`, `a.b.Row` of
+/// `a.b.Row row`.
 fn parameter_type(parameter: &str) -> Option<&str> {
     let mut text = parameter;
     loop {
@@ -946,9 +2202,16 @@ fn parameter_type(parameter: &str) -> Option<&str> {
     if !names_parameter(text) {
         return shown_type(text);
     }
-    let name_start = text.rfind(|ch: char| ch.is_whitespace() || ch == '.')? + 1;
-    let written = text[..name_start].trim_end();
-    if text[..name_start].ends_with("...") || written.ends_with("...") {
+    if text.ends_with(']') {
+        // `int a[]`: the brackets behind the name do not stand with the type.
+        return None;
+    }
+    let head = text.trim_end_matches(|ch: char| !ch.is_whitespace() && ch != '.');
+    if head.is_empty() {
+        return None;
+    }
+    let written = head.trim_end();
+    if written.ends_with("...") {
         // `String... rest`: the dots stay with the type.
         let start = written
             .trim_end_matches('.')
@@ -966,7 +2229,7 @@ fn parameter_type(parameter: &str) -> Option<&str> {
     if array {
         return None;
     }
-    Some(simple(&written[..end]))
+    Some(&written[..end])
 }
 
 /// Whether a name follows the type; a long signature keeps the types alone.
@@ -1076,9 +2339,18 @@ fn csharp_parameters<'t>(signature: &'t str, name: &str) -> Option<Vec<&'t str>>
             } else {
                 text
             };
+            let nullable = written.ends_with('?');
             let written = written.trim_end_matches('?');
+            // `int?` takes `null`, `int` does not.
+            let boxed = PRIMITIVES
+                .iter()
+                .find(|(plain, _)| *plain == csharp_type(written));
+            if let Some((_, boxed)) = boxed.filter(|_| nullable && !list) {
+                return Some(*boxed);
+            }
             if list {
-                return written.strip_suffix("[]").map(|element| match element {
+                let element = written.strip_suffix("[]").unwrap_or("?");
+                return Some(match element.trim_end_matches('?') {
                     "string" => "String...",
                     "object" => "Object...",
                     _ => "?...",
@@ -1087,8 +2359,34 @@ fn csharp_parameters<'t>(signature: &'t str, name: &str) -> Option<Vec<&'t str>>
             if written.ends_with("[]") {
                 return (!written.contains('<')).then_some(written);
             }
+            // The type arguments of a delegate count its parameters.
+            if delegate(written).is_some() {
+                return Some(written);
+            }
             let end = written.find('<').unwrap_or(written.len());
             Some(csharp_type(simple(&written[..end])))
+        })
+        .collect()
+}
+
+/// The names of the parameters of a C# method; `None` where a long signature lost them.
+fn csharp_names<'t>(signature: &'t str, name: &str) -> Option<Vec<&'t str>> {
+    let open = signature
+        .match_indices(name)
+        .map(|(at, _)| at + name.len())
+        .find(|&at| signature[at..].starts_with(['(', '<']))?;
+    let open = open + signature[open..].find('(')?;
+    let close = super::chains::closing(signature.as_bytes(), open, b'(', b')')?;
+    split_list(&signature[open + 1..close])
+        .into_iter()
+        .map(|parameter| {
+            let text = parameter.split(" =").next()?.trim();
+            let shown = text
+                .trim_start_matches("this ")
+                .trim_start_matches("params ");
+            names_parameter(shown)
+                .then(|| shown.rsplit(' ').next())
+                .flatten()
         })
         .collect()
 }
@@ -1120,21 +2418,32 @@ fn csharp_parents(signature: &str) -> Vec<&str> {
         .collect()
 }
 
-/// The names behind `extends` and `implements`.
+/// The names behind `extends` and `implements`, without type arguments and bounds:
+/// `class Real<K extends Key> extends Base<Provider<K>>` is no `Provider`.
 fn stated_parents(signature: &str) -> Vec<&str> {
-    let Some(start) = ["extends ", "implements "]
-        .iter()
-        .filter_map(|word| signature.find(word))
-        // `class Row<T extends Cell>` states a bound first.
-        .min()
-    else {
-        return Vec::new();
-    };
-    signature[start..]
-        .split(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '.' | '$')))
-        .filter(|word| !matches!(*word, "" | "extends" | "implements" | "permits"))
-        .map(simple)
-        .collect()
+    let mut names = Vec::new();
+    let (mut depth, mut start, mut states) = (0_usize, None, false);
+    for (at, ch) in signature.char_indices().chain([(signature.len(), ' ')]) {
+        let inside = ch.is_alphanumeric() || matches!(ch, '_' | '.' | '$');
+        if inside && depth == 0 {
+            start = start.or(Some(at));
+            continue;
+        }
+        if let Some(from) = start.take() {
+            match &signature[from..at] {
+                "extends" | "implements" => states = true,
+                "permits" => return names,
+                name if states => names.push(simple(name)),
+                _ => {}
+            }
+        }
+        match ch {
+            '<' | '(' => depth += 1,
+            '>' | ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    names
 }
 
 #[cfg(test)]
@@ -1165,6 +2474,25 @@ mod tests {
             assert_eq!(csharp_parameters(signature, "Of"), expected, "{signature}");
         }
         assert_eq!(csharp_variables("Task Of<A, B>(A a)", "Of"), ["A", "B"]);
+        let signature = "void Of(this Row row, Action<int, Row<A>> done, string? name = null)";
+        assert_eq!(
+            csharp_parameters(signature, "Of"),
+            Some(vec!["Row", "Action<int, Row<A>>", "String"])
+        );
+        assert_eq!(
+            csharp_names(signature, "Of"),
+            Some(vec!["row", "done", "name"])
+        );
+        assert_eq!(csharp_names("void Of(this Row, string? = …)", "Of"), None);
+        for (parameter, expected) in [
+            ("Action", Some(0)),
+            ("Action<int, Row<A, B>>", Some(2)),
+            ("Func<Row, int>", Some(1)),
+            ("Expression<Func<Row, int, bool>>", Some(2)),
+            ("Row<int>", None),
+        ] {
+            assert_eq!(delegate(parameter), expected, "{parameter}");
+        }
         assert_eq!(
             csharp_parents("public class A<T> : b.B<T>, IC where T : D"),
             ["B", "IC"]
@@ -1214,7 +2542,7 @@ mod tests {
             ),
             (
                 "void of(final @Nullable java.util.Map<String, Row> m, int[] n)",
-                Some(vec!["Map", "int[]"]),
+                Some(vec!["java.util.Map", "int[]"]),
             ),
             (
                 "static void of(@Named(\"x\") String a, String... rest)",
@@ -1236,7 +2564,40 @@ mod tests {
         assert!(type_variables("Map<String, Row> of(Row r)").is_empty());
         assert_eq!(
             stated_parents("class A extends B<C> implements d.D"),
-            ["B", "C", "D"]
+            ["B", "D"]
         );
+        assert_eq!(
+            stated_parents("@A(b) class A<T extends E<T>> extends B.C<D<T>, F> implements G<H>, I"),
+            ["C", "G", "I"]
+        );
+        for (parameter, colon, expected) in [
+            (
+                "final Map<String, Row> rows",
+                false,
+                "final Map<String, Row> ",
+            ),
+            ("this Store<A> store = null", false, "this Store<A> "),
+            ("Action<Row, int>", false, "Action<Row, int>"),
+            ("rows: List<Row> = null", true, "List<Row>"),
+        ] {
+            assert_eq!(written_type(parameter, colon), expected, "{parameter}");
+        }
+    }
+
+    /// A signature can be cut anywhere and hold letters of several bytes.
+    #[test]
+    fn any_signature_is_read() {
+        let code = "[É(é)] public <É, Ü extends Ö> é.Ä<É>[] é<Ü, Ö>(this final @É(ü) ä.Ö<É>\u{3000}é, params É?[] ü = é, \
+                    Action<Ä, Ö>? ö, é: (Ä) -> É, É... é, Ä[]) : é.Ö<Ü>, É where É : Ö extends Ä implements é.Ü {";
+        for (cut, _) in code.char_indices() {
+            for text in [&code[..cut], &code[cut..]] {
+                let _ = (parameters(text, "é"), csharp_parameters(text, "é"));
+                let _ = (csharp_names(text, "é"), colon_parameters(text, "é"));
+                let _ = (csharp_variables(text, "é"), colon_variables(text));
+                let _ = (type_variables(text), extended(text, "é"));
+                let _ = (csharp_parents(text), stated_parents(text));
+                let _ = (before_name(text, "é"), delegate(text), counted(text));
+            }
+        }
     }
 }

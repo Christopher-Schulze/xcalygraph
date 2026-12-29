@@ -45,7 +45,11 @@ fn generic_result(receiver: &str) -> Option<&str> {
 /// `Store` of `static void Save(this a.Store<T> store)`.
 fn extended_type(signature: &str) -> Option<&str> {
     let (_, rest) = signature.split_once("(this ")?;
-    rest.split([' ', '<', '?']).next()?.rsplit('.').next()
+    // `(this Store, int = …)` of a shortened signature has no names.
+    rest.split([' ', '<', '?', ',', ')'])
+        .next()?
+        .rsplit('.')
+        .next()
 }
 
 /// The type of the parameter of a lambda that a method takes as its argument `argument`.
@@ -374,7 +378,7 @@ impl Index<'_> {
         let mut found: Option<Ids> = None;
         for (target, _) in targets {
             let symbol = &self.symbols[target as usize];
-            let Some(taken) = lambda_type(&symbol.signature, &symbol.name, argument, parameter)
+            let Some(taken) = lambda_type(self.header(target), &symbol.name, argument, parameter)
             else {
                 continue;
             };
@@ -608,7 +612,15 @@ impl Index<'_> {
             return resolve(class);
         }
         if file_type == Some(FileType::Java) {
-            return None;
+            // `((Row) value).cells().size()`: the steps go on from the stated class.
+            let (head, rest) = super::cast_head(receiver)?;
+            let (types, _) = resolve(super::cast_type(head)?)?;
+            let steps = super::chains::receiver_steps(rest.strip_prefix('.')?)?;
+            let types = steps
+                .iter()
+                .try_fold(types, |types, step| self.advance_chain(&types, *step))
+                .ok()?;
+            return Some((types, Confidence::Inferred));
         }
         if let Some((_, class)) = receiver
             .strip_prefix('(')

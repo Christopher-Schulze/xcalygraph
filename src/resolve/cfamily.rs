@@ -459,7 +459,9 @@ impl Index<'_> {
                 matches!(
                     self.file_type(symbol.file),
                     Some(FileType::Cpp | FileType::Ruby)
-                ) && has_qualified_suffix(&symbol.qualified.replace("::", "."), &written)
+                ) && (symbol.parent != super::NONE
+                    || self.file_type(symbol.file) != Some(FileType::Ruby))
+                    && has_qualified_suffix(&symbol.qualified.replace("::", "."), &written)
             })
             .collect();
         (!found.is_empty()).then_some(found)

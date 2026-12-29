@@ -1309,7 +1309,7 @@ fn assemble(
         };
         let prefix = (hooks.signature_prefix)(kind, written);
         let head = format!("{prefix}{}", engine::clause_head(written, true));
-        let signature = facts::clip(&engine::compact_parameters(&head, name, 160), 160);
+        let signature = facts::clip(&engine::compact_patterns(&head, name, 160, true), 160);
         symbols.push(Symbol {
             kind: Some(kind),
             name: name.into(),

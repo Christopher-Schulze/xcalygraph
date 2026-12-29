@@ -6,7 +6,7 @@ use super::engine::Spans;
 use super::fast::lexer::{Lexer, Tok, Token};
 use super::token_text::TokenText;
 use crate::domain::facts::{
-    self, Binding, Facts, FieldName, Fields, NO_BYTE, Ref, RefKind, SymKind,
+    self, Binding, Facts, FieldName, Fields, NO_BYTE, Ref, RefKind, SymKind, Symbol,
 };
 use crate::domain::hash::{FastMap, FastSet};
 use crate::domain::name::Name;
@@ -115,6 +115,12 @@ pub(super) fn add(path: &str, source: &str, spans: &Spans, facts: &mut Facts) {
             || modules.contains(&import.spec)
             || import.alias.as_ref().is_some_and(written)
     });
+    let (own_file, owners) = words.own_names(spans, &scopes, &facts.symbols);
+    for import in &mut facts.imports {
+        if !import.names.is_empty() && own_file.is_some_and(|name| import.spec == name) {
+            import.spec = facts::ZIG_OWN_FILE.into();
+        }
+    }
     // The grammar takes the type of `const row: Row = .init()` for the name.
     facts.bindings.retain(|known| {
         !known.type_name.starts_with('.')
@@ -123,6 +129,88 @@ pub(super) fn add(path: &str, source: &str, spans: &Spans, facts: &mut Facts) {
                 .any(|found| found.name == known.name && found.line == known.line)
     });
     facts.bindings.extend(bindings);
+    if owners.is_empty() {
+        return;
+    }
+    let symbols = &facts.symbols;
+    let own = |scope: Option<u32>, byte: u32, path: &str| {
+        let (head, rest) = path.split_at(path.find('.').unwrap_or(path.len()));
+        let named = owners.get(head)?;
+        // A result has no byte of its own, its function has.
+        let byte = if byte == NO_BYTE {
+            let span = scope.and_then(|scope| spans.get(scope as usize));
+            span.map_or(0, |&(start, _)| start)
+        } else {
+            byte as usize
+        };
+        let owner = innermost(named, byte)?;
+        let mut class = scope;
+        while let Some(at) = class
+            && let Some(symbol) = symbols.get(at as usize)
+            && !symbol.kind().is_type()
+        {
+            class = symbol.parent;
+        }
+        let word = match owner {
+            // The resolver takes `Self` for the innermost type.
+            Owner::Type(at) if class == Some(at) => "Self",
+            Owner::Type(at) => symbols[at as usize].name.as_str(),
+            Owner::File if head != "Self" || class.is_none() || class == whole => return None,
+            Owner::File => {
+                whole.map_or(facts::ZIG_OWN_FILE, |at| symbols[at as usize].name.as_str())
+            }
+            Owner::Unnamed => "@Unnamed",
+        };
+        (word != head).then(|| format!("{word}{rest}"))
+    };
+    for binding in &mut facts.bindings {
+        if let Some(path) = own(
+            binding.scope,
+            binding.value_byte,
+            binding.type_name.as_str(),
+        ) {
+            binding.type_name = path.into();
+        }
+    }
+    for reference in &mut facts.refs {
+        if let Some(qualifier) = reference.qualifier
+            && let Some(path) = own(reference.scope, reference.byte, qualifier.as_str())
+        {
+            reference.qualifier = Some(path.into());
+        }
+    }
+}
+
+/// What `const Name = @This();` stands for.
+#[derive(Clone, Copy)]
+enum Owner {
+    File,
+    /// A type with a name.
+    Type(u32),
+    /// `run(struct { const Ctx = @This(); .. })`
+    Unnamed,
+}
+
+/// The part of the file in which such a name counts.
+struct Reach {
+    start: usize,
+    end: usize,
+    owner: Owner,
+    /// The next one around it.
+    around: Option<usize>,
+}
+
+/// The owner that a name has at a byte.
+fn innermost(reaches: &[Reach], byte: usize) -> Option<Owner> {
+    let mut at = reaches
+        .partition_point(|reach| reach.start <= byte)
+        .checked_sub(1);
+    while let Some(index) = at
+        && reaches[index].end <= byte
+    {
+        at = reaches[index].around;
+    }
+    at.map(|index| reaches[index].owner)
 }
 
 /// `fn Pool(comptime T: type) type` declares a type, its functions are methods.
@@ -257,6 +345,103 @@ impl Words<'_> {
             });
             facts.symbols.push(symbol);
         }
+    }
+
+    /// The names of `@This()`: the one of the file, and all with the part they count in.
+    fn own_names(
+        &self,
+        spans: &Spans,
+        scopes: &Scopes<'_>,
+        symbols: &[Symbol],
+    ) -> (Option<&str>, FastMap<&str, Vec<Reach>>) {
+        let mut file = None;
+        let mut names: FastMap<&str, Vec<Reach>> = FastMap::default();
+        // Open braces with their byte, whether they hold a type, and the names made in them.
+        let mut open: Vec<(usize, bool, Vec<&str>)> = Vec::new();
+        for at in 0..self.tokens.len() {
+            let start = self.tokens[at].start as usize;
+            match self.at(at) {
+                "{" => open.push((start, self.holds_type(at), Vec::new())),
+                "}" => {
+                    for name in open.pop().map(|(_, _, made)| made).unwrap_or_default() {
+                        // The names of the braces inside have their end.
+                        if let Some(reach) = names
+                            .get_mut(name)
+                            .and_then(|all| all.iter_mut().rev().find(|one| one.end == usize::MAX))
+                        {
+                            reach.end = start;
+                        }
+                    }
+                }
+                "const"
+                    if self.at(at + 2) == "="
+                        && self.at(at + 3) == "@"
+                        && self.at(at + 4) == "This" =>
+                {
+                    let name = self.at(at + 1);
+                    let class = scopes.at(start).filter(|&class| {
+                        let from = spans[class as usize].0;
+                        let types = open
+                            .iter()
+                            .filter(|(brace, holds, _)| *holds && *brace >= from);
+                        symbols[class as usize].kind().is_type() && types.count() == 1
+                    });
+                    let (from, owner) = match (open.last_mut(), class) {
+                        (None, _) => {
+                            file = file.or(Some(name));
+                            (0, Owner::File)
+                        }
+                        (Some((brace, _, made)), class) => {
+                            made.push(name);
+                            (*brace, class.map_or(Owner::Unnamed, Owner::Type))
+                        }
+                    };
+                    names.entry(name).or_default().push(Reach {
+                        start: from,
+                        end: usize::MAX,
+                        owner,
+                        around: None,
+                    });
+                }
+                _ => {}
+            }
+        }
+        for reaches in names.values_mut() {
+            reaches.sort_by_key(|reach| reach.start);
+            for index in 1..reaches.len() {
+                let mut around = Some(index - 1);
+                while let Some(outer) = around
+                    && reaches[outer].end <= reaches[index].start
+                {
+                    around = reaches[outer].around;
+                }
+                reaches[index].around = around;
+            }
+        }
+        (file, names)
+    }
+
+    /// Whether the brace at `open` is the one of `struct {`, `enum(u8) {`, `union(enum(u8)) {`.
+    fn holds_type(&self, open: usize) -> bool {
+        let mut at = open;
+        if at > 0 && self.at(at - 1) == ")" {
+            let mut depth = 0usize;
+            // The type of the tag is short.
+            for back in (at.saturating_sub(16)..at).rev() {
+                match self.at(back) {
+                    ")" => depth += 1,
+                    "(" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            at = back;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        at > 0 && matches!(self.at(at - 1), "struct" | "enum" | "union" | "opaque")
     }
 
     fn is_field(&self, at: usize) -> bool {

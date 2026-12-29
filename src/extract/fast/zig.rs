@@ -1820,7 +1820,7 @@ impl<'a> Skim<'a> {
         let (container, kind) = match word {
             "struct" => (Container::Struct, Kind::Struct),
             "enum" => (Container::Other, Kind::Enum),
-            "union" | "opaque" => (Container::Other, Kind::Other),
+            "union" | "opaque" => (Container::Other, Kind::Struct),
             _ => return Err(()),
         };
         self.pos += 1;

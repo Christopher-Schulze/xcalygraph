@@ -344,6 +344,16 @@ impl Index<'_> {
             || result == "static" && self.file_type(file) == Some(FileType::Php)
     }
 
+    /// The same for a method of a type: `self` in a trait of PHP is the class that uses it.
+    pub(super) fn method_returns_receiver(&self, method: u32, result: &str) -> bool {
+        let symbol = &self.symbols[method as usize];
+        self.returns_receiver(symbol.file, result)
+            || result == "self"
+                && self.file_type(symbol.file) == Some(FileType::Php)
+                && symbol.parent != NONE
+                && self.symbols[symbol.parent as usize].kind == SymKind::Trait
+    }
+
     /// Resolve the normalized result while keeping full Rust return syntax in cached facts.
     pub(super) fn resolve_result_type(
         &self,
@@ -406,7 +416,7 @@ impl Index<'_> {
                 .copied()?;
             let result = *self.returns.get(&member)?;
             let file = self.symbols[member as usize].file;
-            if self.returns_receiver(file, result) {
+            if self.method_returns_receiver(member, result) {
                 return Some(smallvec::smallvec![type_symbol]);
             }
             let scope = Some(member - self.base[file as usize]);

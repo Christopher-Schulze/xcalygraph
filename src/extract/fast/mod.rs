@@ -69,7 +69,7 @@ mod lisp_tokens;
 #[cfg(feature = "lang-lua")]
 pub mod lua;
 #[cfg(feature = "lang-lua")]
-mod lua_tokens;
+pub(super) mod lua_tokens;
 #[cfg(feature = "lang-ocaml")]
 pub mod ocaml;
 #[cfg(feature = "lang-ocaml")]

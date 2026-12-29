@@ -134,8 +134,12 @@ pub(super) fn add(path: &str, source: &str, spans: &Spans, facts: &mut Facts) {
         }
     }
     for binding in found {
+        // Two lambdas on one line can have a parameter of the same name.
         let known = facts.bindings.iter_mut().find(|known| {
-            known.name == binding.name && known.line == binding.line && known.scope == binding.scope
+            known.name == binding.name
+                && known.line == binding.line
+                && known.scope == binding.scope
+                && known.visibility == binding.visibility
         });
         match known {
             // The grammar gives `foreach (var x in rows)` the type `var`.
@@ -924,6 +928,14 @@ mod tests {
             let expected = expected.map(|(name, kind)| (name.to_owned(), kind));
             assert_eq!(found.first().cloned(), expected, "{code}");
         }
+    }
+
+    #[test]
+    fn lambdas_of_one_line_have_their_own_parameters() {
+        let found = types("s.Add(a => a.Go()); s.Get(a => a.Go());");
+        let chain = facts::CHAIN_QUALIFIER_PREFIX;
+        let of = |call: &str| ("a".to_owned(), format!("{chain}s,{call},#arg0x0"));
+        assert_eq!(found, [of("Add"), of("Get")]);
     }
 
     #[test]

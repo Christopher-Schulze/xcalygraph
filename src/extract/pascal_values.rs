@@ -49,7 +49,8 @@ struct Routine {
 }
 
 /// Adds two file-level identities. `PascalDeclarations`, one line per declaration, seen by other
-/// files: `T type kind parent;..`, `A alias type`, `M type name line mark parameter;.. result overload`
+/// files: `U unit` in the order of `uses`, `T type kind parent;.. outer` with the type around it
+/// (`?` inside of a routine), `A alias type outer`, `M type name line mark parameter;.. result overload`
 /// (declared in the type), `F type field type`, `R type property type`, `I type name line mark
 /// parameter;.. result` (written), `D name line mark parameter;.. result`, `V variable type`.
 /// `CallArguments`: `byte class path argument;..` per call.
@@ -321,10 +322,16 @@ impl<'a> Reader<'a> {
     fn section(&mut self, variables: &mut Option<FastMap<String, String>>, owner: &str) {
         let what = self.word();
         self.at += 1;
-        if what == "uses" || what == "label" {
+        if what == "uses" {
+            self.units();
+            return;
+        }
+        if what == "label" {
             self.statement_end();
             return;
         }
+        // A type of a routine is known to that one only.
+        let outer = if variables.is_some() { "?" } else { owner };
         // `[TestFixture]` in front of a type.
         let attributes = |reader: &mut Self| {
             while what == "type" && reader.is("[") {
@@ -349,7 +356,7 @@ impl<'a> Reader<'a> {
         {
             let before = self.at;
             if what == "type" {
-                self.type_declaration();
+                self.type_declaration(outer);
             } else {
                 for (name, type_name) in self.names() {
                     match variables {
@@ -368,6 +375,27 @@ impl<'a> Reader<'a> {
                 self.at += 1;
             }
             attributes(self);
+        }
+    }
+
+    /// `uses Shop.Rows, Config in 'src/Config.pas';` in this order: the last unit wins.
+    fn units(&mut self) {
+        while !self.done() && !self.eat(";") {
+            let mut name = String::new();
+            while self.is_word() && !self.is("in") {
+                name.push_str(&self.word());
+                self.at += 1;
+                if !self.eat(".") {
+                    break;
+                }
+                name.push('.');
+            }
+            if !name.is_empty() {
+                self.lines.push(format!("U\t{name}"));
+            }
+            while !self.done() && !self.is(";") && !self.eat(",") {
+                self.at += 1;
+            }
         }
     }
 
@@ -520,8 +548,8 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// `TList<T> = class(TBase, IList) .. end;`
-    fn type_declaration(&mut self) {
+    /// `TList<T> = class(TBase, IList) .. end;` inside of the type `outer`, if there is one.
+    fn type_declaration(&mut self, outer: &str) {
         let mut name = self.word();
         self.at += 1;
         if self.is("<") {
@@ -541,7 +569,12 @@ impl<'a> Reader<'a> {
         ) && !self.text(self.at + 1).eq_ignore_ascii_case("of");
         if !object {
             let text = self.type_text();
-            self.lines.push(format!("A\t{name}\t{text}"));
+            let mut line = format!("A\t{name}\t{text}");
+            if !outer.is_empty() {
+                line.push('\t');
+                line.push_str(outer);
+            }
+            self.lines.push(line);
             self.statement_end();
             return;
         }
@@ -573,10 +606,12 @@ impl<'a> Reader<'a> {
             self.eat("for");
             kind = format!("helper:{}", self.type_text());
         }
-        self.lines.push(format!(
-            "T\t{name}\t{kind}\t{}",
-            parents.join(&NEXT.to_string())
-        ));
+        let mut line = format!("T\t{name}\t{kind}\t{}", parents.join(&NEXT.to_string()));
+        if !outer.is_empty() {
+            line.push('\t');
+            line.push_str(outer);
+        }
+        self.lines.push(line);
         // `EShop = class(Exception);`
         if self.eat(";") {
             return;
@@ -689,8 +724,18 @@ impl<'a> Reader<'a> {
             }
         }
         let name = path.pop()?;
+        // `TShop.TRow` of `procedure TShop<T>.TRow.Load;`
+        let owner = if path.len() > 1 {
+            let types: Vec<&str> = path
+                .iter()
+                .map(|part| part.split('<').next().unwrap_or(part))
+                .collect();
+            types.join(".")
+        } else {
+            path.pop().unwrap_or_default()
+        };
         let mut routine = Routine {
-            owner: path.pop().unwrap_or_default(),
+            owner,
             name,
             line,
             mark,
@@ -1166,6 +1211,20 @@ impl<'a> Reader<'a> {
         if first.text == "@" {
             return ":#pointer".to_owned();
         }
+        // `[One, Two]`: a list with the type of its first element.
+        if first.text == "[" && self.opening(to - 1) == Some(from) {
+            // A number, a text or a variable of the routine tells the type of the elements.
+            let single = matches!(self.text(from + 2), "," | "]");
+            let first = single.then(|| self.form(scope, from + 1, from + 2));
+            let known = first
+                .as_deref()
+                .and_then(|form| form.strip_prefix(':'))
+                .filter(|form| !form.contains(['<', '[', '(', '^', ' ', NEXT, STEP]));
+            return match known {
+                Some(element) => format!(":#array,{element}"),
+                None => ":#array".to_owned(),
+            };
+        }
         let part = &self.tokens[from..to];
         // `'a' + Name` is a text whatever else is in it.
         if part
@@ -1314,6 +1373,8 @@ mod tests {
         assert_eq!(
             lines,
             [
+                "U\tb",
+                "U\tc",
                 "A\ttkind\tenum",
                 "T\ttrow<t>\tclass\ttbase<t>;irow",
                 "F\ttrow<t>\tfitems\tarray of t",

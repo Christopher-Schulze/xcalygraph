@@ -5,8 +5,10 @@
 
 use crate::domain::facts::{
     ConfigKey, Coverage, Fields, Import, Manifest, RefKind, SourceIdentity, SourceIdentityKind,
-    SymKind, Symbol, rust_module_path_ref_context,
+    SymKind, Symbol, TYPEOF_PREFIX, rust_module_path_ref_context,
 };
+use crate::domain::filetype::FileType;
+use crate::domain::hash::FastSet;
 use crate::domain::name::Name;
 
 /// One declared symbol as other files see it: identity and shape, no body text.
@@ -43,6 +45,35 @@ impl From<&Symbol> for SurfaceSymbol {
             flags: symbol.flags,
         }
     }
+}
+
+/// Where a line stands among the symbols of its file: imports have no byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Around {
+    /// Outside of every symbol.
+    Outside,
+    /// Inside of this symbol, the innermost one.
+    Inside(u32),
+    /// On the first or last line of a symbol: in front of it, behind it or inside.
+    Edge,
+}
+
+/// The place of `line` among symbols given by their first and last line. What this says about
+/// another file belongs to the surface, so [`surface_hash`] covers it for the imports of Zig.
+pub fn around_line(symbols: impl Iterator<Item = (u32, u32)>, line: u32) -> Around {
+    let mut found = Around::Outside;
+    let mut innermost = 0;
+    for (index, (first, last)) in (0_u32..).zip(symbols) {
+        if first <= line && line <= last && first >= innermost {
+            innermost = first;
+            found = if first < line && line < last {
+                Around::Inside(index)
+            } else {
+                Around::Edge
+            };
+        }
+    }
+    found
 }
 
 /// Everything resolution may learn about one file from another file.
@@ -103,14 +134,48 @@ impl<'a> Surface<'a> {
     }
 }
 
+/// Name of the binding with what a Ruby method hands to the block of its call.
+const RUBY_YIELD: &str = "yield";
+/// Steps from one local to the next that lead to a result.
+const MOST_STEPS: usize = 8;
+
+/// The locals that the result of a function or its `yield` begins with: `row` of
+/// `def make; row = build(1); row; end`. Who calls it reads their types.
+fn handed_on(facts: &crate::domain::facts::Facts) -> FastSet<(Option<u32>, &str)> {
+    let head = |type_name: &Name| -> &'static str {
+        let path = type_name.as_str();
+        let path = path.strip_prefix(TYPEOF_PREFIX).unwrap_or(path);
+        path.split(['.', '(']).next().unwrap_or_default()
+    };
+    let mut handed: FastSet<(Option<u32>, &str)> = facts
+        .bindings
+        .iter()
+        .filter(|binding| binding.name.is_empty() || binding.name == RUBY_YIELD)
+        .map(|binding| (binding.scope, head(&binding.type_name)))
+        .collect();
+    for _ in 0..MOST_STEPS {
+        let known = handed.len();
+        for binding in &facts.bindings {
+            if handed.contains(&(binding.scope, binding.name.as_str())) {
+                handed.insert((binding.scope, head(&binding.type_name)));
+            }
+        }
+        if handed.len() == known {
+            break;
+        }
+    }
+    handed
+}
+
 /// Content hash of everything resolution may learn about a file from another file
 /// (TASK 217): surface symbols, imports, package, manifest strings, source identities,
-/// fields, enum payloads, declared returns, declared and module-level bindings, coverage,
-/// and the references other files read: supertypes, implementations, contracts, `#[path]`
-/// modules and the calls in a macro body. Symbol lines are excluded: they do not change
-/// resolution identity, and the edited file itself is re-resolved. Body text, search terms
-/// and inferred local bindings are excluded by construction.
-pub fn surface_hash(facts: &crate::domain::facts::Facts) -> u64 {
+/// fields, enum payloads, declared returns, declared and module-level bindings, the locals that
+/// lead to a result, coverage, and the references other files read: supertypes, implementations, contracts, `#[path]`
+/// modules and the calls in a macro body, and for Elixir the symbol around each import.
+/// Symbol lines are excluded: they do not change resolution identity, and the edited file
+/// itself is re-resolved. Body text, search terms and inferred local bindings are excluded by
+/// construction.
+pub fn surface_hash(facts: &crate::domain::facts::Facts, file_type: Option<FileType>) -> u64 {
     use std::hash::Hasher;
 
     let surface = Surface::new(facts);
@@ -130,7 +195,27 @@ pub fn surface_hash(facts: &crate::domain::facts::Facts) -> u64 {
         hasher.write_u8(u8::from(symbol.exported));
         hasher.write_u8(symbol.flags);
     }
+    // Zig files read the type around a name of another file (`pub const State = Self.State;`).
+    let zig = file_type == Some(FileType::Zig);
+    let first_symbol = zig
+        .then(|| surface.symbols.iter().map(|symbol| symbol.line).min())
+        .flatten();
     for import in surface.imports {
+        // Most imports stand in front of all symbols.
+        let around = if first_symbol.is_some_and(|first| first <= import.line) {
+            let lines = surface.symbols.iter();
+            around_line(
+                lines.map(|symbol| (symbol.line, symbol.end_line)),
+                import.line,
+            )
+        } else {
+            Around::Outside
+        };
+        hasher.write_u32(match around {
+            Around::Outside => 0,
+            Around::Edge => 1,
+            Around::Inside(symbol) => symbol + 2,
+        });
         text(&mut hasher, import.spec.as_str());
         match import.alias {
             Some(alias) => text(&mut hasher, alias.as_str()),
@@ -143,6 +228,10 @@ pub fn surface_hash(facts: &crate::domain::facts::Facts) -> u64 {
         hasher.write_u32(import.line);
         hasher.write_u8(u8::from(import.reexport));
         hasher.write_u8(u8::from(import.type_only));
+    }
+    // `use Store` of Elixir means something else inside of a macro than beside it.
+    if file_type == Some(FileType::Elixir) {
+        import_owners(&mut hasher, facts);
     }
     match surface.package {
         Some(package) => text(&mut hasher, package),
@@ -213,8 +302,14 @@ pub fn surface_hash(facts: &crate::domain::facts::Facts) -> u64 {
         hasher.write_u32(field.index);
         text(&mut hasher, &field.type_name);
     }
+    let handed = handed_on(facts);
     for binding in &facts.bindings {
-        if binding.declared || binding.scope.is_none() {
+        if binding.declared
+            || binding.scope.is_none()
+            || binding.name == RUBY_YIELD
+            || binding.name.starts_with('@')
+            || handed.contains(&(binding.scope, binding.name.as_str()))
+        {
             hasher.write_u32(binding.scope.map_or(0, |scope| scope + 1));
             text(&mut hasher, binding.name.as_str());
             text(&mut hasher, binding.type_name.as_str());
@@ -258,6 +353,16 @@ pub fn surface_hash(facts: &crate::domain::facts::Facts) -> u64 {
     hasher.finish()
 }
 
+/// The symbol around each import, for languages where another file reads it from the lines.
+fn import_owners(hasher: &mut xxhash_rust::xxh3::Xxh3, facts: &crate::domain::facts::Facts) {
+    use std::hash::Hasher;
+
+    for import in &facts.imports {
+        let owner = super::enclosing_item(facts, import.line);
+        hasher.write_u32(owner.map_or(0, |owner| owner + 1));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,14 +398,62 @@ mod tests {
         edited.symbols[0].end_line = 41;
         edited.symbols[0].terms = "other words".into();
         edited.symbols[0].doc = "changed".into();
-        assert_eq!(surface_hash(&base()), surface_hash(&edited));
+        assert_eq!(surface_hash(&base(), None), surface_hash(&edited, None));
+    }
+
+    /// `use` in a macro and behind it: only the end of the macro moves.
+    #[test]
+    fn the_symbol_around_an_import_changes_the_hash_of_elixir() {
+        let ending = |end_line: u32, file_type: FileType| {
+            let mut facts = base();
+            facts.symbols[0].end_line = end_line;
+            facts.imports.push(crate::domain::facts::Import {
+                spec: Name::new("Shop.Base"),
+                line: 6,
+                reexport: true,
+                ..crate::domain::facts::Import::default()
+            });
+            surface_hash(&facts, Some(file_type))
+        };
+        assert_ne!(ending(5, FileType::Elixir), ending(7, FileType::Elixir));
+        assert_eq!(ending(7, FileType::Elixir), ending(8, FileType::Elixir));
+        assert_eq!(ending(5, FileType::Rust), ending(7, FileType::Rust));
+    }
+
+    /// `};` moves above `pub const State = other.State;`: the name leaves its type.
+    #[test]
+    fn an_import_that_leaves_its_symbol_changes_the_hash() {
+        let with_end = |end_line: u32| {
+            let mut facts = base();
+            facts.symbols[0].end_line = end_line;
+            facts.imports.push(crate::domain::facts::Import {
+                spec: "other".into(),
+                names: vec!["State".into()],
+                line: 5,
+                ..Default::default()
+            });
+            surface_hash(&facts, Some(FileType::Zig))
+        };
+        assert_eq!(with_end(7), with_end(9));
+        assert_ne!(with_end(7), with_end(5));
+        assert_ne!(with_end(5), with_end(4));
+        let lines = [(1, 9), (3, 6), (4, 4)];
+        for (line, expected) in [
+            (2, Around::Inside(0)),
+            (4, Around::Edge),
+            (5, Around::Inside(1)),
+            (6, Around::Edge),
+            (10, Around::Outside),
+        ] {
+            assert_eq!(around_line(lines.into_iter(), line), expected, "{line}");
+        }
     }
 
     #[test]
     fn surface_changes_change_the_hash() {
         let mut signature = base();
         signature.symbols[0].signature = Name::new("fn run(x: u32)");
-        assert_ne!(surface_hash(&base()), surface_hash(&signature));
+        assert_ne!(surface_hash(&base(), None), surface_hash(&signature, None));
 
         let mut imported = base();
         imported.imports.push(crate::domain::facts::Import {
@@ -311,7 +464,7 @@ mod tests {
             reexport: false,
             type_only: false,
         });
-        assert_ne!(surface_hash(&base()), surface_hash(&imported));
+        assert_ne!(surface_hash(&base(), None), surface_hash(&imported, None));
 
         let mut implemented = base();
         implemented.refs.push(Ref {
@@ -323,7 +476,10 @@ mod tests {
             byte: 0,
             arity: 0,
         });
-        assert_ne!(surface_hash(&base()), surface_hash(&implemented));
+        assert_ne!(
+            surface_hash(&base(), None),
+            surface_hash(&implemented, None)
+        );
 
         let header = |argument: &str| {
             let mut facts = base();
@@ -338,7 +494,7 @@ mod tests {
                     arity: 0,
                 })
                 .to_vec();
-            surface_hash(&facts)
+            surface_hash(&facts, None)
         };
         assert_ne!(header("Empty"), header("Full"));
     }

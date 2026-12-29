@@ -20,6 +20,8 @@ pub(super) struct Pascal<'a> {
     files: HashMap<u32, Unit<'a>>,
     types: Vec<Type<'a>>,
     by_name: HashMap<&'a str, Vec<usize>>,
+    /// Names of the types and aliases that stand inside of types.
+    inner_names: HashSet<&'a str>,
     /// Helpers per helped type.
     helpers: HashMap<&'a str, Vec<usize>>,
 }
@@ -29,12 +31,24 @@ struct Unit<'a> {
     uses: Vec<u32>,
     /// Under `{$IF}` a name can have several meanings.
     aliases: HashMap<&'a str, Vec<&'a str>>,
+    /// Aliases that only a type or a routine of the unit declares: no other unit sees them.
+    inner_aliases: HashSet<&'a str>,
     variables: HashMap<&'a str, &'a str>,
     routines: HashMap<&'a str, Vec<Routine<'a>>>,
 }
 
 struct Type<'a> {
     file: u32,
+    /// Without type parameters.
+    name: &'a str,
+    /// It stands inside of a type or a routine, so its bare name ends there.
+    nested: bool,
+    /// The type around it.
+    outer: Option<usize>,
+    /// Aliases and enumerations that it declares; no text under `{$IF}` with two meanings.
+    aliases: HashMap<&'a str, &'a str>,
+    /// It only promises its methods, a class has them itself or from the class above it.
+    interface: bool,
     /// Names of the type parameters.
     generics: Vec<&'a str>,
     parents: Vec<&'a str>,
@@ -56,6 +70,9 @@ struct Routine<'a> {
 
 /// A type as text and the unit that says it.
 type Place = (u32, String);
+
+/// A routine with its unit and the type that declares it.
+type Found<'a> = (u32, Option<usize>, Routine<'a>);
 
 fn fields(line: &str) -> (&str, [&str; 7]) {
     let mut parts = line.split('\t');
@@ -114,15 +131,24 @@ impl<'a> Index<'a> {
                     continue;
                 };
                 let mut unit = Unit::default();
-                for import in &facts.imports {
-                    let name = import.spec.trim_end_matches(".pas").to_ascii_lowercase();
-                    if let Some(&used) = pascal.units.get(&name) {
-                        unit.uses.push(used);
-                    }
-                }
                 let declarations = facts
                     .source_identity(SourceIdentityKind::PascalDeclarations, 0)
                     .unwrap_or_default();
+                // The imports of the facts are sorted by name, the last unit of `uses` wins.
+                let imported = facts
+                    .imports
+                    .iter()
+                    .map(|import| import.spec.trim_end_matches(".pas").to_ascii_lowercase());
+                let written = declarations
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("U\t"))
+                    .map(str::to_owned);
+                for name in imported.chain(written) {
+                    if let Some(&used) = pascal.units.get(&name) {
+                        unit.uses.retain(|&known| known != used);
+                        unit.uses.push(used);
+                    }
+                }
                 self.read_pascal(file, declarations, unit, &mut pascal);
             }
             pascal
@@ -152,14 +178,23 @@ impl<'a> Index<'a> {
             match mark {
                 "T" => {
                     let (base, generics) = generic(owner);
+                    let outer = own(pascal, fourth);
                     let at = pascal.types.len();
                     pascal.types.push(Type {
                         file,
+                        name: base,
+                        nested: !fourth.is_empty(),
+                        outer,
+                        aliases: HashMap::default(),
+                        interface: matches!(name, "interface" | "dispinterface"),
                         generics,
                         parents: list(third),
                         routines: HashMap::default(),
                         values: HashMap::default(),
                     });
+                    if outer.is_some() {
+                        pascal.inner_names.insert(base);
+                    }
                     match name.strip_prefix("helper:") {
                         Some(helped) => pascal.helpers.entry(helped).or_default().push(at),
                         None => pascal.by_name.entry(base).or_default().push(at),
@@ -170,6 +205,23 @@ impl<'a> Index<'a> {
                     }
                 }
                 "A" => {
+                    if third.is_empty() {
+                        unit.inner_aliases.remove(owner);
+                    } else if !unit.aliases.contains_key(owner) {
+                        unit.inner_aliases.insert(owner);
+                    }
+                    if let Some(at) = own(pascal, third) {
+                        pascal.inner_names.insert(owner);
+                        pascal.types[at]
+                            .aliases
+                            .entry(owner)
+                            .and_modify(|known| {
+                                if *known != name {
+                                    *known = "";
+                                }
+                            })
+                            .or_insert(name);
+                    }
                     let meanings = unit.aliases.entry(owner).or_default();
                     if !meanings.contains(&name) {
                         meanings.push(name);
@@ -194,10 +246,16 @@ impl<'a> Index<'a> {
                     };
                     let known = if owner.is_empty() {
                         unit.routines.entry(name).or_default()
-                    } else if let Some(at) = own(pascal, owner) {
-                        pascal.types[at].routines.entry(name).or_default()
                     } else {
-                        continue;
+                        let at = if mark == "I" {
+                            pascal.body_type(first, owner)
+                        } else {
+                            own(pascal, owner)
+                        };
+                        let Some(at) = at else {
+                            continue;
+                        };
+                        pascal.types[at].routines.entry(name).or_default()
                     };
                     if mark == "I" {
                         written(known, routine);
@@ -264,7 +322,7 @@ impl<'a> Index<'a> {
             .iter()
             .map(|argument| pascal.value(file, class, argument))
             .collect();
-        let mut found: Vec<(u32, Routine)> = Vec::new();
+        let mut found: Vec<Found> = Vec::new();
         if path.is_empty() || path == "inherited" {
             if !class.is_empty()
                 && let Some(at) = pascal.find_type(file, class)
@@ -293,7 +351,9 @@ impl<'a> Index<'a> {
 
 /// Joins a written routine with its declaration.
 fn written<'a>(known: &mut Vec<Routine<'a>>, routine: Routine<'a>) {
-    let open = |other: &&mut Routine| !other.written;
+    let class = routine.mark == "class constructor";
+    let open =
+        |other: &&mut Routine| !other.written && (other.mark == "class constructor") == class;
     let same = known.iter_mut().filter(open).find(|other| {
         other.parameters.len() == routine.parameters.len()
             && other
@@ -375,45 +435,115 @@ const FAR: u32 = 30;
 const OPEN: u32 = 1;
 
 impl<'a> Pascal<'a> {
-    /// The type `name` as a unit sees it.
-    fn find_type(&self, file: u32, name: &str) -> Option<usize> {
-        let (base, arguments) = generic(name);
-        let named = self.by_name.get(base)?;
-        let fitting = |at: &&usize| self.types[**at].generics.len() == arguments.len();
-        let seen = |home: u32| {
-            home == file
-                || self
-                    .files
-                    .get(&file)
-                    .is_some_and(|unit| unit.uses.contains(&home))
+    /// The type of a unit, whose types start at `first`, that `TShop.TRow` of a body names. Under
+    /// `{$IF}` a type can be declared twice; the last one has the bodies.
+    fn body_type(&self, first: usize, path: &str) -> Option<usize> {
+        let (base, _) = generic(path);
+        let mut parts = base.split('.');
+        let named = |name: &str| {
+            let all = self.by_name.get(name).map_or(&[][..], Vec::as_slice);
+            all.iter().rev().copied().take_while(move |&at| at >= first)
+        };
+        let name = parts.next()?;
+        let mut at = named(name)
+            .find(|&at| !self.types[at].nested)
+            .or_else(|| named(name).next())?;
+        for part in parts {
+            at = self.inner(at, part)?;
+        }
+        Some(at)
+    }
+
+    /// The type `name` that stands directly in the type `outer`.
+    fn inner(&self, outer: usize, name: &str) -> Option<usize> {
+        let named = self.by_name.get(generic(name).0)?;
+        named
+            .iter()
+            .rev()
+            .copied()
+            .find(|&at| self.types[at].outer == Some(outer))
+    }
+
+    /// `tshop.trow` for a type in a type: its bare name means nothing outside.
+    fn path_of(&self, at: usize) -> String {
+        let mut path = self.types[at].name.to_owned();
+        let mut outer = self.types[at].outer;
+        while let Some(at) = outer {
+            path = format!("{}.{path}", self.types[at].name);
+            outer = self.types[at].outer;
+        }
+        path
+    }
+
+    /// The type `name` that a unit declares itself or gets from the unit used last, outside of
+    /// other types; else the only one of the project, which may come through a used unit.
+    fn outside(&self, file: u32, name: &str, count: Option<usize>) -> Option<usize> {
+        let named = self.by_name.get(name)?;
+        let fitting = |&at: &usize| {
+            let declared = &self.types[at];
+            !declared.nested && count.is_none_or(|count| declared.generics.len() == count)
         };
         let of_file = |home: u32| {
             named
                 .iter()
+                .rev()
+                .copied()
                 .filter(fitting)
-                .find(|&&at| self.types[at].file == home)
+                .find(|&at| self.types[at].file == home)
         };
+        let uses = self.files.get(&file).map_or(&[][..], |unit| &unit.uses);
         of_file(file)
+            .or_else(|| uses.iter().rev().find_map(|&used| of_file(used)))
             .or_else(|| {
-                let unit = self.files.get(&file)?;
-                unit.uses.iter().rev().find_map(|&used| of_file(used))
+                let mut all = named.iter().rev().copied().filter(fitting);
+                let last = all.next()?;
+                all.all(|at| self.types[at].file == self.types[last].file)
+                    .then_some(last)
             })
-            .or_else(|| {
-                // A type that no used unit declares may come through one.
-                let mut all = named.iter().filter(fitting);
-                let first = all.next()?;
-                (all.next().is_none() || seen(self.types[*first].file)).then_some(first)
-            })
-            .copied()
+    }
+
+    /// The type that a text of a unit names, `trow<tkey>` or `tshop.trow`. A type inside of
+    /// another one is known by its bare name in its own unit only, and not if a used unit has a
+    /// type of that name as well: the text does not say where it stands.
+    fn find_type(&self, file: u32, name: &str) -> Option<usize> {
+        let (base, arguments) = generic(name);
+        let mut parts = base.split('.');
+        let first = parts.next()?;
+        if first.len() < base.len() {
+            let mut at = self.outside(file, first, None)?;
+            for part in parts {
+                at = self.inner(at, part)?;
+            }
+            return Some(at);
+        }
+        let outside = self.outside(file, base, Some(arguments.len()));
+        if outside.is_some_and(|at| self.types[at].file == file) {
+            return outside;
+        }
+        let mut nested = self.by_name.get(base)?.iter().rev().copied().filter(|&at| {
+            let declared = &self.types[at];
+            declared.nested && declared.file == file && declared.generics.len() == arguments.len()
+        });
+        let Some(last) = nested.next() else {
+            return outside;
+        };
+        let used = outside.is_some_and(|at| {
+            let unit = self.files.get(&file);
+            unit.is_some_and(|unit| unit.uses.contains(&self.types[at].file))
+        });
+        let path = self.path_of(last);
+        (!used && nested.all(|at| self.path_of(at) == path)).then_some(last)
     }
 
     fn alias(&self, file: u32, name: &str) -> Option<Place> {
         let (base, arguments) = generic(name);
-        let own = |file: u32| {
-            let aliases = &self.files.get(&file)?.aliases;
-            if let Some(targets) = aliases.get(name) {
+        let own = |home: u32| {
+            let unit = self.files.get(&home)?;
+            let aliases = &unit.aliases;
+            let hidden = |alias: &str| home != file && unit.inner_aliases.contains(alias);
+            if let Some(targets) = aliases.get(name).filter(|_| !hidden(name)) {
                 return match targets.as_slice() {
-                    [only] => Some((file, (*only).to_owned())),
+                    [only] => Some((home, (*only).to_owned())),
                     _ => None,
                 };
             }
@@ -424,31 +554,76 @@ impl<'a> Pascal<'a> {
             aliases.iter().find_map(|(alias, targets)| {
                 let target = targets.first()?;
                 let (other, names) = generic(alias);
-                (other == base && names.len() == arguments.len())
-                    .then(|| (file, substitute(target, &names, &arguments)))
+                (other == base && names.len() == arguments.len() && !hidden(alias))
+                    .then(|| (home, substitute(target, &names, &arguments)))
             })
         };
-        own(file).or_else(|| {
-            self.files
-                .get(&file)?
-                .uses
-                .iter()
-                .rev()
-                .find_map(|&used| own(used))
-        })
+        let unit = self.files.get(&file)?;
+        let used = || unit.uses.iter().rev().find_map(|&used| own(used));
+        let mine = own(file);
+        // As for types: the text does not say whether it stands where the inner one is known.
+        if mine.is_some() && unit.inner_aliases.contains(name) && used().is_some() {
+            return None;
+        }
+        mine.or_else(used)
     }
 
-    /// `Horse.Request.THorseRequest` is `THorseRequest` of that unit.
+    /// `Horse.Request.THorseRequest` is `THorseRequest` of that unit; `TShop.TRow` stays.
     fn of_unit(&self, (file, name): Place) -> Place {
         let base = name.find('<').unwrap_or(name.len());
-        let start = name.len() - name.trim_start_matches("array of ").len();
-        match name[start..base.max(start)].rfind('.') {
-            Some(at) => {
-                let (unit, last) = (&name[start..start + at], &name[start + at + 1..]);
-                let home = self.units.get(unit).copied().unwrap_or(file);
-                (home, format!("{}{last}", &name[..start]))
+        let start = name.len() - behind_kind(&name).len();
+        let path = &name[start..base.max(start)];
+        let Some(last) = path.rfind('.') else {
+            return (file, name);
+        };
+        if self.find_type(file, path).is_some() {
+            return (file, name);
+        }
+        let unit = path
+            .rmatch_indices('.')
+            .find_map(|(at, _)| Some((at, *self.units.get(&path[..at])?)));
+        let kind = &name[..start];
+        if let Some((at, home)) = unit {
+            return (home, format!("{kind}{}", &name[start + at + 1..]));
+        }
+        // `TShop.TKind`, where the type declares an alias or an enumeration.
+        let written = &name[start + last + 1..];
+        let Some(outer) = self.find_type(file, &path[..last]) else {
+            return (file, format!("{kind}{written}"));
+        };
+        let declared = &self.types[outer];
+        let text = match declared.aliases.get(written) {
+            Some(&target) if !matches!(target, "" | "enum" | "record") => target,
+            _ => written,
+        };
+        (declared.file, format!("{kind}{text}"))
+    }
+
+    /// The text of a type as the type `at` says it: what this one, a type above it or one around
+    /// it declares inside hides every other type of the name, `tshop.tkey` for `tkey`.
+    fn seen_in(&self, file: u32, at: Option<usize>, text: &str) -> Place {
+        let name = behind_kind(text);
+        let mut around = at.filter(|_| self.inner_names.contains(name));
+        while let Some(from) = around {
+            for class in self.above(from) {
+                if let Some(path) = self.inner_path(class, name) {
+                    let kind = &text[..text.len() - name.len()];
+                    return (self.types[class].file, format!("{kind}{path}"));
+                }
             }
-            None => (file, name),
+            around = self.types[from].outer;
+        }
+        (file, text.to_owned())
+    }
+
+    /// `tshop.tkey` of a type or alias `tkey` that `class` itself declares inside.
+    fn inner_path(&self, class: usize, name: &str) -> Option<String> {
+        match self.inner(class, name) {
+            Some(inner) => Some(self.place_of(inner, name).1),
+            None => self.types[class]
+                .aliases
+                .contains_key(name)
+                .then(|| format!("{}.{name}", self.path_of(class))),
         }
     }
 
@@ -500,10 +675,14 @@ impl<'a> Pascal<'a> {
 
     /// The methods `name` of the nearest type that has one. What `overload` marks stands beside
     /// the methods above it, except for those with the same parameters.
-    fn methods(&self, at: usize, name: &str, skip: usize) -> Vec<(u32, Routine<'a>)> {
+    fn methods(&self, at: usize, name: &str, skip: usize) -> Vec<Found<'a>> {
         let mut found = Vec::new();
+        let interface = self.types[at].interface;
         for at in self.above(at).into_iter().skip(skip) {
             let declared = &self.types[at];
+            if declared.interface && !interface {
+                continue;
+            }
             let own = declared
                 .routines
                 .get(name)
@@ -513,7 +692,7 @@ impl<'a> Pascal<'a> {
             let mut hides = false;
             for routine in own {
                 hides |= !routine.overload;
-                let known = found.iter().any(|(_, other): &(u32, Routine)| {
+                let known = found.iter().any(|(_, _, other): &Found| {
                     other.parameters.len() == routine.parameters.len()
                         && other
                             .parameters
@@ -524,7 +703,7 @@ impl<'a> Pascal<'a> {
                             })
                 });
                 if !known {
-                    found.push((declared.file, routine.clone()));
+                    found.push((declared.file, Some(at), routine.clone()));
                 }
             }
             if hides {
@@ -535,7 +714,7 @@ impl<'a> Pascal<'a> {
     }
 
     /// The methods of a type or of its helpers.
-    fn methods_of(&self, file: u32, type_name: &str, name: &str) -> Vec<(u32, Routine<'a>)> {
+    fn methods_of(&self, file: u32, type_name: &str, name: &str) -> Vec<Found<'a>> {
         let (home, meant) = self.meant(file, type_name);
         for written in [type_name, meant.as_str()] {
             for &helper in self.helpers.get(written).into_iter().flatten() {
@@ -554,18 +733,18 @@ impl<'a> Pascal<'a> {
             .unwrap_or_default()
     }
 
-    fn unit_routines(&self, unit: u32, name: &str) -> Vec<(u32, Routine<'a>)> {
+    fn unit_routines(&self, unit: u32, name: &str) -> Vec<Found<'a>> {
         self.files
             .get(&unit)
             .and_then(|declared| declared.routines.get(name))
             .into_iter()
             .flatten()
-            .map(|routine| (unit, routine.clone()))
+            .map(|routine| (unit, None, routine.clone()))
             .collect()
     }
 
     /// Routines outside types: of the unit itself, else of the unit used last.
-    fn routines(&self, file: u32, name: &str) -> Vec<(u32, Routine<'a>)> {
+    fn routines(&self, file: u32, name: &str) -> Vec<Found<'a>> {
         let own = self.unit_routines(file, name);
         if !own.is_empty() {
             return own;
@@ -596,14 +775,26 @@ impl<'a> Pascal<'a> {
         let first = steps.next()?;
         let (name, marks) = split_marks(first);
         let place = if let Some(type_name) = name.strip_prefix(':') {
-            (file, type_name.to_owned())
+            let at = Some(class)
+                .filter(|class| !class.is_empty())
+                .and_then(|class| self.find_type(file, class));
+            match type_name.strip_prefix("#array,") {
+                Some(element) => {
+                    let (home, element) = self.seen_in(file, at, element);
+                    (home, format!("#array,{element}"))
+                }
+                None => self.seen_in(file, at, type_name),
+            }
         } else if name == "self" {
             (file, class.to_owned())
         } else {
             let cast =
                 marks.starts_with("()") && (basic(name).is_some() || name.starts_with(['p', 't']));
-            self.name(file, class, name)
-                .or_else(|| cast.then(|| (file, name.to_owned())))?
+            self.name(file, class, name).or_else(|| {
+                // A type inside of another one is not known here.
+                let known = self.find_type(file, name).is_some();
+                (cast && !known).then(|| (file, name.to_owned()))
+            })?
         };
         // `PByte(Buffer)` and `TRow(Item)` are of the type they name.
         let marks = if name.starts_with(':') {
@@ -627,11 +818,22 @@ impl<'a> Pascal<'a> {
             for at in self.above(at) {
                 let declared = &self.types[at];
                 if let Some(type_name) = declared.values.get(name) {
-                    return Some((declared.file, (*type_name).to_owned()));
+                    return Some(self.seen_in(declared.file, Some(at), type_name));
                 }
                 if let Some(routine) = declared.routines.get(name).and_then(|all| all.first()) {
-                    return result(declared.file, routine, class);
+                    let (home, text) = result(declared.file, routine, class)?;
+                    return Some(self.seen_in(home, Some(at), &text));
                 }
+                if let Some(path) = self.inner_path(at, name) {
+                    return Some((declared.file, path));
+                }
+            }
+            let mut outer = self.types[at].outer;
+            while let Some(at) = outer {
+                if let Some(path) = self.inner_path(at, name) {
+                    return Some((self.types[at].file, path));
+                }
+                outer = self.types[at].outer;
             }
         }
         let units = std::iter::once(file).chain(
@@ -651,8 +853,27 @@ impl<'a> Pascal<'a> {
                 return result(unit, routine, class);
             }
         }
-        (self.find_type(file, name).is_some() || self.alias(file, name).is_some())
+        // What stands inside of a type is known there only, see above.
+        let seen = self.find_type(file, name);
+        if seen.is_some_and(|at| self.types[at].outer.is_none()) {
+            return Some((file, name.to_owned()));
+        }
+        let (base, arguments) = generic(name);
+        if let Some(at) = self.outside(file, base, Some(arguments.len())) {
+            return Some((self.types[at].file, name.to_owned()));
+        }
+        self.alias(file, name)
+            .is_some()
             .then(|| (file, name.to_owned()))
+    }
+
+    /// A type inside of another one as a value names it; `name` has its type arguments.
+    fn place_of(&self, at: usize, name: &str) -> Place {
+        let arguments = &name[generic(name).0.len()..];
+        (
+            self.types[at].file,
+            format!("{}{arguments}", self.path_of(at)),
+        )
     }
 
     /// The type of a member, with the arguments of a generic type filled in.
@@ -667,6 +888,11 @@ impl<'a> Pascal<'a> {
         // `TColor.Red`
         if self.is_enumeration(home, plain) {
             return Some((home, type_name));
+        }
+        // `TRows.Create(One, Two)` makes the array.
+        if name == "create" && plain.starts_with("array of ") {
+            let marks = marks.strip_prefix("()").unwrap_or(marks);
+            return self.marks((home, plain.to_owned()), marks);
         }
         let Some(at) = self.find_type(home, plain) else {
             // Lists of the runtime library: `Rows.Items[0]`.
@@ -683,23 +909,23 @@ impl<'a> Pascal<'a> {
             if let Some(indexed) = &indexed
                 && let Some(type_name) = declared.values.get(indexed.as_str())
             {
-                return self.marks((declared.file, fill(type_name)), &marks[2..]);
+                let place = self.seen_in(declared.file, Some(at), &fill(type_name));
+                return self.marks(place, &marks[2..]);
             }
             if let Some(type_name) = declared.values.get(name) {
-                return self.marks((declared.file, fill(type_name)), marks);
+                let place = self.seen_in(declared.file, Some(at), &fill(type_name));
+                return self.marks(place, marks);
             }
             if let Some(routine) = declared.routines.get(name).and_then(|all| all.first()) {
                 let (file, text) = result(declared.file, routine, plain)?;
-                return self.marks(
-                    (file, fill(&text)),
-                    marks.strip_prefix("()").unwrap_or(marks),
-                );
+                let place = self.seen_in(file, Some(at), &fill(&text));
+                return self.marks(place, marks.strip_prefix("()").unwrap_or(marks));
             }
         }
         // `TFactory.TRows`, a type inside a type.
-        self.find_type(home, name)
-            .is_some()
-            .then(|| (home, name.to_owned()))
+        self.above(at)
+            .into_iter()
+            .find_map(|outer| Some((self.types[outer].file, self.inner_path(outer, name)?)))
     }
 
     /// `[]`, `^` and `()` behind a value.
@@ -734,10 +960,8 @@ impl<'a> Pascal<'a> {
             return self.above(at).into_iter().find_map(|at| {
                 let declared = &self.types[at];
                 let type_name = declared.values.get("[]")?;
-                Some((
-                    declared.file,
-                    substitute(type_name, &declared.generics, &arguments),
-                ))
+                let text = substitute(type_name, &declared.generics, &arguments);
+                Some(self.seen_in(declared.file, Some(at), &text))
             });
         }
         let (base, arguments) = generic(&name);
@@ -750,10 +974,10 @@ impl<'a> Pascal<'a> {
     }
 
     /// The overload that fits best; several that fit alike are possible.
-    fn choose(&self, found: &[(u32, Routine<'a>)], given: &[Option<Place>]) -> Option<Outcome> {
+    fn choose(&self, found: &[Found<'a>], given: &[Option<Place>]) -> Option<Outcome> {
         let mut fitting: Vec<(u32, u32)> = Vec::new();
         let mut certain = true;
-        for (home, routine) in found {
+        for (home, at, routine) in found {
             let Some(symbol) = routine.symbol else {
                 continue;
             };
@@ -772,11 +996,15 @@ impl<'a> Pascal<'a> {
                 .all(|(argument, parameter)| {
                     let fit = match argument {
                         Some(argument) => {
-                            self.fit(argument, (*home, parameter.trim_end_matches('?')))
+                            let wanted = parameter.trim_end_matches('?');
+                            let (home, wanted) = self.seen_in(*home, *at, wanted);
+                            self.fit(argument, (home, &wanted))
                         }
                         None => Some(OPEN),
                     };
-                    certain &= fit != Some(OPEN);
+                    // The elements of `[One, Two]` are not read.
+                    let read = argument.as_ref().is_none_or(|(_, text)| text != "#array");
+                    certain &= read && fit != Some(OPEN);
                     sum += fit.unwrap_or(0);
                     fit.is_some()
                 });
@@ -788,7 +1016,7 @@ impl<'a> Pascal<'a> {
         let best = fitting.iter().map(|&(_, sum)| sum).max();
         let Some(best) = best else {
             // Every known overload refuses the arguments, so something was read wrong.
-            let only = found.first().and_then(|(_, routine)| routine.symbol);
+            let only = found.first().and_then(|(_, _, routine)| routine.symbol);
             return (found.len() == 1).then(|| single(only)).flatten();
         };
         let chosen: Vec<u32> = fitting
@@ -798,7 +1026,7 @@ impl<'a> Pascal<'a> {
             .collect();
         let nearest = found
             .iter()
-            .filter_map(|(_, routine)| routine.symbol)
+            .filter_map(|(_, _, routine)| routine.symbol)
             .find(|symbol| chosen.contains(symbol));
         if chosen.len() == 1 || given.is_empty() {
             let exact = fitting.len() == 1 || certain;
@@ -828,6 +1056,36 @@ impl<'a> Pascal<'a> {
         })
     }
 
+    /// `[One, Two]` goes to an open array and to a set; the type of the first element, if it is
+    /// known, tells whether to this one.
+    fn list_fit(
+        &self,
+        from: u32,
+        element: Option<&str>,
+        (home, wanted): (u32, &str),
+    ) -> Option<u32> {
+        let (base, arguments) = generic(wanted);
+        let item = ["array of ", "set of "]
+            .iter()
+            .find_map(|kind| wanted.strip_prefix(kind))
+            .or_else(|| (base == "tarray" && arguments.len() == 1).then(|| arguments[0]));
+        let Some(item) = item else {
+            let other = !matches!(basic(wanted), None | Some(Basic::Variant))
+                || self.is_enumeration(home, wanted);
+            return (!other).then_some(OPEN);
+        };
+        match element {
+            // `array of const` takes anything.
+            Some(element) if item != "const" => {
+                match self.fit(&(from, element.to_owned()), (home, item))? {
+                    OPEN => Some(OPEN),
+                    _ => Some(NEAR),
+                }
+            }
+            _ => Some(NEAR),
+        }
+    }
+
     /// Nothing if the argument cannot go to the parameter.
     fn fit(&self, (from, argument): &Place, (home, parameter): (u32, &str)) -> Option<u32> {
         if parameter.is_empty() || parameter == "*" {
@@ -836,6 +1094,10 @@ impl<'a> Pascal<'a> {
         let (wanted_home, wanted) = self.meant(home, parameter);
         let named = self.is_enumeration(wanted_home, &wanted);
         if let Some(literal) = argument.strip_prefix('#') {
+            if let Some(element) = literal.strip_prefix("array") {
+                let element = element.strip_prefix(',');
+                return self.list_fit(*from, element, (wanted_home, &wanted));
+            }
             return if named {
                 None
             } else {
@@ -844,7 +1106,12 @@ impl<'a> Pascal<'a> {
         }
         let (given_home, given) = self.meant(*from, argument);
         if given == wanted {
-            return Some(SAME);
+            // Two units can have a type of one name.
+            let one = self.find_type(given_home, &given);
+            let two = self.find_type(wanted_home, &wanted);
+            if one == two || one.is_none() || two.is_none() {
+                return Some(SAME);
+            }
         }
         if named || self.is_enumeration(given_home, &given) {
             // An enumeration goes to its own type only; an unknown name may be another one for it.
@@ -853,6 +1120,10 @@ impl<'a> Pascal<'a> {
                 || self.find_type(home, other).is_some()
                 || self.is_enumeration(home, other);
             return (!known).then_some(OPEN);
+        }
+        // Classes of the runtime library.
+        if given == "tstringlist" && wanted == "tstrings" {
+            return Some(NEAR);
         }
         match (basic(&given), basic(&wanted)) {
             // Another typed pointer needs a cast.
@@ -925,6 +1196,18 @@ impl<'a> Pascal<'a> {
             _ => Some(OPEN),
         }
     }
+}
+
+/// `trow` of `array of trow`, `set of trow`, `class of trow` and `^trow`.
+fn behind_kind(text: &str) -> &str {
+    let mut rest = text;
+    while let Some(next) = ["array of ", "set of ", "class of ", "^"]
+        .iter()
+        .find_map(|kind| rest.strip_prefix(kind))
+    {
+        rest = next;
+    }
+    rest
 }
 
 fn single(symbol: Option<u32>) -> Option<Outcome> {

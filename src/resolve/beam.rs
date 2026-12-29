@@ -172,7 +172,8 @@ fn parameters(signature: &str, name: &str) -> Option<(usize, usize)> {
                 quote = Some(ch);
                 filled = true;
             }
-            '…' => return None,
+            // The end of a head that was cut; `opts \\ …` only lost its default.
+            '…' if chars.peek().is_none() => return None,
             // The characters `$,` and `?(`; `valid?(` is a name.
             '$' | '?' if !word => {
                 if chars.next() == Some('\\') {
@@ -243,6 +244,7 @@ mod tests {
             ),
             ("def part(<<?,, ?(>>)", "part", Some((1, 1))),
             ("default(State, Opts)", "default", Some((2, 2))),
+            ("def save(row, _, opts \\\\ …) when a", "save", Some((2, 3))),
             ("reply(Status, …", "reply", None),
         ] {
             assert_eq!(parameters(signature, name), expected, "{signature}");

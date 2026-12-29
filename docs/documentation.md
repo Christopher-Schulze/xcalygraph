@@ -507,7 +507,7 @@ Resolution joins the facts of all files to one graph. Module units and import ru
 7. Unique name among the own and imported modules, inferred; the whole root only for languages without module rules; non-test targets preferred. A name alone never crosses language families, except between Swift and the C family and from HTML inline scripts to JavaScript. A call with an unresolved receiver stays unresolved when its name is common on builtin types (`get`, `len`, `match`).
 8. Otherwise no edge; the file's ambiguity count grows.
 
-- Overloads are narrowed by argument count: the single overload taking the count is exact, several are inferred. Java, C#, Kotlin, Scala and Groovy also compare argument and parameter types (`src/resolve/overloads.rs`); Kotlin and Scala add the parameter that a named argument needs, Kotlin the receiver of an extension and a lambda behind the brackets as the last argument. What tells the type: literals, casts, `new`, `X.class`, locals, fields, constants and calls with one result type tell the type of an argument; an overload leaves when one argument cannot be passed to it, the closest one wins, and an argument of unknown type decides nothing. Where the class itself declares no overload that takes the arguments, the class above answers. Test symbols are targets only for test callers. Rust macro invocations select macro definitions, independent of functions and local values.
+- Overloads are narrowed by argument count: the single overload taking the count is exact, several are inferred. Java, C#, Kotlin, Scala and Groovy also compare argument and parameter types (`src/resolve/overloads.rs`); Kotlin and Scala add the parameter that a named argument needs, Kotlin the receiver of an extension and a lambda behind the brackets as the last argument. What tells the type: literals, casts, `new`, `X.class`, locals, fields, constants and calls with one result type tell the type of an argument; an overload leaves when one argument cannot be passed to it, the closest one wins, and an argument of unknown type decides nothing (see Values and overloads by language). Where the class itself declares no overload that takes the arguments, the class above answers. Test symbols are targets only for test callers. Rust macro invocations select macro definitions, independent of functions and local values.
 - Confidence is `exact` or `inferred`. Edges are unique per source, target and kind; exact wins. A target outside the root is an external dependency of the module (name, use count), never a node.
 - Implementation edges: `impl Trait for Type`, `implements`, `extends`, base and conformance lists, categories and extensions are exact. A Go type implements an interface when its method set contains every method name with the same parameter count, inferred.
 
@@ -585,6 +585,28 @@ A stable CommonJS directory request ending in `/`, `/.` or `/..` can select an i
 For a JavaScript default object literal that renames an identifier, a direct default import can follow the property to its local binding. A renamed property produces an inferred call candidate. A later spread or computed key invalidates earlier mappings. A subsequent direct property can establish a new mapping. Namespace imports retain named exports, and local parameter shadows take precedence. This identifies source bindings. Runtime mutations and dynamic dispatch still require verification.
 
 Bare doc mentions accept ASCII capitalization variants of lowercase Common Lisp declarations; other languages keep case-sensitive matching and cross-language collisions remain ambiguous.
+
+### Values and overloads by language
+
+An overload leaves only when the language forbids to pass an argument to its parameter. One that is left is exact if the class of the receiver is, several are inferred, and a name that the text does not explain leaves all of them. Reading of arguments ends at 32 nested brackets.
+
+| language | what decides |
+|----------|--------------|
+| Java | methods of the class and of all classes above it; a method of variable arity only where no other takes the arguments; `null` and a lambda go to the narrower type; bodies of anonymous classes and enum constants belong to their type; `bind(row).to(..)` follows the overload that `bind` was found to be |
+| C# | the better conversion for each argument, implicit conversions that a class declares, the number of parameters of a delegate, `params` lists (also as `ReadOnlySpan<T>`), optional and named arguments; of two methods for the same types the one without type parameters; an unknown argument does not tell `object` from `T` |
+| Kotlin, Scala | named arguments, default values, the receiver of an extension, a lambda behind the brackets |
+| Swift | labels, default values, trailing closures and the forms of the arguments (`src/resolve/swift_overloads.rs`); an `extension` of the project on a standard type serves values of that type (`src/resolve/swift_types.rs`); a type parameter hides every type of its name and has the members of its constraint; a nested type is visible by its bare name only inside the types around it |
+| Pascal | the parameters that fit best, sets and open arrays by the first element, types of the classes above and around |
+| Julia | number and types of the arguments over all files of a package; `xs...` is a tuple only if nothing binds the name again, `f(x for x in xs)` passes one generator |
+| Ruby | the class of a block that runs on another object (`instance_eval`, `Class.new`), names made by `attr_reader`, `alias` and `def_delegators`, what a block yields. Beyond 64 methods of one name in a class, 256 helpers of one name in a test file or 1,024 values of one name in a scope a call stays unresolved |
+| PHP | documented and declared types, written-out names, `instanceof` and checks that leave the function, also compared with `true` or `false`; every closure has its own names, `use` and arrow functions take those around them along |
+| Fortran | bindings of a type and its parents, generic names by type, kind and rank; the interface of an external procedure stands for its only definition in the tree |
+| Lua | tables by the scope that made them, `setmetatable`, functions under another name (`Map.keys = tablex.keys`), methods made in a loop over names that the file lists (`src/extract/lua_values.rs`) |
+| Elixir, Erlang | name and number of arguments; `use` inside of a macro (`quote do use Store end`) counts for the modules that use the macro, not for the one that declares it |
+| OCaml | the last binding in front of the use, operators included; a module opened in an expression counts there; of definitions that the build chooses between (`[@@@if ..]`, `[%%if ..]`) all are named, inferred |
+| Zig | `const Self = @This();` means the innermost container around it |
+
+An update resolves other files again when a fact changes that they can read: declarations, imports, declared types, results, and the locals that a result or a `yield` starts with.
 
 ## Query semantics
 

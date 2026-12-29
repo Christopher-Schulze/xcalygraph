@@ -13,6 +13,7 @@ const ARGUMENTS: usize = 8;
 pub(super) fn add(source: &str, spans: &[(usize, usize)], facts: &mut Facts) {
     add_imported_names(source, facts);
     let mut lines = String::new();
+    let mut collected: FastMap<u32, FastSet<&str>> = FastMap::default();
     let mut bound: FastMap<u32, FastSet<&str>> = FastMap::default();
     for reference in &facts.refs {
         if reference.kind != RefKind::Call || reference.byte == NO_BYTE {
@@ -78,6 +79,26 @@ pub(super) fn add(source: &str, spans: &[(usize, usize)], facts: &mut Facts) {
             }
             if forms.len() != usize::from(reference.arity) || forms.iter().all(|form| form == "?") {
                 forms.clear();
+            }
+        }
+        // `Row(ps::Pair...) = Row(ps)` passes a tuple.
+        if let Some(at) = reference.scope
+            && forms.iter().any(|form| form.starts_with('@'))
+        {
+            let names = collected.entry(at).or_insert_with(|| {
+                spans
+                    .get(at as usize)
+                    .and_then(|&(start, end)| source.get(start..end))
+                    .map(collected_names)
+                    .unwrap_or_default()
+            });
+            for form in &mut forms {
+                if form
+                    .strip_prefix('@')
+                    .is_some_and(|name| names.contains(name))
+                {
+                    "=Tuple".clone_into(form);
+                }
             }
         }
         if curly == 0 && forms.is_empty() {
@@ -208,6 +229,188 @@ fn bound_names(function: &str) -> FastSet<&str> {
     names
 }
 
+/// The parameters `xs...` that nothing else in the function may bind: each holds a tuple.
+fn collected_names(function: &str) -> FastSet<&str> {
+    let mut names = FastSet::default();
+    let Some(open) = function.find('(') else {
+        return names;
+    };
+    let Some(end) = group(&function[open..]).map(|end| open + end) else {
+        return names;
+    };
+    let body = &function[end..];
+    let mut binders: Option<Vec<&str>> = None;
+    for part in split(&function[open + 1..end - 1]) {
+        let Some(part) = part.trim().strip_suffix("...") else {
+            continue;
+        };
+        let name = part.split("::").next().unwrap_or(part).trim();
+        if !is_name(name) {
+            continue;
+        }
+        let binders = binders.get_or_insert_with(|| {
+            let mut binders = Vec::new();
+            for statement in statements(body) {
+                add_binders(statement, &mut binders);
+            }
+            binders
+        });
+        let bound = binders
+            .iter()
+            .any(|binder| words_of(binder, name).next().is_some())
+            || words_of(body, name).any(|at| is_assigned(&body[at + name.len()..]));
+        if !bound {
+            names.insert(name);
+        }
+    }
+    names
+}
+
+/// Where the whole word `name` stands in a text.
+fn words_of<'a>(text: &'a str, name: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let is_word = |ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '!');
+    text.match_indices(name)
+        .map(|(at, _)| at)
+        .filter(move |&at| {
+            !text[..at].ends_with(is_word) && !text[at + name.len()..].starts_with(is_word)
+        })
+}
+
+/// Whether ` = 1`, ` += 1` or `::Int = 3` follows a name.
+fn is_assigned(behind: &str) -> bool {
+    let behind = behind.trim_start_matches([' ', '\t']);
+    if behind.starts_with("::") {
+        return true;
+    }
+    let bytes = behind.as_bytes();
+    let at = usize::from(matches!(
+        bytes.first(),
+        Some(b'+' | b'-' | b'*' | b'/' | b'|' | b'&' | b'^' | b'%')
+    ));
+    bytes.get(at) == Some(&b'=') && !matches!(bytes.get(at + 1), Some(b'=' | b'>'))
+}
+
+/// The statements of a function; one goes on over the lines of an open bracket and behind a comma.
+fn statements(body: &str) -> Vec<&str> {
+    let bytes = body.as_bytes();
+    let mut found = Vec::new();
+    let (mut from, mut at, mut depth) = (0, 0, 0usize);
+    while let Some(&byte) = bytes.get(at) {
+        match byte {
+            b'(' | b'{' | b'[' => depth += 1,
+            b')' | b'}' | b']' => depth = depth.saturating_sub(1),
+            b'"' | b'\'' => {
+                // An open text ends with the function.
+                at = quoted(bytes, at).unwrap_or(bytes.len());
+                continue;
+            }
+            b'#' => {
+                at += body[at..].find('\n').unwrap_or(bytes.len() - at);
+                continue;
+            }
+            b';' | b'\n'
+                if depth == 0 && !(byte == b'\n' && body[from..at].trim_end().ends_with(',')) =>
+            {
+                found.push(&body[from..at]);
+                from = at + 1;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    found.push(&body[from..]);
+    found
+}
+
+/// The parts of a statement in which a name may be bound: `x, y` of `x, y = 1, 2`, what stands
+/// between `for` and `in`, behind `do` and in front of `->`, and whole declarations. A part may
+/// hold more than names; what is only read there counts as bound.
+fn add_binders<'a>(statement: &'a str, binders: &mut Vec<&'a str>) {
+    let text = statement.trim();
+    let word = |word: &str| {
+        text.strip_prefix(word)
+            .is_some_and(|rest| rest.starts_with([' ', '\t', '\n']))
+    };
+    let declares = [
+        "let", "local", "global", "const", "catch", "function", "macro",
+    ];
+    if declares.into_iter().any(word)
+        || text.starts_with('@')
+            && ["function ", "local ", "let "]
+                .into_iter()
+                .any(|word| text.contains(word))
+    {
+        binders.push(text);
+        return;
+    }
+    let mut depth = 0usize;
+    for (at, ch) in text.char_indices() {
+        match ch {
+            '(' | '{' | '[' => depth += 1,
+            ')' | '}' | ']' => depth = depth.saturating_sub(1),
+            '=' if depth == 0
+                && !text[at + 1..].starts_with(['=', '>'])
+                && !text[..at].ends_with(['=', '<', '>', '!']) =>
+            {
+                binders.push(&text[..at]);
+            }
+            _ => {}
+        }
+    }
+    for at in words_of(text, "for") {
+        let rest = &text[at + "for".len()..];
+        binders.push(loop_names(rest).unwrap_or(rest));
+        // `for x in rows, xs in x`
+        let mut commas = rest.match_indices(',');
+        for (comma, _) in commas.by_ref().take(ARGUMENTS) {
+            binders.extend(loop_names(&rest[comma + 1..]));
+        }
+        if commas.next().is_some() {
+            binders.push(rest);
+        }
+    }
+    for at in words_of(text, "do") {
+        let rest = &text[at + "do".len()..];
+        binders.push(rest.split('\n').next().unwrap_or(rest));
+    }
+    for (at, _) in text.match_indices("->") {
+        let head = text[..at].trim_end();
+        let start = if head.ends_with(')') {
+            opening(head)
+        } else {
+            head.rfind(['(', ',', '=', ' ', '\n'])
+        };
+        binders.push(&head[start.unwrap_or(0)..]);
+    }
+}
+
+/// What stands in front of `in`, `=` or `∈` of a loop.
+fn loop_names(text: &str) -> Option<&str> {
+    let end = [" in ", "=", "∈"]
+        .iter()
+        .filter_map(|mark| text.find(mark))
+        .min()?;
+    Some(&text[..end])
+}
+
+/// The bracket that the last one of a text closes.
+fn opening(text: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (at, ch) in text.char_indices().rev() {
+        match ch {
+            ')' | '}' | ']' => depth += 1,
+            '(' | '{' | '[' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// The names of `(a, b::Int, c...)`.
 fn add_names<'a>(list: &'a str, names: &mut FastSet<&'a str>) {
     for part in list.split(',') {
@@ -296,12 +499,42 @@ fn split(inside: &str) -> Vec<&str> {
             }
             // Names follow: `f(x; by = first)`.
             b';' => break,
+            // The rest belongs to the generator: `f(x for x in rows, y in x)`.
+            b'f' if starts_generator(bytes, at) => at = inside.len(),
             _ => at += 1,
         }
     }
     parts.push(&inside[from..at]);
     parts.retain(|part| !part.trim().is_empty() && !is_named(part));
     parts
+}
+
+/// Whether the word `for` stands at a place behind the value of a generator.
+fn starts_generator(bytes: &[u8], at: usize) -> bool {
+    let blank = |byte: Option<&u8>| byte.is_some_and(u8::is_ascii_whitespace);
+    let before = at.checked_sub(1).and_then(|before| bytes.get(before));
+    bytes[at..].starts_with(b"for")
+        && blank(bytes.get(at + 3))
+        && (blank(before) || matches!(before, Some(b')' | b']' | b'}' | b'"' | b'\'')))
+}
+
+/// `row for row in rows`, outside of brackets and texts.
+fn is_generator(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        let end = match byte {
+            b'(' | b'{' | b'[' => group(&text[at..]).map(|end| at + end),
+            b'"' | b'\'' => quoted(bytes, at),
+            b'f' if starts_generator(bytes, at) => return true,
+            _ => Some(at + 1),
+        };
+        match end {
+            Some(end) => at = end,
+            None => return false,
+        }
+    }
+    false
 }
 
 /// `by = first`, no `==` and no `=>`.
@@ -322,7 +555,31 @@ fn is_name(text: &str) -> bool {
 
 /// The form of one argument.
 fn form(argument: &str) -> String {
-    let argument = argument.trim();
+    let mut argument = argument.trim();
+    // `(row)` is `row`, `(a, b)` and `()` are tuples; no source nests brackets deeper for nothing.
+    for _ in 0..8 {
+        if is_generator(argument) {
+            return "=Generator".to_owned();
+        }
+        if !argument.starts_with('(') || group(argument) != Some(argument.len()) {
+            break;
+        }
+        let inside = argument[1..argument.len() - 1].trim();
+        if is_generator(inside) {
+            return "=Generator".to_owned();
+        }
+        if inside.contains(';') {
+            return "?".to_owned();
+        }
+        let parts = split(inside);
+        if inside.is_empty() || parts.len() > 1 || parts.len() == 1 && inside.ends_with(',') {
+            return "=Tuple".to_owned();
+        }
+        let [only] = parts.as_slice() else {
+            return "?".to_owned();
+        };
+        argument = only.trim();
+    }
     let bytes = argument.as_bytes();
     let whole = |end: Option<usize>| end == Some(argument.len());
     let known = match bytes.first() {
@@ -442,12 +699,43 @@ mod tests {
                 format!("{}'{}", &source[..at], &source[at..]),
             ] {
                 assert!(bound_names(&changed).iter().all(|name| is_name(name)));
+                assert!(collected_names(&changed).iter().all(|name| is_name(name)));
                 for argument in split(&changed) {
                     assert!(!form(argument).is_empty(), "{changed}");
                 }
             }
         }
         proof.keep();
+    }
+
+    #[test]
+    fn a_name_that_is_bound_again_holds_no_tuple() {
+        for (body, holds) in [
+            ("w(xs)", true),
+            ("n = length(xs)", true),
+            ("for x in xs\n    w(x)\nend", true),
+            ("if xs == other\n    w(xs)\nend", true),
+            ("w(xs) do x\n    x\nend", true),
+            ("# don't\n    w(xs, \"xs = 1\")", false),
+            ("foreach(rows) do xs\n    w(xs)\nend", false),
+            ("foreach(rows) do (xs, y)\n    w(xs)\nend", false),
+            ("xs, n = prepare(xs)\n    w(xs)", false),
+            ("xs,\n    n = prepare(xs)", false),
+            ("for (i, xs) in enumerate(rows)\n    w(xs)\nend", false),
+            ("for y in rows, xs in y\n    w(xs)\nend", false),
+            ("map((xs, i) -> w(xs), rows)", false),
+            ("map(((xs, i), j) -> w(xs), rows)", false),
+            ("map(xs -> w(xs), rows)", false),
+            ("[w(xs) for (xs, y) in rows]", false),
+            ("xs::Int = 3\n    w(xs)", false),
+            ("xs += 1", false),
+            ("local xs\n    w(xs)", false),
+            ("function g(a, xs)\n    w(xs)\nend", false),
+            ("g(xs) = w(xs)", false),
+        ] {
+            let function = format!("function f(a, xs...)\n    {body}\nend");
+            assert_eq!(collected_names(&function).contains("xs"), holds, "{body}");
+        }
     }
 
     #[test]
@@ -467,6 +755,11 @@ mod tests {
             ("x'", "?"),
             ("[1, 2]", "=Vector"),
             ("[x for x in y, z in w]", "?"),
+            ("x for x in 1:2", "=Generator"),
+            ("k => v for (k, v) in rows", "=Generator"),
+            ("((x, 1) for x in y, z in w)", "=Generator"),
+            ("(load(x for x in y))", "?"),
+            ("\"a for b\"", "=String"),
             ("a + b", "?"),
             ("load(x)", "?"),
             ("a ? b : c", "?"),
@@ -495,5 +788,9 @@ mod tests {
         }
         assert_eq!(split("a, by = first, (b, c); rev = true"), ["a", " (b, c)"]);
         assert_eq!(split("a == b, \"x,y\""), ["a == b", " \"x,y\""]);
+        assert_eq!(
+            split("a, x for x in y, z in w"),
+            ["a", " x for x in y, z in w"]
+        );
     }
 }

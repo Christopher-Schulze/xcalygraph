@@ -3,6 +3,7 @@
 (function_declaration name: (identifier) @name) @definition.function
 (variable_declaration ["const" "var"] . (identifier) @name (struct_declaration)) @definition.struct
 (variable_declaration ["const" "var"] . (identifier) @name (enum_declaration)) @definition.enum
+(variable_declaration ["const" "var"] . (identifier) @name [(union_declaration) (opaque_declaration)]) @definition.struct
 (test_declaration [(string) (identifier)] @name) @definition.function
 
 (variable_declaration

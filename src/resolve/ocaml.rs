@@ -69,7 +69,8 @@ struct Unit<'a> {
 }
 
 enum Item<'a> {
-    Value(&'a str, u32),
+    /// Its symbols, several where the build chooses between definitions.
+    Value(&'a str, &'a str),
     Module(&'a str, u32),
     Alias(&'a str, &'a str),
     Include(&'a str),
@@ -132,7 +133,7 @@ impl<'a> Index<'a> {
                     }
                     let owner = first.strip_prefix('#').and_then(|at| at.parse().ok());
                     let item = match (mark, third.parse()) {
-                        ("V", Ok(symbol)) => Item::Value(second, symbol),
+                        ("V", _) => Item::Value(second, third),
                         ("M", Ok(symbol)) => Item::Module(second, symbol),
                         ("A", _) => Item::Alias(second, third),
                         ("I", _) => Item::Include(second),
@@ -162,19 +163,25 @@ impl<'a> Index<'a> {
             ocaml
                 .opened(file, from, to, 0)
                 .find_map(|module| ocaml.value(module, name, 0))
-                .or_else(|| Some((file, base.strip_prefix('#')?.parse().ok()?)))
+                .or_else(|| Some((file, base.strip_prefix('#')?)))
         } else {
             ocaml
                 .module(file, line, 0)
                 .and_then(|module| ocaml.value(module, name, 0))
         };
         Some(match found {
-            Some((home, local)) => {
-                let symbol = self.base[home as usize] + local;
-                Outcome::Targets(
-                    smallvec::smallvec![(symbol, Confidence::Exact)],
-                    Confidence::Exact,
-                )
+            Some((home, symbols)) => {
+                let confidence = if symbols.contains(',') {
+                    Confidence::Inferred
+                } else {
+                    Confidence::Exact
+                };
+                let base = self.base[home as usize];
+                let targets = symbols.split(',').filter_map(|symbol| {
+                    let local: u32 = symbol.parse().ok()?;
+                    Some((base + local, confidence))
+                });
+                Outcome::Targets(targets.collect(), confidence)
             }
             None => Outcome::External,
         })
@@ -278,13 +285,13 @@ impl<'a> Ocaml<'a> {
         })
     }
 
-    /// The file and symbol of a value of a module, the last definition first.
-    fn value(&self, module: Module, name: &str, depth: usize) -> Option<(u32, u32)> {
+    /// The file and symbols of a value of a module, the last definition first.
+    fn value(&self, module: Module, name: &str, depth: usize) -> Option<(u32, &'a str)> {
         if depth > CHAIN {
             return None;
         }
         self.items(module).iter().rev().find_map(|item| match item {
-            Item::Value(other, symbol) if *other == name => Some((module.0, *symbol)),
+            Item::Value(other, symbols) if *other == name => Some((module.0, *symbols)),
             Item::Include(reference) => {
                 let included = self.module(module.0, reference, depth + 1)?;
                 self.value(included, name, depth + 1)

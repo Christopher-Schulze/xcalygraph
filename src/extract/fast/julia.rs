@@ -2224,7 +2224,12 @@ impl<'a> Parser<'a> {
             return;
         }
         let target = self.tree.first(assignment);
-        let mut name = target;
+        // `const Lines{T} = Table{T, Line}`
+        let mut name = if self.tree.is(target, Shape::Parametrized) {
+            self.tree.first(target)
+        } else {
+            target
+        };
         if matches!(
             self.tree.shape(target),
             Some(Shape::OpenTuple | Shape::Tuple)
@@ -2298,6 +2303,8 @@ impl<'a> Parser<'a> {
         while argument != NONE {
             match self.tree.shape(argument) {
                 Some(Shape::Named) => {}
+                // `f(row for row in rows)`: what stands in front of `for` is part of the generator.
+                Some(Shape::Clause) => names.retain(|&(at, _)| usize::from(at) + 1 != count),
                 shape => {
                     splats |= shape == Some(Shape::Splat);
                     if shape == Some(Shape::Name)

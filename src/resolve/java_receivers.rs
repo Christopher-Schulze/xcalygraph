@@ -228,6 +228,8 @@ impl Index<'_> {
             return None;
         }
         match self.field_types.get(&(symbol.parent, name)) {
+            // `ROWS` of `static final Row[] ROWS` is no `Row`.
+            Some(declared) if declared.ends_with("[]") => None,
             Some(declared) => {
                 let scope = symbol.parent - self.base[symbol.file as usize];
                 let (types, _) = self.resolve_type(symbol.file, None, Some(scope), declared)?;

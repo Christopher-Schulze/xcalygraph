@@ -7,9 +7,12 @@ use super::engine::Spans;
 use super::fast::lexer::{Lexer, Tok, Token};
 use super::token_text::TokenText;
 use crate::domain::facts::{
-    self, Binding, Facts, FieldName, Fields, NO_ARITY, NO_BYTE, Ref, RefKind,
+    self, Binding, Facts, FieldName, Fields, NO_ARITY, NO_BYTE, Ref, RefKind, SourceIdentity,
+    SourceIdentityKind, SymKind,
 };
 use crate::domain::hash::{FastMap, FastSet};
+use crate::domain::name::Name;
+use std::ops::Range;
 
 struct Words<'t>(TokenText<'t>);
 
@@ -29,6 +32,158 @@ struct Doc<'t> {
 
 /// Element types by what holds them: `$rows` of a function, `rows` of a class, `rows()`.
 type Elements = FastMap<(Option<u32>, String), Option<String>>;
+
+/// A name whose class a check states, and where that holds.
+struct Check {
+    /// Behind the name, so that an assignment inside of the check comes before it.
+    place: u32,
+    line: u32,
+    /// `$row`, `$this.row`
+    name: String,
+    /// `Row`, `Row|Cell`
+    class: String,
+    holds: Vec<Range<u32>>,
+}
+
+/// Checks that still hold: their place among the bindings and the blocks around them.
+#[derive(Default)]
+struct OpenChecks {
+    depth: usize,
+    checks: Vec<(usize, usize)>,
+    /// The blocks around each loop and its first byte.
+    loops: Vec<(usize, u32)>,
+}
+
+impl OpenChecks {
+    fn add(&mut self, check: Option<Check>, scopes: &Scopes<'_>, found: &mut Vec<Binding>) {
+        let Some(check) = check else {
+            return;
+        };
+        for range in check.holds {
+            self.checks.push((found.len(), self.depth));
+            found.push(Binding {
+                scope: scopes.at(check.place as usize),
+                name: check.name.as_str().into(),
+                type_name: check.class.as_str().into(),
+                line: check.line,
+                visibility: Some(range),
+                value_byte: check.place,
+                declared: true,
+            });
+        }
+    }
+
+    /// The `}` at `byte` ends what was checked inside of its block.
+    fn close(&mut self, byte: u32, found: &mut [Binding]) {
+        self.depth = self.depth.saturating_sub(1);
+        let depth = self.depth;
+        while self
+            .loops
+            .last()
+            .is_some_and(|&(around, _)| around >= depth)
+        {
+            self.loops.pop();
+        }
+        self.checks.retain(|&(index, inside)| {
+            let Some(range) = found[index].visibility.as_mut() else {
+                return false;
+            };
+            if inside > depth {
+                range.end = range.end.min(byte);
+            }
+            range.end > byte
+        });
+    }
+
+    /// Whether a field of `name` is checked.
+    fn has_field(&self, name: &str, found: &[Binding]) -> bool {
+        self.checks.iter().any(|&(index, _)| {
+            let field = found[index].name.strip_prefix(name);
+            field.is_some_and(|rest| rest.starts_with('.'))
+        })
+    }
+
+    /// What the code at `byte` does to a name ends the checks of the name or of its fields.
+    fn touched(&mut self, byte: u32, touch: &Touch, found: &mut [Binding]) {
+        let loops = &self.loops;
+        self.checks.retain(|&(index, _)| {
+            let check = &mut found[index];
+            let hit = match check.name.strip_prefix(touch.name.as_str()) {
+                Some("") => !touch.fields,
+                Some(rest) => rest.starts_with('.'),
+                None => false,
+            };
+            match check.visibility.as_mut() {
+                Some(range) if hit && range.contains(&byte) => {
+                    // The next round of a loop starts with what this one leaves behind.
+                    let round = loops
+                        .iter()
+                        .map(|&(_, start)| start)
+                        .find(|&start| start > range.start);
+                    range.end = range.end.min(round.unwrap_or(touch.end));
+                    false
+                }
+                _ => true,
+            }
+        });
+    }
+
+    /// The function at `byte` runs later, when a field may hold something else.
+    fn deferred(&mut self, byte: u32, found: &mut [Binding]) {
+        self.checks.retain(|&(index, _)| {
+            let check = &mut found[index];
+            let field = check.name.contains('.');
+            match check.visibility.as_mut() {
+                Some(range) if field && range.contains(&byte) => {
+                    range.end = byte;
+                    false
+                }
+                _ => true,
+            }
+        });
+    }
+}
+
+/// A name that gets a new value, or whose fields a call may change.
+struct Touch {
+    name: String,
+    fields: bool,
+    /// The byte from which it counts.
+    end: u32,
+}
+
+/// Names that get a value nobody states, by the place of their `$`.
+struct Renewed {
+    names: Vec<usize>,
+    /// Up to here the names were checked.
+    end: u32,
+    /// From here on they hold the new value.
+    from: u32,
+    /// `foreach` gives it.
+    looped: bool,
+}
+
+/// A function with its own names: a method, a closure, an arrow function or a function in another.
+struct Function<'t> {
+    /// From its parameters to its end.
+    bytes: Range<u32>,
+    parameters: Range<u32>,
+    /// `fn (..) => ..` sees the names around it.
+    arrow: bool,
+    around: Option<usize>,
+    captured: Vec<&'t str>,
+    scope: Option<u32>,
+    line: u32,
+    /// The index has it as a symbol, so its names have a scope.
+    named: bool,
+}
+
+/// What joins an operand to those in front of it, and the bracket around all of them.
+struct Before {
+    open: Option<usize>,
+    and: bool,
+    or: bool,
+}
 
 pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     let mut tokens: Vec<Token> = Vec::new();
@@ -56,9 +211,67 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     let mut elements = Elements::default();
     let mut found = words.documented(&docs, &scopes, spans, facts, &mut elements);
     words.properties(&scopes, facts);
+    // Behind the last class without a name: `self` in it is not the class around it.
+    let mut nameless = 0;
+    let mut open = OpenChecks::default();
+    let mut renewed: Vec<Binding> = Vec::new();
     for at in 0..words.tokens.len() {
+        if let Some(new) = words.renewed(at) {
+            // In front of what a comment on the statement says: `/** @var Row $a */ foreach`.
+            let place = match open.loops.last() {
+                Some(&(_, start)) if new.looped => start,
+                _ => words.tokens[at].start,
+            };
+            for dollar in new.names {
+                let (name, end) = words.place(dollar);
+                let touch = Touch {
+                    name,
+                    fields: false,
+                    end: new.end,
+                };
+                open.touched(words.tokens[dollar].start, &touch, &mut found);
+                if end == dollar + 2 {
+                    renewed.push(words.unknown(&scopes, dollar, place, new.from));
+                }
+            }
+        }
         match words.at(at) {
-            "$" if words.is_word(at + 1) => found.extend(words.assignment(at, &scopes)),
+            "for" | "foreach" | "while" | "do" => {
+                open.loops.push((open.depth, words.tokens[at].start));
+            }
+            "function" | "fn" => open.deferred(words.tokens[at].start, &mut found),
+            "self" | "static" | "parent" if !open.checks.is_empty() => {
+                if let Some(touch) = words.own_call(at) {
+                    open.touched(words.tokens[at].start, &touch, &mut found);
+                }
+            }
+            _ => {}
+        }
+        match words.at(at) {
+            "$" if words.is_word(at + 1) => {
+                if !open.checks.is_empty()
+                    && let Some(touch) = words.touched(at, |name| open.has_field(name, &found))
+                {
+                    open.touched(words.tokens[at].start, &touch, &mut found);
+                }
+                let value = words.assignment(at, &scopes);
+                if value.is_none() && words.is_set(at) {
+                    let from = words.start(words.expression_end(at + 3));
+                    let place = words.tokens[at.saturating_sub(1)].start;
+                    renewed.push(words.unknown(&scopes, at, place, from));
+                }
+                found.extend(value);
+            }
+            "{" => open.depth += 1,
+            "}" => open.close(words.tokens[at].start, &mut found),
+            "new" => {
+                if let Some(end) = words.nameless(at) {
+                    nameless = nameless.max(end);
+                } else if at >= nameless {
+                    let made = words.own_object(at + 1, &scopes, facts);
+                    facts.refs.extend(made);
+                }
+            }
             "foreach" if words.at(at + 1) == "(" => {
                 found.extend(words.each(at + 2, &scopes, facts, &elements));
             }
@@ -66,22 +279,31 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
                 if let Some((written, end)) = words.written_type(at + 2)
                     && words.at(end) == "$"
                 {
-                    found.push(words.named(&scopes, end, written, true, None));
+                    found.push(words.named(&scopes, end, written, true));
                 }
             }
-            "instanceof" => found.extend(words.tested(at, &scopes)),
+            "instanceof" => open.add(words.tested(at), &scopes, &mut found),
+            "assertInstanceOf" if words.at(at + 1) == "(" => {
+                open.add(words.asserted(at), &scopes, &mut found);
+            }
             _ => {}
         }
     }
     words.indexed(&scopes, facts, &elements, &mut found);
+    words.long_chains(facts);
     for binding in found {
-        let known = facts.bindings.iter().any(|known| {
-            known.name == binding.name && known.line == binding.line && known.scope == binding.scope
-        });
+        // A check stands beside the parameter or the assignment of its line.
+        let known = binding.visibility.is_none()
+            && facts.bindings.iter().any(|known| {
+                known.name == binding.name
+                    && known.line == binding.line
+                    && known.scope == binding.scope
+            });
         if !known {
             facts.bindings.push(binding);
         }
     }
+    words.keep_apart(&scopes, facts, renewed);
 }
 
 /// The tokens of PHP: the lexer of C-like languages without the `# comments`, which it does not
@@ -289,6 +511,25 @@ fn class_of(written: &str) -> Option<String> {
     (!known).then(|| if name.starts_with('\\') { name } else { last }.to_owned())
 }
 
+/// Whether a documented class can say more than the class in the code.
+fn narrows(class: &str, native: &Binding) -> bool {
+    let is_class = |name: &str| name.starts_with(|ch: char| ch.is_ascii_uppercase() || ch == '\\');
+    let last = |name: &str| name.rsplit('\\').next().unwrap_or_default().to_owned();
+    let written = native.type_name.as_str();
+    native.value_byte < u32::MAX - 2
+        && is_class(class)
+        && is_class(written)
+        && last(class) != last(written)
+}
+
+/// Whether a statement with this first word ends the run of its block.
+fn leaves(word: &str) -> bool {
+    matches!(
+        word,
+        "return" | "throw" | "continue" | "break" | "exit" | "die"
+    )
+}
+
 /// `Row` of `Row[]`, `array<string, Row>`, `list<Row>` and `Collection<int, Row>`.
 fn element_of(written: &str) -> Option<String> {
     let mut found = parts(written, '|').into_iter().filter_map(|part| {
@@ -413,7 +654,7 @@ impl Words<'_> {
                             elements.insert((declared, variable.to_owned()), Some(element));
                         }
                         let line = facts.symbols[function as usize].line;
-                        let native = facts.bindings.iter().any(|known| {
+                        let native = facts.bindings.iter().find(|known| {
                             known.scope == declared
                                 && known.name == variable
                                 && known.line <= line + 40
@@ -422,17 +663,28 @@ impl Words<'_> {
                                     "array" | "iterable" | "mixed" | "object" | "static"
                                 )
                         });
-                        if !native && let Some(class) = class_of(written) {
-                            found.push(Binding {
-                                scope: declared,
-                                name: variable.into(),
-                                type_name: class.into(),
-                                line,
-                                visibility: None,
-                                value_byte: NO_BYTE,
-                                declared: false,
-                            });
-                        }
+                        let Some(class) = class_of(written) else {
+                            continue;
+                        };
+                        // `@param Row $node` of `Node $node`: the resolver takes the narrower one.
+                        let (line, visibility, value_byte) = match native {
+                            None => (line, None, NO_BYTE),
+                            Some(native) if narrows(&class, native) => (
+                                native.line,
+                                Some(native.value_byte + 2..u32::MAX),
+                                native.value_byte + 1,
+                            ),
+                            Some(_) => continue,
+                        };
+                        found.push(Binding {
+                            scope: declared,
+                            name: variable.into(),
+                            type_name: class.into(),
+                            line,
+                            visibility,
+                            value_byte,
+                            declared: false,
+                        });
                     }
                     "return" if self.at(head) == "function" => {
                         let Some(function) = declared else {
@@ -572,6 +824,218 @@ impl Words<'_> {
         }
     }
 
+    /// `$row =` at `at`, but not `self::$row =`.
+    fn is_set(&self, at: usize) -> bool {
+        self.at(at + 2) == "="
+            && !matches!(self.at(at + 3), "=" | ">")
+            && !(at > 1 && self.at(at - 1) == ":" && self.at(at - 2) == ":")
+    }
+
+    /// The name at `dollar` holds something unknown from the byte `from` on. `place` stands in
+    /// front of any value that another reader knows for the same statement.
+    fn unknown(&self, scopes: &Scopes<'_>, dollar: usize, place: u32, from: u32) -> Binding {
+        Binding {
+            scope: scopes.at(self.tokens[dollar].start as usize),
+            name: format!("${}", self.at(dollar + 1)).into(),
+            type_name: facts::HIDING_BINDING.into(),
+            line: self.tokens[dollar].line,
+            visibility: Some(from..u32::MAX),
+            value_byte: place,
+            declared: false,
+        }
+    }
+
+    /// All functions in the order of the text.
+    fn functions(&self, scopes: &Scopes<'_>, facts: &Facts) -> Vec<Function<'_>> {
+        let mut found: Vec<Function<'_>> = Vec::new();
+        for at in 0..self.tokens.len() {
+            let arrow = self.at(at) == "fn";
+            // `$row->fn()`, `function fn()`
+            let member = at > 0 && self.at(at - 1) == "function"
+                || at > 1 && matches!(self.at(at - 1), ">" | ":") && !self.leads(at - 1);
+            if !arrow && self.at(at) != "function" || member {
+                continue;
+            }
+            let mut open = at + 1 + usize::from(self.at(at + 1) == "&");
+            open += usize::from(!arrow && self.is_word(open));
+            if self.at(open) != "(" {
+                continue;
+            }
+            let Some(parameters) = self.behind(open) else {
+                continue;
+            };
+            let mut body = parameters;
+            let mut captured = Vec::new();
+            if self.at(body) == "use" && self.at(body + 1) == "(" {
+                let end = self.behind(body + 1).unwrap_or(self.tokens.len());
+                captured.extend(
+                    (body..end)
+                        .filter(|&at| self.at(at) == "$")
+                        .map(|at| self.at(at + 1)),
+                );
+                body = end;
+            }
+            // Behind the type of the result.
+            let begins = |at: usize| match self.at(at) {
+                "" | "{" | ";" => true,
+                "=" => self.at(at + 1) == ">",
+                _ => false,
+            };
+            while !begins(body) {
+                body += 1;
+            }
+            let end = match self.at(body) {
+                "{" => self
+                    .behind(body)
+                    .map_or(u32::MAX, |end| self.tokens[end - 1].end),
+                "=" => self.start(self.expression_end(body + 2)),
+                _ => continue,
+            };
+            let start = self.tokens[open].start;
+            let mut around = found.len().checked_sub(1);
+            while let Some(index) = around
+                && found[index].bytes.end <= start
+            {
+                around = found[index].around;
+            }
+            let scope = scopes.at(start as usize);
+            let symbol = scope.and_then(|scope| facts.symbols.get(scope as usize));
+            let named = scope != around.and_then(|index| found[index].scope)
+                && symbol.is_some_and(|symbol| symbol.kind().is_callable());
+            let line = self.tokens[at].line;
+            found.push(Function {
+                bytes: start..end,
+                parameters: start..self.tokens[parameters - 1].end,
+                arrow,
+                around,
+                captured,
+                scope,
+                line: symbol
+                    .filter(|_| named)
+                    .map_or(line, |symbol| symbol.line.min(line)),
+                named,
+            });
+        }
+        found
+    }
+
+    /// Whether the token at `at` is the end of `=>` or a single `:`, no `->` and no `::`.
+    fn leads(&self, at: usize) -> bool {
+        let before = at.checked_sub(1).map_or("", |before| self.at(before));
+        match self.at(at) {
+            ">" => before != "-",
+            _ => before != ":",
+        }
+    }
+
+    /// Every function has its own names. What a closure binds ends with it, and a name of the code
+    /// around it means something else in it unless `use` or an arrow function takes it along.
+    /// `renewed` names count where something was known of them.
+    fn keep_apart(&self, scopes: &Scopes<'_>, facts: &mut Facts, renewed: Vec<Binding>) {
+        let functions = self.functions(scopes, facts);
+        let owner_of = |byte: u32| -> Option<usize> {
+            let mut owner = functions
+                .partition_point(|function| function.bytes.start <= byte)
+                .checked_sub(1);
+            while let Some(index) = owner
+                && functions[index].bytes.end <= byte
+            {
+                owner = functions[index].around;
+            }
+            owner
+        };
+        let end_in = |binding: &mut Binding, owner: Option<usize>| {
+            let Some(function) = owner.map(|index| &functions[index]) else {
+                return;
+            };
+            if !function.named {
+                let start = binding.value_byte;
+                let range = binding.visibility.get_or_insert(start..u32::MAX);
+                range.end = range.end.min(function.bytes.end);
+            }
+        };
+        // The first place where a function binds a name.
+        let mut bound: FastMap<(Option<usize>, Name), u32> = FastMap::default();
+        let mut documented: FastSet<(Option<u32>, Name)> = FastSet::default();
+        for binding in &mut facts.bindings {
+            if binding.name.is_empty() {
+                continue;
+            }
+            let name = binding.name;
+            if binding.value_byte == NO_BYTE {
+                documented.insert((binding.scope, name));
+                continue;
+            }
+            let owner = owner_of(binding.value_byte);
+            end_in(binding, owner);
+            let first = bound.entry((owner, name)).or_insert(binding.value_byte);
+            *first = binding.value_byte.min(*first);
+        }
+        // Whether the function or one around it binds the name in front of `byte`.
+        let known = |owner: Option<usize>, name: Name, byte: u32| -> bool {
+            let mut key = (owner, name);
+            loop {
+                if bound.get(&key).is_some_and(|&first| first < byte) {
+                    return true;
+                }
+                let Some(index) = key.0 else {
+                    return false;
+                };
+                key.0 = functions[index].around;
+            }
+        };
+        for mut binding in renewed {
+            let owner = owner_of(binding.value_byte);
+            // `function (Row $a = null)` states a default.
+            let default = owner
+                .is_some_and(|index| functions[index].parameters.contains(&binding.value_byte));
+            let stated = known(owner, binding.name, binding.value_byte)
+                || documented.contains(&(binding.scope, binding.name));
+            if stated && !default {
+                end_in(&mut binding, owner);
+                facts.bindings.push(binding);
+            }
+        }
+        let nested = functions.iter().any(|function| function.around.is_some());
+        if nested || bound.keys().any(|(owner, _)| owner.is_none()) {
+            let mut hidden: FastSet<(usize, &str)> = FastSet::default();
+            for at in 0..self.tokens.len() {
+                let name = self.at(at + 1);
+                if self.at(at) != "$" || !self.is_word(at + 1) || name == "this" {
+                    continue;
+                }
+                let byte = self.tokens[at].start;
+                let Some(owner) = owner_of(byte) else {
+                    continue;
+                };
+                let function = &functions[owner];
+                if function.arrow && !function.parameters.contains(&byte)
+                    || function.captured.contains(&name)
+                    || !hidden.insert((owner, name))
+                {
+                    continue;
+                }
+                let name: Name = format!("${name}").into();
+                if known(function.around, name, function.bytes.start) {
+                    facts.bindings.push(Binding {
+                        scope: function.scope,
+                        name,
+                        type_name: facts::HIDING_BINDING.into(),
+                        line: function.line,
+                        visibility: Some(function.bytes.clone()),
+                        value_byte: function.bytes.start,
+                        declared: false,
+                    });
+                }
+            }
+        }
+        // The stored form of the facts allows no empty range.
+        facts.bindings.retain(|binding| {
+            let range = binding.visibility.as_ref();
+            range.is_none_or(|range| range.start < range.end)
+        });
+    }
+
     /// `$row = $this->load(1);`
     fn assignment(&self, at: usize, scopes: &Scopes<'_>) -> Option<Binding> {
         let starts = at == 0
@@ -579,7 +1043,7 @@ impl Words<'_> {
                 self.at(at - 1),
                 ";" | "{" | "}" | "(" | "," | ")" | ":" | "=" | "php"
             );
-        if !starts || self.at(at + 2) != "=" || matches!(self.at(at + 3), "=" | ">" | "&") {
+        if !starts || !self.is_set(at) || self.at(at + 3) == "&" {
             return None;
         }
         // `$row = (new Row($id));`
@@ -590,13 +1054,121 @@ impl Words<'_> {
                 .is_some_and(|end| matches!(self.at(end), ";" | "," | ")" | "]"));
         let (path, end) = self.path(at + 3 + usize::from(grouped))?;
         let end = end + usize::from(grouped);
-        if !matches!(self.at(end), ";" | "," | ")" | "]" | "?") {
+        // `$a = $b->load() ?? $c`, but not `$a = $b->is() ? 1 : 2`.
+        let alternative = self.at(end) == "?" && self.at(end + 1) == "?";
+        if !alternative && !matches!(self.at(end), ";" | "," | ")" | "]") {
             return None;
         }
         let made =
             matches!(self.at(at + 3 + usize::from(grouped)), "new") && !path.contains(['.', '(']);
         let written = if made { path } else { type_of(&path)? };
-        Some(self.named(scopes, at, written, false, None))
+        Some(self.named(scopes, at, written, false))
+    }
+
+    /// The index behind `new class(1) extends Row { .. }` at `at`.
+    fn nameless(&self, at: usize) -> Option<usize> {
+        let mut next = at + 1;
+        while self.at(next) == "#" && self.at(next + 1) == "[" {
+            next = self.behind(next + 1)?;
+        }
+        next += usize::from(self.at(next) == "readonly");
+        if self.at(next) != "class" {
+            return None;
+        }
+        next += 1;
+        if self.at(next) == "(" {
+            next = self.behind(next)?;
+        }
+        while self.is_word(next) || matches!(self.at(next), "\\" | ",") {
+            next += 1;
+        }
+        (self.at(next) == "{").then(|| self.behind(next)).flatten()
+    }
+
+    /// `new self(1)` makes an object of the class around it, `new static` maybe one of a subclass.
+    /// In a trait both mean the class that uses it.
+    fn own_object(&self, at: usize, scopes: &Scopes<'_>, facts: &Facts) -> Option<Ref> {
+        let word = self.at(at);
+        // `new self::$kinds[1](2)` takes the class from the property.
+        if !matches!(word, "self" | "static") || self.at(at + 1) == ":" {
+            return None;
+        }
+        let token = self.tokens.get(at)?;
+        let scope = scopes.at(token.start as usize);
+        let mut around = scope;
+        let class = loop {
+            let symbol = facts.symbols.get(around? as usize)?;
+            if symbol.kind().is_type() {
+                break symbol;
+            }
+            around = symbol.parent;
+        };
+        if class.kind() == SymKind::Trait {
+            return None;
+        }
+        let closed = class.kind() == SymKind::Enum
+            || class
+                .signature
+                .split_whitespace()
+                .take_while(|&word| word != "class")
+                .any(|word| word == "final");
+        Some(Ref {
+            kind: RefKind::Call,
+            name: class.name,
+            qualifier: (word == "static" && !closed).then(|| facts::CONSTRUCTED.into()),
+            scope,
+            line: token.line,
+            arity: NO_ARITY,
+            byte: token.start,
+        })
+    }
+
+    /// Calls on the result of a call whose receiver is too long to keep: the byte of the name and
+    /// of the name in front of it (`SourceIdentityKind::CallChains`).
+    fn long_chains(&self, facts: &mut Facts) {
+        let mut lines = String::new();
+        for reference in &facts.refs {
+            let cut = reference.kind == RefKind::Call
+                && reference
+                    .qualifier
+                    .as_deref()
+                    .is_some_and(|receiver| receiver.ends_with('…'));
+            if !cut {
+                continue;
+            }
+            let at = self
+                .tokens
+                .partition_point(|token| token.start < reference.byte);
+            let before = at
+                .checked_sub(3)
+                .filter(|&close| self.at(close + 1) == "-" && self.at(close + 2) == ">")
+                .map(|close| close - usize::from(self.at(close) == "?" && close > 0))
+                .filter(|&close| self.at(close) == ")")
+                .and_then(|close| self.opening(close))
+                .and_then(|open| open.checked_sub(1))
+                .filter(|&name| self.is_word(name));
+            if let Some(name) = before {
+                lines.push_str(&format!(
+                    "{}\t{}\n",
+                    reference.byte, self.tokens[name].start
+                ));
+            }
+        }
+        if lines.is_empty() {
+            return;
+        }
+        let mut identities = facts
+            .source_identities
+            .take()
+            .unwrap_or_default()
+            .into_vec();
+        identities.push(SourceIdentity {
+            kind: SourceIdentityKind::CallChains,
+            index: 0,
+            identity: lines,
+        });
+        identities.sort_by_key(|identity| (identity.kind, identity.index));
+        facts.source_identities = Some(identities.into_boxed_slice());
     }
 
     /// `foreach ($this->rows as $key => $row)`
@@ -621,53 +1193,562 @@ impl Words<'_> {
         }
         let scope = scopes.at(self.tokens[start].start as usize);
         let element = element(&path, scope, facts, elements)?;
-        Some(self.named(scopes, name, element, false, None))
+        Some(self.named(scopes, name, element, false))
     }
 
-    /// `if ($row instanceof Row) { .. }`; behind the block after `if (!$row instanceof Row) return;`
-    fn tested(&self, at: usize, scopes: &Scopes<'_>) -> Option<Binding> {
-        if at < 3 || !self.is_word(at - 1) || self.at(at - 2) != "$" {
-            return None;
-        }
-        let (written, _) = self.written_type(at + 1)?;
-        let (mut open, mut depth) = (at, 0_usize);
-        while open > 0 {
-            open -= 1;
-            match self.at(open) {
-                ")" => depth += 1,
-                "(" if depth > 0 => depth -= 1,
-                "(" if matches!(self.at(open.saturating_sub(1)), "if" | "elseif" | "while") => {
-                    break;
-                }
-                "(" => {}
-                ";" | "{" | "}" => return None,
-                _ => {}
-            }
-        }
-        let behind = self.behind(open)?;
-        let block = (self.at(behind) == "{")
-            .then(|| self.behind(behind))
-            .flatten();
-        let negated =
-            self.at(at - 3) == "!" || at > 3 && self.at(at - 3) == "(" && self.at(at - 4) == "!";
-        let visible = if negated {
-            // The block has to leave.
-            let end = block?;
-            let last = (behind..end - 1)
-                .rev()
-                .find(|&index| matches!(self.at(index), ";" | "{" | "}") && index < end - 2)?;
-            if !matches!(self.at(last + 1), "return" | "throw" | "continue" | "break") {
+    /// `$row instanceof Row` with `instanceof` at `at`.
+    fn tested(&self, at: usize) -> Option<Check> {
+        let (start, name) = self.subject(at)?;
+        let class_at = |at: usize| -> Option<(String, usize)> {
+            let (class, end) = self.written_type(at)?;
+            // `$row instanceof self::$kind`
+            if self.at(end) == ":" && self.at(end + 1) == ":" {
                 return None;
             }
-            let from = self.tokens[end - 1].end;
-            from..u32::MAX
-        } else {
-            let end = block.map_or(self.tokens[behind - 1].end, |end| self.tokens[end - 1].end);
-            self.tokens[at].start..end
+            let own = class == "static";
+            Some((if own { "self".to_owned() } else { class }, end))
         };
-        let mut binding = self.named(scopes, at - 2, written, true, Some(visible));
-        binding.line = self.tokens[at].line;
-        Some(binding)
+        let (mut class, mut end) = class_at(at + 1)?;
+        // `$row instanceof Row || $row instanceof Cell`: one of them.
+        if self.starts_operand(start) && !self.before_operand(start).and {
+            while self.at(end) == "|"
+                && self.at(end + 1) == "|"
+                && let Some((other, stop)) = self.path(end + 2)
+                && other == name
+                && self.at(stop) == "instanceof"
+                && let Some((also, behind)) = class_at(stop + 1)
+                && self.ends_operand(behind)
+                && !matches!(self.at(behind), "&" | "and" | "xor")
+            {
+                class.push('|');
+                class.push_str(&also);
+                end = behind;
+            }
+        }
+        let (mut first, mut behind, mut holds) = (start, end, true);
+        while let Some(before) = first.checked_sub(1) {
+            if self.at(before) == "!" {
+                holds = !holds;
+                first = before;
+            } else if self.at(before) == "(" && self.at(behind) == ")" && self.groups(before) {
+                behind += 1;
+                first = before;
+            } else if self.starts_operand(first) && self.ends_operand(behind) {
+                break;
+            } else {
+                // `$row instanceof Row === false`; any other operator tells nothing.
+                let (from, to, turned) = self.compared(first, behind)?;
+                (first, behind) = (from, to);
+                holds ^= turned;
+            }
+        }
+        let holds = self.holding(at, first, behind, holds);
+        (!holds.is_empty()).then(|| Check {
+            place: self.tokens[at - 1].start,
+            line: self.tokens[at].line,
+            name,
+            class,
+            holds,
+        })
+    }
+
+    /// `$this->assertInstanceOf(Row::class, $row);` of PHPUnit with the name at `at`.
+    fn asserted(&self, at: usize) -> Option<Check> {
+        let (class, end) = self.written_type(at + 2)?;
+        let named = self.at(end) == ":"
+            && self.at(end + 1) == ":"
+            && self.at(end + 2) == "class"
+            && self.at(end + 3) == ",";
+        let (name, stop) = named.then(|| self.path(end + 4)).flatten()?;
+        if !name.starts_with('$') || name.contains('(') || !matches!(self.at(stop), "," | ")") {
+            return None;
+        }
+        let close = self.behind(at + 1)?;
+        let holds = self.tokens[close - 1].end..u32::MAX;
+        Some(Check {
+            place: self.tokens[stop - 1].start,
+            line: self.tokens[at].line,
+            name,
+            class,
+            holds: vec![holds],
+        })
+    }
+
+    /// The first token and the name of `$row`, `$this->row` or `($row = load())` in front of `at`.
+    fn subject(&self, at: usize) -> Option<(usize, String)> {
+        let last = at.checked_sub(1)?;
+        if self.at(last) == ")" {
+            let open = self.opening(last)?;
+            let assigns = self.groups(open)
+                && self.at(open + 1) == "$"
+                && self.is_word(open + 2)
+                && self.at(open + 3) == "="
+                && !matches!(self.at(open + 4), "=" | ">");
+            return assigns.then(|| (open, format!("${}", self.at(open + 2))));
+        }
+        let start = self.receiver_start(at)?;
+        let (name, end) = self.path(start)?;
+        (end == at && name.starts_with('$') && !name.contains('(')).then_some((start, name))
+    }
+
+    /// `$row = ..` gives a name a new value; `$row->load()` and `save($row)` may change its fields,
+    /// which count if `has_field` says so. The assertions of PHPUnit change nothing.
+    fn touched(&self, at: usize, has_field: impl Fn(&str) -> bool) -> Option<Touch> {
+        if at > 1 && self.at(at - 1) == ":" && self.at(at - 2) == ":" {
+            // `self::$row = ..` is no local name.
+            return None;
+        }
+        let mut name = format!("${}", self.at(at + 1));
+        let mut end = at + 2;
+        loop {
+            let arrow = end + usize::from(self.at(end) == "?" && self.at(end + 1) == "-");
+            if self.at(arrow) != "-" || self.at(arrow + 1) != ">" || !self.is_word(arrow + 2) {
+                break;
+            }
+            let member = self.at(arrow + 2);
+            if self.at(arrow + 3) == "(" {
+                if member.starts_with("assert") || !has_field(&name) {
+                    return None;
+                }
+                let close = self.behind(arrow + 3)?;
+                return Some(Touch {
+                    name,
+                    fields: true,
+                    end: self.tokens[close - 1].end,
+                });
+            }
+            name.push('.');
+            name.push_str(member);
+            end = arrow + 3;
+        }
+        let back = |steps: usize| at.checked_sub(steps).map_or("", |before| self.at(before));
+        // `$other = &$row`, `[&$row]`, `use (&$row)`: another name may change the value.
+        if back(1) == "&" && matches!(back(2), "(" | "[" | "," | "=" | ">") {
+            return Some(Touch {
+                name,
+                fields: false,
+                end: self.tokens[end - 1].end,
+            });
+        }
+        if self.at(end) == "=" && !matches!(self.at(end + 1), "=" | ">") {
+            return Some(Touch {
+                name,
+                fields: false,
+                end: self.tokens[end].end,
+            });
+        }
+        let compared = back(1) == "=" && back(2) == "=";
+        if compared || !matches!(self.at(end), "," | ")" | "]" | ";") || !has_field(&name) {
+            return None;
+        }
+        // The other arguments are read before the call runs.
+        let mut close = end;
+        while !matches!(self.at(close), "" | ")" | "]" | "}" | ";") {
+            close = match self.at(close) {
+                "(" | "[" | "{" => self.behind(close)?,
+                _ => close + 1,
+            };
+        }
+        Some(Touch {
+            name,
+            fields: true,
+            end: self.tokens.get(close).map_or(u32::MAX, |token| token.end),
+        })
+    }
+
+    /// `$row` and `$this.row` of the place at `dollar`, and the index behind it.
+    fn place(&self, dollar: usize) -> (String, usize) {
+        let mut name = format!("${}", self.at(dollar + 1));
+        let mut end = dollar + 2;
+        while self.at(end) == "-" && self.at(end + 1) == ">" && self.is_word(end + 2) {
+            name.push('.');
+            name.push_str(self.at(end + 2));
+            end += 3;
+        }
+        (name, end)
+    }
+
+    /// The names that `[$a, $b] = ..`, `foreach (.. as $a)`, `global $a`, `static $a`, `unset($a)`
+    /// or `catch (E $a)` at `at` give a value nobody states.
+    fn renewed(&self, at: usize) -> Option<Renewed> {
+        let is_name = |index: usize| self.at(index) == "$" && self.is_word(index + 1);
+        let back = |steps: usize| at.checked_sub(steps).map_or("", |before| self.at(before));
+        let looped = self.at(at) == "as" || back(1) == "as" || back(1) == ">" && back(5) == "as";
+        let mut from = None;
+        let (names, last): (Range<usize>, usize) = match self.at(at) {
+            "[" if at > 0
+                && (self.is_word(at - 1) && back(1) != "as"
+                    || matches!(back(1), ")" | "]" | "}")) =>
+            {
+                // `$rows[1]`
+                return None;
+            }
+            word @ ("[" | "list") => {
+                let open = at + usize::from(word == "list");
+                if !matches!(self.at(open), "[" | "(") {
+                    return None;
+                }
+                let behind = self.behind(open)?;
+                if self.at(behind) == "=" && !matches!(self.at(behind + 1), "=" | ">") {
+                    // The other side is read before.
+                    from = Some(self.start(self.expression_end(behind + 1)));
+                    (open + 1..behind, behind)
+                } else if looped {
+                    (open + 1..behind, behind - 1)
+                } else {
+                    return None;
+                }
+            }
+            "as" => {
+                // `$a`, `&$a`, `$key => $a`
+                let end = (at + 1..self.tokens.len())
+                    .find(|&end| matches!(self.at(end), "[" | ")" | ";" | "as"))?;
+                (at + 1..end, end - 1)
+            }
+            "global" | "static" if is_name(at + 1) => {
+                let end = (at + 1..self.tokens.len())
+                    .find(|&end| matches!(self.at(end), ";" | "global" | "static"))?;
+                (at + 1..end, end)
+            }
+            "unset" | "catch" if self.at(at + 1) == "(" => {
+                let behind = self.behind(at + 1)?;
+                (at + 2..behind, behind - 1)
+            }
+            _ => return None,
+        };
+        let caught = self.at(at) == "catch";
+        let destructured = matches!(self.at(at), "[" | "list");
+        let names = names
+            .filter(|&index| is_name(index))
+            .filter(|&index| {
+                // An index and a key are read: `[$rows[$at], $key => $a]`.
+                let read = index > 1
+                    && self.at(index - 1) == "["
+                    && self.is_word(index - 2)
+                    && self.at(index - 2) != "as";
+                let starts = matches!(
+                    self.at(index - 1),
+                    "as" | "global" | "static" | "," | "(" | "[" | ">" | "&"
+                );
+                let end = self.place(index).1;
+                let key = self.at(end) == "=" && self.at(end + 1) == ">";
+                let ends = matches!(self.at(end), "," | ")" | "]" | "=" | ";");
+                (starts && !read || caught) && ends && !(key && destructured)
+            })
+            .collect();
+        let end = self.tokens[last].end;
+        Some(Renewed {
+            names,
+            end,
+            from: from.unwrap_or(end),
+            looped,
+        })
+    }
+
+    /// `parent::save()` runs on the same object as `$this->save()`.
+    fn own_call(&self, at: usize) -> Option<Touch> {
+        let called = self.at(at + 1) == ":"
+            && self.at(at + 2) == ":"
+            && self.is_word(at + 3)
+            && self.at(at + 4) == "("
+            && !self.at(at + 3).starts_with("assert");
+        let close = called.then(|| self.behind(at + 4)).flatten()?;
+        Some(Touch {
+            name: "$this".to_owned(),
+            fields: true,
+            end: self.tokens[close - 1].end,
+        })
+    }
+
+    /// Whether the bracket at `open` only groups: no call and no condition of a statement.
+    fn groups(&self, open: usize) -> bool {
+        open.checked_sub(1).is_none_or(|before| {
+            let word = self.at(before);
+            !self.is_word(before) && !matches!(word, ")" | "]" | "}")
+                || matches!(word, "return" | "and" | "or" | "xor" | "echo" | "print")
+        })
+    }
+
+    /// Whether the token at `first` starts an operand of `&&` and `||` or a whole expression.
+    fn starts_operand(&self, first: usize) -> bool {
+        let back = |steps: usize| first.checked_sub(steps).map_or("", |index| self.at(index));
+        match back(1) {
+            "" | "(" | "[" | "{" | "}" | ";" | "," | "?" | ":" | "and" | "or" | "xor"
+            | "return" | "echo" | "print" | "case" | "else" | "do" | "yield" | "php" => true,
+            joined @ ("&" | "|") => back(2) == joined,
+            // `$known = $row instanceof Row`, but no comparison.
+            "=" => !matches!(back(2), "=" | "!" | "<" | ">"),
+            // `=>`
+            ">" => back(2) == "=",
+            _ => false,
+        }
+    }
+
+    /// Whether an operand of `&&` and `||` or a whole expression ends in front of `behind`.
+    fn ends_operand(&self, behind: usize) -> bool {
+        let next = self.at(behind + 1);
+        match self.at(behind) {
+            "" | ")" | "]" | "}" | ";" | "," | "?" | ":" | "and" | "or" | "xor" => true,
+            joined @ ("&" | "|") => next == joined,
+            "=" => next == ">",
+            _ => false,
+        }
+    }
+
+    /// The operand `first..behind` with the `true` or `false` that it is compared with, and whether
+    /// the comparison turns it around: `false === ..`, `.. !== true`.
+    fn compared(&self, first: usize, behind: usize) -> Option<(usize, usize, bool)> {
+        let truth = |index: usize| match self.at(index).to_ascii_lowercase().as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        };
+        // `==`, `===`, `!=` and `!==`
+        let fits = |signs: usize, differs: bool| {
+            signs + usize::from(differs) >= 2 && signs < 4 - usize::from(differs)
+        };
+        let equals = |from: usize| {
+            (from..from + 3)
+                .take_while(|&at| self.at(at) == "=")
+                .count()
+        };
+        if self.starts_operand(first) {
+            let differs = self.at(behind) == "!";
+            let signs = equals(behind + usize::from(differs));
+            if !fits(signs, differs) {
+                return None;
+            }
+            let value = behind + usize::from(differs) + signs;
+            let same = truth(value)? != differs;
+            return self
+                .ends_operand(value + 1)
+                .then_some((first, value + 1, !same));
+        }
+        if !self.ends_operand(behind) {
+            return None;
+        }
+        let signs = (1..4)
+            .take_while(|&back| back <= first && self.at(first - back) == "=")
+            .count();
+        let sign = first.checked_sub(signs + 1)?;
+        let differs = self.at(sign) == "!";
+        if !fits(signs, differs) {
+            return None;
+        }
+        let value = if differs { sign.checked_sub(1)? } else { sign };
+        let same = truth(value)? != differs;
+        self.starts_operand(value).then_some((value, behind, !same))
+    }
+
+    /// The index behind the expression at `from`.
+    fn expression_end(&self, from: usize) -> usize {
+        let mut at = from;
+        loop {
+            match self.at(at) {
+                "" | ";" | "," | ")" | "]" | "}" => return at,
+                "(" | "[" | "{" => at = self.behind(at).unwrap_or(self.tokens.len()),
+                _ => at += 1,
+            }
+        }
+    }
+
+    fn start(&self, index: usize) -> u32 {
+        self.tokens.get(index).map_or(u32::MAX, |token| token.start)
+    }
+
+    fn before_operand(&self, first: usize) -> Before {
+        let mut found = Before {
+            open: None,
+            and: false,
+            or: false,
+        };
+        let mut at = first;
+        while let Some(before) = at.checked_sub(1) {
+            let earlier = before.checked_sub(1).map_or("", |index| self.at(index));
+            let mut next = before;
+            match self.at(before) {
+                ")" | "]" => match self.opening(before) {
+                    Some(open) => next = open,
+                    None => break,
+                },
+                "(" => {
+                    found.open = Some(before);
+                    break;
+                }
+                "&" if earlier == "&" => {
+                    found.and = true;
+                    next = before - 1;
+                }
+                "|" if earlier == "|" => {
+                    found.or = true;
+                    next = before - 1;
+                }
+                ":" if earlier == ":" => next = before - 1,
+                "and" => found.and = true,
+                "or" => found.or = true,
+                // Both sides of `xor` run, whatever the other one is.
+                "xor" => (found.and, found.or) = (true, true),
+                ";" | "{" | "}" | "[" | "," | ":" | "return" => break,
+                "?" if self.at(before + 1) != "-" => break,
+                // `=>`, and `=` that is part of no comparison.
+                ">" if earlier == "=" => break,
+                "=" if !matches!(earlier, "=" | "!" | "<" | ">") && self.at(before + 1) != "=" => {
+                    break;
+                }
+                _ => {}
+            }
+            at = next;
+        }
+        found
+    }
+
+    /// Where the condition with an operand in front of `behind` ends, and the first `&&` and `||`
+    /// up to there.
+    fn behind_operand(&self, behind: usize) -> (usize, Option<usize>, Option<usize>) {
+        let (mut at, mut and, mut or) = (behind, None, None);
+        loop {
+            let next = self.at(at + 1);
+            match self.at(at) {
+                "" | ";" | "," | ")" | "]" | "}" => break,
+                "(" | "[" | "{" => at = self.behind(at).unwrap_or(self.tokens.len()),
+                "&" if next == "&" => {
+                    and.get_or_insert(at);
+                    at += 2;
+                }
+                "|" if next == "|" => {
+                    or.get_or_insert(at);
+                    at += 2;
+                }
+                "and" => {
+                    and.get_or_insert(at);
+                    at += 1;
+                }
+                "or" => {
+                    or.get_or_insert(at);
+                    at += 1;
+                }
+                "xor" => {
+                    and.get_or_insert(at);
+                    or.get_or_insert(at);
+                    at += 1;
+                }
+                ":" if next == ":" => at += 2,
+                ":" => break,
+                "?" if next != "-" => break,
+                "=" if next == ">" => break,
+                _ => at += 1,
+            }
+        }
+        (at, and, or)
+    }
+
+    /// Where the test at `at` is known to be true. It is the operand `first..behind` of its
+    /// condition, which `holds` or, behind `!`, does not.
+    fn holding(&self, at: usize, first: usize, behind: usize, holds: bool) -> Vec<Range<u32>> {
+        let left = self.before_operand(first);
+        let (end, and, or) = self.behind_operand(behind);
+        let mut found = Vec::new();
+        let whole = if holds {
+            // `$a instanceof A && $a->b()`
+            found.push(self.start(at)..self.start(or.unwrap_or(end)));
+            !left.or && or.is_none()
+        } else {
+            // `!$a instanceof A || $a->b()`
+            if let Some(or) = or
+                && !left.and
+                && and.is_none_or(|and| or < and)
+            {
+                found.push(self.start(or)..self.start(end));
+            }
+            !left.and && and.is_none()
+        };
+        if !whole {
+            return found;
+        }
+        if self.at(end) == "?" && self.at(end + 1) != "?" {
+            // `$a instanceof A ? $a->b() : null`
+            if let Some(colon) = self.other_branch(end + 1) {
+                found.push(if holds {
+                    self.start(end)..self.start(colon)
+                } else {
+                    self.start(colon)..self.start(self.behind_operand(colon + 1).0)
+                });
+            }
+            return found;
+        }
+        let Some(open) = left.open.filter(|_| self.at(end) == ")") else {
+            return found;
+        };
+        let word = |back: usize| open.checked_sub(back).map_or("", |index| self.at(index));
+        let next = end + 1;
+        let block = (self.at(next) == "{").then(|| self.behind(next)).flatten();
+        match word(1) {
+            "assert" if holds => return std::iter::once(self.start(at)..u32::MAX).collect(),
+            "if" | "elseif" | "while" if holds => {
+                if let Some(last) = block.or_else(|| self.statement_end(next)) {
+                    return std::iter::once(self.start(at)..self.tokens[last - 1].end).collect();
+                }
+            }
+            branch @ ("if" | "elseif") if !holds => {
+                // Behind an `if` whose block leaves; an `elseif` may not have been asked.
+                if branch == "if" && word(2) != "else" {
+                    let left = match block {
+                        Some(end) => self.leaves(next, end).then_some(end),
+                        None if leaves(self.at(next)) => self.statement_end(next),
+                        None => None,
+                    };
+                    if let Some(left) = left {
+                        found.push(self.tokens[left - 1].end..u32::MAX);
+                    }
+                }
+                if let Some(other) = block
+                    && self.at(other) == "else"
+                    && self.at(other + 1) == "{"
+                    && let Some(last) = self.behind(other + 1)
+                {
+                    found.push(self.start(other + 1)..self.tokens[last - 1].end);
+                }
+            }
+            _ => {}
+        }
+        found
+    }
+
+    /// The `:` of the `? :` whose first branch starts at `from`.
+    fn other_branch(&self, from: usize) -> Option<usize> {
+        let mut at = from;
+        loop {
+            match self.at(at) {
+                "" | ";" | ")" | "]" | "}" | "," => return None,
+                "(" | "[" | "{" => at = self.behind(at)?,
+                ":" if self.at(at + 1) == ":" => at += 2,
+                ":" => return Some(at),
+                _ => at += 1,
+            }
+        }
+    }
+
+    /// The index behind the statement at `from`; nothing for `if (..):`.
+    fn statement_end(&self, from: usize) -> Option<usize> {
+        let mut at = from;
+        loop {
+            match self.at(at) {
+                "" | ")" | "]" | "}" => return None,
+                ":" if at == from => return None,
+                ";" => return Some(at + 1),
+                "{" => return self.behind(at),
+                "(" | "[" => at = self.behind(at)?,
+                _ => at += 1,
+            }
+        }
+    }
+
+    /// Whether the last statement of the block `open..end` leaves it.
+    fn leaves(&self, open: usize, end: usize) -> bool {
+        (open..end.saturating_sub(2))
+            .rev()
+            .find(|&index| matches!(self.at(index), ";" | "{" | "}"))
+            .is_some_and(|last| leaves(self.at(last + 1)))
     }
 
     /// `$rows[0]->sell()`: the receiver becomes a name of its own with the type of an element.
@@ -799,9 +1880,8 @@ impl Words<'_> {
         dollar: usize,
         type_name: String,
         declared: bool,
-        visibility: Option<std::ops::Range<u32>>,
     ) -> Binding {
-        let mut binding = self.binding(scopes, dollar + 1, type_name, declared, visibility);
+        let mut binding = self.binding(scopes, dollar + 1, type_name, declared, None);
         binding.name = format!("${}", self.at(dollar + 1)).into();
         binding.value_byte = self.tokens[dollar].start;
         binding
@@ -824,7 +1904,8 @@ impl Words<'_> {
                 return None;
             }
         }
-        if self.at(at) == "|" {
+        // `Row|Cell` is a union, `$a instanceof Row || $b` is not.
+        if self.at(at) == "|" && self.at(at + 1) != "|" {
             return None;
         }
         let class = class_of(name?)?;
@@ -1019,6 +2100,16 @@ mod tests {
                 &["$a \\Shop\\Row"],
             ),
             ("/** @var Row|null $a */\n$a = make();", &["$a Row"]),
+            ("if ($a instanceof Row || $b) { $a->c(); }", &["$a Row"]),
+            (
+                "if ($a instanceof Row || $a instanceof Cell) {}",
+                &["$a Row|Cell", "$a Cell"],
+            ),
+            ("$this->assertInstanceOf(Row::class, $a);", &["$a Row"]),
+            (
+                "if (!($a = $b->c()) instanceof Row) { return; }",
+                &["$a $b.c()", "$a Row"],
+            ),
         ] {
             assert_eq!(read(&format!("<?php\n{code}")), expected, "{code}");
         }

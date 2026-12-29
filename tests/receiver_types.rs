@@ -561,6 +561,300 @@ fn a_chain_goes_on_from_the_overload_that_was_called() -> TestResult {
     Ok(())
 }
 
+/// The arguments choose the overload: conditions, operators, elements, boxed numbers, results of
+/// the platform, annotations of a static import and arrays; in C# also names, type arguments and
+/// the parameters of a lambda. An argument of unknown type leaves all of them.
+#[test]
+fn arguments_choose_the_overload() -> TestResult {
+    let root = support::exclusive_dir("receiver-argument-types")?;
+    write(
+        &root,
+        &[
+            (
+                "Names.java",
+                "package j;\nimport java.lang.annotation.Annotation;\n@interface Named { String value(); }\nclass Names { static Named named(String text) { return null; } }\nclass Row { long id; int size() { return 1; } void shut() {} String shut(int a) { return \"\"; } }\nclass Log implements java.io.Closeable { public void close() {} }\nclass Out {\n  void put(String a) {}\n  void put(boolean a) {}\n  void put(long a) {}\n  void put(double a) {}\n  void put(Number a) {}\n  void put(Class<?> a) {}\n  void put(Row a) {}\n  void tag(Class<?> a) {}\n  void tag(Annotation a) {}\n  void all(Row... rows) {}\n  void all(Iterable<Row> rows) {}\n  void any(Object a) {}\n  void any(Row a) {}\n  void read(java.io.Reader a, Class<?> b) {}\n  void read(Log a, java.lang.reflect.Type b) {}\n  void from(Source<Row> a) {}\n  void from(lib.Source<Row> a) {}\n}\ninterface Source<T> extends lib.Source<T> {}\n",
+            ),
+            (
+                "Use.java",
+                "package j;\nimport static j.Names.named;\nclass Use {\n  int[] rows;\n  void text(Out o, Row r, String s) { o.put(r == null ? null : s); o.put('\"' + s + '\"'); }\n  void flag(Out o, Row r) { o.put(r != null && r.size() > 1); }\n  void number(Out o, Row r) { o.put(r.size() + 1); o.put(-r.id); }\n  void small(Out o) { o.put(2.5E-3); }\n  void boxed(Out o, Integer i, int n) { o.put(Integer.valueOf(n)); o.put(i); }\n  void unboxed(Out o, Number n) { o.put(n.longValue()); }\n  void element(Out o, Row[] held, Class<?>[] types) { o.put(held[0]); o.put(types[0]); }\n  void field(Out o) { o.put(rows[0]); }\n  void marked(Out o) { o.tag(named(\"x\")); o.tag(Names.named(\"y\")); }\n  void list(Out o, Iterable<Row> rows) { o.all(rows); }\n  void array(Out o, Row... rows) { o.all(rows); }\n  void nothing(Out o) { o.any(null); }\n  void open(Out o, Log log) { o.read(log, Row.class); }\n  void result(Out o, Row r) { o.put(r.shut(1)); }\n  void source(Out o, Source<Row> s) { o.from(s); }\n  void lambda(Out o) { o.from(() -> null); }\n  void unknown(Out o, Other x) { o.put(x.y()); }\n}\n",
+            ),
+            (
+                "Outside.java",
+                "package j;\nimport lib.Source;\nclass Outside {\n  void foreign(Out o, Source<Row> s) { o.from(s); }\n}\n",
+            ),
+            (
+                "Own.cs",
+                "using System;\nusing System.Collections.Generic;\nnamespace C;\npublic class Leaf : Node {}\npublic class Twig : Node { public Node Up; }\npublic class Node {}\npublic class Sink { public Sink(Func<int, int> f) {} }\npublic class Out {\n  public void To(Sink s, int level = 1) {}\n  public void To<T>(int level) {}\n  public void To<A, B>(int level) {}\n  public void To(Twig a, int level) {}\n  public void Say(string s) {}\n  public void Say(string s, params object?[]? rest) {}\n  public void Say<T>(string s, T one) {}\n  public void Run(Action<int> a) {}\n  public void Run(Action<int, int> a) {}\n  public void Set(int size = 1, string name = \"\") {}\n  public void Set(int size = 1, Node? node = null) {}\n  public void Pairs(IEnumerable<int> a) {}\n  void Pairs(IReadOnlyDictionary<int, int> a) {}\n}\npublic abstract class Base {\n  protected virtual int Go(Node n) { return 0; }\n  protected abstract int Go(Leaf n);\n  protected abstract int Go(Twig n);\n}\npublic class Own : Base {\n  protected override int Go(Leaf n) { return 1; }\n  protected override int Go(Twig n) { return 1; }\n  int Upper(Twig n) { return Go(n.Up); }\n  int Leafed(Leaf n) { return Go(n); }\n  void Lambda(Out o) { o.To(new Sink(a => a + 1)); }\n  void Marks(Out o) { o.Say(\"is it? yes!\"); }\n  void Typed(Out o) { o.To<int>(1); }\n  void Pair(Out o) { o.To<int, int>(1); }\n  void Many(Out o, object?[]? rest) { o.Say(\"a\", rest); }\n  void One<T>(Out o, T value) { o.Say(\"a\", value); }\n  void Two(Out o) { o.Run((a, b) => { }); }\n  void Named(Out o, Node x) { o.Set(node: x); }\n  void Made(Out o) { var t = Make(); o.To(t, 2); }\n  Twig Make() { return new Twig(); }\n  void Private(Out o, Dictionary<int, int> d) { o.Pairs(d); }\n  void Unknown(Out o, Other x) { o.Say(\"a\", x.Y); }\n}\n",
+            ),
+            (
+                "Join.groovy",
+                "class Paper {\n  void put(String a) {}\n  void put(int a) {}\n}\nclass Join {\n  void join(Paper o, int n) { o.put(n + 'x') }\n  void sum(Paper o, int n) { o.put(n + 1) }\n}\n",
+            ),
+        ],
+    )?;
+    let java = [
+        ("text", "put", 8),
+        ("flag", "put", 9),
+        ("number", "put", 10),
+        ("small", "put", 11),
+        ("boxed", "put", 12),
+        ("unboxed", "put", 10),
+        ("field", "put", 10),
+        ("marked", "tag", 16),
+        ("list", "all", 18),
+        ("array", "all", 17),
+        ("nothing", "any", 20),
+        ("open", "read", 22),
+        ("result", "put", 8),
+        ("source", "from", 23),
+        ("lambda", "from", 23),
+    ];
+    let csharp = [
+        ("Upper", "Go", 24),
+        ("Leafed", "Go", 29),
+        ("Lambda", "To", 9),
+        ("Marks", "Say", 13),
+        ("Typed", "To", 10),
+        ("Pair", "To", 11),
+        ("Many", "Say", 14),
+        ("One", "Say", 15),
+        ("Two", "Run", 17),
+        ("Named", "Set", 19),
+        ("Made", "To", 12),
+        ("Private", "Pairs", 20),
+    ];
+    let cases = java
+        .map(|case| ("Names.java", "Use", case))
+        .into_iter()
+        .chain(csharp.map(|case| ("Own.cs", "Own", case)));
+    for (file, class, (caller, method, line)) in cases {
+        let mut found = targets(&root, &format!("{class}.{caller}"))?;
+        found.retain(|target| target.starts_with(&format!("{method} ")));
+        assert_eq!(found, [format!("{method} {file}:{line}")], "{caller}");
+    }
+    assert_members(
+        &root,
+        "Use.element",
+        &["put Names.java:13", "put Names.java:14"],
+        &["put Names.java:8", "put Names.java:10"],
+    )?;
+    assert_members(
+        &root,
+        "Outside.foreign",
+        &["from Names.java:24"],
+        &["from Names.java:23"],
+    )?;
+    assert_members(
+        &root,
+        "Use.unknown",
+        &["put Names.java:8", "put Names.java:14"],
+        &[],
+    )?;
+    assert_members(
+        &root,
+        "Own.Unknown",
+        &["Say Own.cs:14", "Say Own.cs:15"],
+        &["Say Own.cs:13"],
+    )?;
+    // In Groovy `'x'` is a string, so `n + 'x'` is no number.
+    let (text, number) = ("put Join.groovy:2", "put Join.groovy:3");
+    assert_members(&root, "Join.join", &[text], &[])?;
+    assert_members(&root, "Join.sum", &[number], &[text])?;
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+/// `catch (Fail e)`, `x instanceof Row r` and `x is Row r` declare a name with a type, up to the
+/// end of the handler or of the block. Before, a field of that name was taken.
+#[test]
+fn handlers_and_type_tests_type_their_names() -> TestResult {
+    let root = support::exclusive_dir("receiver-tested-names")?;
+    write(
+        &root,
+        &[
+            (
+                "Own.java",
+                "class Row { void go() {} }\nclass Fail extends Exception { Row row() { return null; } void go() {} }\nclass Slip extends Exception { void go() {} }\nclass Own {\n  Row e;\n  void open() throws Fail, Slip {}\n  void one() { try { open(); } catch (final Fail e) { e.go(); e.row().go(); } }\n  void behind() { try { open(); } catch (Fail e) { } e.go(); }\n  void both() { try { open(); } catch (Fail | Slip e) { e.go(); } }\n  void test(Object a) { if (a instanceof Row r) { r.go(); } }\n  void not(Object a) { if (!(a instanceof Slip s)) return; s.go(); }\n}\n",
+            ),
+            (
+                "Own.cs",
+                "class Row { public void Go() {} }\nclass Cell { public void Go() {} }\nclass Fail : System.Exception { public void Go() {} }\nclass Own {\n  void One() { try { } catch (Fail e) when (e.HResult > 1) { e.Go(); } }\n  void Test(object a) { if (a is Row r) r.Go(); }\n  void Not(object a) { if (a is not Cell c) return; c.Go(); }\n  object Arms(object a) { return a switch { Row r => r.Go(), Cell r => null }; }\n  object Second(object a) { return a switch { Row r => null, Cell r => r.Go() }; }\n}\n",
+            ),
+        ],
+    )?;
+    let (row, fail) = ("go Own.java:1", "go Own.java:2");
+    assert_members(&root, "Own.one", &[fail, "row Own.java:2", row], &[])?;
+    assert_members(&root, "Own.behind", &[row], &[fail])?;
+    assert_members(&root, "Own.both", &[], &[row])?;
+    assert_members(&root, "Own.test", &[row], &[fail])?;
+    assert_members(&root, "Own.not", &["go Own.java:3"], &[row, fail])?;
+    let (row, cell) = ("Go Own.cs:1", "Go Own.cs:2");
+    assert_members(&root, "Own.One", &["Go Own.cs:3"], &[row, cell])?;
+    assert_members(&root, "Own.Test", &[row], &[cell])?;
+    assert_members(&root, "Own.Not", &[cell], &[row])?;
+    assert_members(&root, "Own.Arms", &[row], &[cell])?;
+    assert_members(&root, "Own.Second", &[cell], &[row])?;
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+/// `((Dep) s).key().equals(k)` calls the result of `key`, a comment in a parameter list is no
+/// parameter, and no call reaches a method with another number of parameters.
+#[test]
+fn casts_implementations_and_comments_keep_their_parameters() -> TestResult {
+    let root = support::exclusive_dir("receiver-cast-steps")?;
+    write(
+        &root,
+        &[
+            (
+                "Own.java",
+                "class Key { public boolean equals(Object o) { return true; } int size() { return 1; } }\nclass Dep { Key key() { return null; } public boolean equals(Object o) { return true; } int size() { return 2; } }\ninterface Job {\n  void run(int a);\n}\nclass Print implements Job {\n  public void run(int a) {}\n  void run(int a, int b) {}\n}\nclass Own {\n  boolean cast(Object s, Key k) { return ((Dep) s).key().equals(k); }\n  int plain(Object s) { return ((Dep) s).size(); }\n  void once(Job j, Other o) { j.run(o.x()); }\n}\ninterface Get {\n  String get();\n}\ninterface Shard extends Get {\n  String get(int i);\n}\nclass Held extends java.util.ArrayList<String> {\n  void add(int a, int b, int c) {}\n}\nclass More {\n  String shard(Shard s) { return s.get(); }\n  void library(Held h) { h.add(\"x\"); }\n  void own(Held h) { h.add(1, 2, 3); }\n}\nclass Part implements Shard {\n  public String get() { return null; }\n  public String get(int i) { return null; }\n}\n",
+            ),
+            (
+                "Own.cs",
+                "class Row {}\nclass Out {\n  public void To(\n    Row a,\n    // The first, the second, the third\n    int level = 1) {}\n  public void To(Row a, int b, int c, int d) {}\n}\nclass Own { void All(Out o, Row r) { o.To(r, 1); } }\n",
+            ),
+        ],
+    )?;
+    assert_members(
+        &root,
+        "Own.cast",
+        &["key Own.java:2", "equals Own.java:1"],
+        &["equals Own.java:2"],
+    )?;
+    assert_members(
+        &root,
+        "Own.plain",
+        &["size Own.java:2"],
+        &["size Own.java:1"],
+    )?;
+    assert_members(
+        &root,
+        "Own.once",
+        &["run Own.java:4", "run Own.java:7"],
+        &["run Own.java:8"],
+    )?;
+    let (held, shard) = ("add Own.java:22", "get Own.java:19");
+    assert_members(&root, "More.library", &[], &[held])?;
+    assert_members(&root, "More.own", &[held], &[])?;
+    assert_members(
+        &root,
+        "More.shard",
+        &["get Own.java:16"],
+        &[shard, "get Own.java:31"],
+    )?;
+    assert_members(&root, "Own.All", &["To Own.cs:3"], &["To Own.cs:7"])?;
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+/// Findings of a review: what a wrong form, a wrong place or a wrong order of overloads made
+/// certain. `caller method lines`, `?` where the source leaves several.
+#[test]
+fn overloads_are_certain_only_where_the_language_decides() -> TestResult {
+    let root = support::exclusive_dir("receiver-overload-review")?;
+    write(
+        &root,
+        &[
+            (
+                "One.java",
+                "package app;\nimport lib.RowImpl;\nimport java.util.List;\nclass Row { void go() {} }\nclass Cell { void go() {} }\nclass Node {}\nclass Leaf extends Node {}\nclass Base {\n  void visit(Object o) {}\n  void visit(Node n) {}\n  void put(Node n) {}\n}\nclass Sub extends Base {\n  void visit(Leaf l) {}\n  void put(Object o) {}\n}\nclass Table { Row[] all; }\ninterface Source<T> extends lib.Source<T> {}\nclass Holder { static class Factory<P> implements Source<P> {} }\nclass Real<K> extends Holder.Factory<List<Source<K>>> {}\nclass Out {\n  void log(String... parts) {}\n  void log(Object one) {}\n  void add(Row one) {}\n  void add(Row[] many) {}\n  void have(Row one) {}\n  void have(Object one) {}\n  void from(Source<?> a) {}\n  void from(lib.Source<?> a) {}\n  void take(Row one) {}\n  void take(Class<?> one) {}\n}\nclass One {\n  Cell r;\n  Row[] rows;\n  static Row make(int a) { return null; }\n  void behind(Object o) { if (o instanceof Row r) { } r.go(); }\n  void loop(Object o) { while (o instanceof Row r) { o = null; } r.go(); }\n  void left(Object o) { if (!(o instanceof Row r)) return; r.go(); }\n  void own(Out o, List<Row> rows) { o.add(this.rows); }\n  void other(Out o, Table table, Row[] all) { o.add(table.all); o.add(all[0]); }\n  void made(Out o) { var made = new Row[3]; o.add(made); }\n  void last(Out o) { o.log(\"x\"); }\n  void above(Sub s) { s.visit(new Node()); }\n  void wider(Sub s) { s.put(new Node()); }\n  void unseen(Out o) { o.have(new RowImpl()); }\n  void deeper(Out o) { o.from(new Real<String>()); }\n  void result(Out o) { var row = One.make(1); o.take(row); }\n  void listed(Out o, Class<?>... types) { o.take(types[0]); }\n}\n",
+            ),
+            (
+                "Two.cs",
+                "using System;\nusing System.Collections.Generic;\nnamespace App;\npublic delegate void Handler(Row row);\npublic class Row { public void Go() {} }\npublic class Cell { public void Go() {} }\npublic class Key { public static implicit operator Key(string s) => new Key(); }\npublic class Paper {\n  public void Num(byte b) {}\n  public void Num(long b) {}\n  public void Wide(long b) {}\n  public void Wide(object b) {}\n  public void Big(long b) {}\n  public void Big(ulong b) {}\n  public void Get(Key k) {}\n  public void Get(object k) {}\n  public void Opt(int? value) {}\n  public void Opt(object value) {}\n  public void On(Handler h) {}\n  public void On(object h) {}\n  public void Check(bool ok) {}\n  public void Check((bool ok, string text) pair) {}\n  public void Many(IEnumerable<Row> rows, int level = 1) {}\n  public void Many(IEnumerable<Cell> cells) {}\n  public void Log(string s) {}\n}\npublic static class PaperExtensions {\n  public static void Save(this Paper paper, Handler? handler = null, bool dispose = false) {}\n  public static void Save(this Paper paper, Action<HostBuilderContext, LoggerConfiguration> configureLogger, bool preserveStaticLogger = false, bool writeToProviders = false) {}\n  public static void Map(this Paper paper, string keyPropertyName, string defaultKey, Action<string, LoggerSinkConfiguration> configure, int? sinkMapCountLimit = null, bool restricted = false) {}\n  public static void Map(this Paper paper, string keyPropertyName, Action<string, LoggerSinkConfiguration> configure, int? sinkMapCountLimit = null, bool restrictedToMinimum = false) {}\n  public static void Map<TKey>(this Paper paper, string keyPropertyName, Action<TKey, LoggerSinkConfiguration> configure, int? sinkMapCountLimit = null, bool restrictedToMinimum = false) {}\n}\npublic class Two {\n  Row row;\n  void Said(Paper p) { p.Log(\"this is Cell row\"); row.Go(); }\n  void Noted() { /* a is Cell row */ row.Go(); }\n  void Num(Paper p) { p.Num(1); }\n  void Unsigned(Paper p, uint n) { p.Wide(n); }\n  void Big(Paper p) { p.Big(1UL); }\n  void Text(Paper p) { p.Get(\"x\"); }\n  void Null(Paper p) { p.Opt(null); }\n  void Handles(Paper p) { p.On(r => { }); }\n  void Pair(Paper p, int a, string s) { p.Check((a > 1, s)); }\n  void Listed(Paper p) { var rows = new List<Row>(); p.Many(rows); }\n  void Saves(Paper p) { p.Save((_, _) => { }); }\n  void Maps(Paper p) { p.Map(\"a\", (_, _) => { }, sinkMapCountLimit: 1); }\n}\n",
+            ),
+            (
+                "Four.cs",
+                "using System;\nusing System.IO;\nnamespace Four;\npublic interface IEnricher {}\npublic static class Context {\n  public static void Push(IEnricher one) {}\n  public static void Push(params IEnricher[] many) {}\n  public static void Push(params ReadOnlySpan<IEnricher> many) {}\n}\npublic class Scalar {\n  public static void Render(object value, TextWriter output) {}\n  public static void Render<T>(T value, TextWriter output) where T : struct {}\n}\npublic class Four {\n  void Spans() { ReadOnlySpan<IEnricher> many = [null]; Context.Push(many); }\n  void One(IEnricher one) { Context.Push(one); }\n  void Unseen(Lib.Event e, TextWriter w) { Scalar.Render(e.Stamp.Utc, w); }\n  void Boxed(object o, TextWriter w) { Scalar.Render(o, w); }\n}\n",
+            ),
+            (
+                "Three.kt",
+                "package app\nclass Sheet {\n  fun ch(c: Char) {}\n  fun ch(i: Int) {}\n  fun run(args: List<String>) {}\n  fun run(arg: String) {}\n  fun wide(x: Long) {}\n  fun wide(x: Any) {}\n  fun opt(a: Int?) {}\n  fun opt(a: Any?) {}\n}\nclass Three {\n  fun letter(s: Sheet, c: Char) { s.ch(c + 1) }\n  fun joined(s: Sheet, args: List<String>) { s.run(args + \"--verbose\") }\n  fun whole(s: Sheet, n: Int) { s.wide(n) }\n  fun none(s: Sheet) { s.opt(null) }\n}\n",
+            ),
+        ],
+    )?;
+    for (caller, method, expected) in [
+        ("One.behind", "go", &["go One.java:5"][..]),
+        ("One.loop", "go", &["go One.java:5"][..]),
+        ("One.left", "go", &["go One.java:4"][..]),
+        ("One.own", "add", &["add One.java:25"][..]),
+        (
+            "One.other",
+            "add",
+            &["add One.java:24", "add One.java:25"][..],
+        ),
+        ("One.made", "add", &["add One.java:25"][..]),
+        ("One.last", "log", &["log One.java:23"][..]),
+        ("One.above", "visit", &["visit One.java:10"][..]),
+        ("One.wider", "put", &["put One.java:11"][..]),
+        (
+            "One.unseen",
+            "have",
+            &["have One.java:26?", "have One.java:27?"][..],
+        ),
+        ("One.deeper", "from", &["from One.java:28"][..]),
+        ("One.result", "take", &["take One.java:30"][..]),
+        ("One.listed", "take", &["take One.java:31"][..]),
+        ("Two.Said", "Go", &["Go Two.cs:5"][..]),
+        ("Two.Noted", "Go", &["Go Two.cs:5"][..]),
+        ("Two.Num", "Num", &["Num Two.cs:9"][..]),
+        ("Two.Unsigned", "Wide", &["Wide Two.cs:11"][..]),
+        ("Two.Big", "Big", &["Big Two.cs:14"][..]),
+        ("Two.Text", "Get", &["Get Two.cs:15"][..]),
+        ("Two.Null", "Opt", &["Opt Two.cs:17"][..]),
+        ("Two.Handles", "On", &["On Two.cs:19"][..]),
+        (
+            "Two.Pair",
+            "Check",
+            &["Check Two.cs:21?", "Check Two.cs:22?"][..],
+        ),
+        (
+            "Two.Listed",
+            "Many",
+            &["Many Two.cs:23?", "Many Two.cs:24?"][..],
+        ),
+        ("Two.Saves", "Save", &["Save Two.cs:29"][..]),
+        ("Two.Maps", "Map", &["Map Two.cs:31"][..]),
+        ("Four.Spans", "Push", &["Push Four.cs:8"][..]),
+        ("Four.One", "Push", &["Push Four.cs:6"][..]),
+        (
+            "Four.Unseen",
+            "Render",
+            &["Render Four.cs:11?", "Render Four.cs:12?"][..],
+        ),
+        ("Four.Boxed", "Render", &["Render Four.cs:11"][..]),
+        ("Three.letter", "ch", &["ch Three.kt:3"][..]),
+        (
+            "Three.joined",
+            "run",
+            &["run Three.kt:5?", "run Three.kt:6?"][..],
+        ),
+        ("Three.whole", "wide", &["wide Three.kt:8"][..]),
+        ("Three.none", "opt", &["opt Three.kt:9"][..]),
+    ] {
+        let mut found = targets(&root, caller)?;
+        found.retain(|target| target.starts_with(&format!("{method} ")));
+        found.sort();
+        assert_eq!(found, expected, "{caller}");
+    }
+    // Arguments of thousands of brackets and conditions end the reading, not the program.
+    let deep = |text: String| {
+        format!("class Deep {{ void f(int a) {{}} void g(int b) {{ f({text}); }} }}\n")
+    };
+    for text in [
+        format!("{}b{}", "(".repeat(5_000), ")".repeat(5_000)),
+        format!("{}1", "b == 1 ? 1 : ".repeat(5_000)),
+    ] {
+        write(&root, &[("Deep.java", deep(text).as_str())])?;
+        let mut found = targets(&root, "One.last")?;
+        found.retain(|target| target.starts_with("log "));
+        assert_eq!(found, ["log One.java:23"]);
+    }
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
 /// `with()` takes no argument and is the first choice without one, beside `with(Module...)`.
 #[test]
 fn an_empty_parameter_list_takes_no_argument() -> TestResult {
@@ -3682,6 +3976,411 @@ fn swift_values_reach_their_members() -> TestResult {
     Ok(())
 }
 
+/// Swift: overloads that only the forms of the arguments and the closure behind the brackets
+/// tell apart.
+#[test]
+fn swift_arguments_choose_their_overload() -> TestResult {
+    let root = support::exclusive_dir("receiver-swift-overloads")?;
+    write(
+        &root,
+        &[(
+            "Sources/Shop/Rows.swift",
+            "enum Kind { case space, word }\nenum Mark {\n  case space(String)\n  case end\n}\nclass Rows {\n  func find(of mark: Mark, in range: Range<Int>) -> Int? { nil }\n  func find(of mark: Mark, in range: ClosedRange<Int>) -> Int? { nil }\n  func find(of kind: Kind, in range: Range<Int>, if matches: (Int) -> Bool = { _ in true }) -> Int? { nil }\n  func add(_ mark: Mark) {}\n  func add(_ marks: [Mark]) {}\n  func add(_ text: String) {}\n  func each(only: Bool, _ body: (Int) -> Void) {}\n  func each(where matches: (Int) -> Bool, _ body: (Int) -> Void) {}\n}\n",
+        )],
+    )?;
+    for (body, expected) in [
+        ("rows.find(of: .space(\"a\"), in: 1 ..< 3)", &["find 7"][..]),
+        ("rows.find(of: .space(\"a\"), in: 1 ... 3)", &["find 8"]),
+        ("rows.find(of: .space, in: 1 ..< 3)", &["find 9"]),
+        (
+            "rows.find(of: .space, in: 1 ..< 3) { _ in true }",
+            &["find 9"],
+        ),
+        ("rows.add(mark)", &["add 10"]),
+        ("rows.add([.end])", &["add 11"]),
+        ("rows.add(\"a \\(mark) b\")", &["add 12"]),
+        ("rows.each(only: true) { _ in }", &["each 13"]),
+        ("rows.each(where: { _ in true }) { _ in }", &["each 14"]),
+        // Nothing tells the type of `other`: every overload stays, none is certain.
+        ("rows.add(other)", &["add 10", "add 11", "add 12"]),
+        // No overload takes these labels.
+        ("rows.each(missing: true) { _ in }", &[]),
+        ("rows.find(from: .end, in: 1 ..< 3)", &[]),
+    ] {
+        let source = format!("func run(rows: Rows, mark: Mark) {{\n  _ = {body}\n}}\n");
+        write(&root, &[("Sources/Shop/Use.swift", &source)])?;
+        let mut found: Vec<String> = targets(&root, "run")?
+            .iter()
+            .map(|target| target.replace("Sources/Shop/Rows.swift:", ""))
+            .filter(|target| {
+                ["find", "add", "each"]
+                    .iter()
+                    .any(|name| target.starts_with(name))
+            })
+            .collect();
+        assert!(
+            found.iter().all(|target| target.ends_with('?')) || found.len() == 1,
+            "{body}: {found:?}"
+        );
+        for target in &mut found {
+            *target = target.trim_end_matches('?').to_owned();
+        }
+        found.sort();
+        assert_eq!(found, expected, "{body}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Swift: elements of lists, methods that extensions add to standard types, constants of a type,
+/// the closure of an initializer and the owner of `extension Row.Cell`.
+#[test]
+fn swift_written_types_lead_to_methods() -> TestResult {
+    let root = support::exclusive_dir("receiver-swift-written")?;
+    write(
+        &root,
+        &[(
+            "Sources/Shop/Rows.swift",
+            "class Row {\n  struct Cell {}\n  func show() {}\n  func named() {}\n}\nclass Store {\n  var rows: [Row] = []\n  func end(at: Int) -> Int? { nil }\n}\nstruct Rule {\n  static let first = Rule(run: { _ in })\n  init(run: @escaping (Store) -> Void) {}\n  func apply() {}\n}\nextension Int { func moved() {} }\nextension ClosedRange { func moved() {} }\nextension String { func words() {} }\nextension Collection { func ending() {} }\nextension Row.Cell { func named() {} }\nclass Decoy {\n  func show() {}\n  func apply() {}\n  func words() {}\n  func ending() {}\n  func end(at: Int) -> Int? { nil }\n}\n",
+        )],
+    )?;
+    for (body, expected) in [
+        ("store.rows[0].show()", &["show 3"][..]),
+        ("let one = store.rows[0]\n  one.show()", &["show 3"]),
+        (
+            "guard let end = store.end(at: 1) else { return }\n  end.moved()",
+            &["end 8", "moved 15"],
+        ),
+        ("let all = 1 ... 3\n  all.moved()", &["moved 16"]),
+        ("name.words()", &["words 17"]),
+        ("store.rows.ending()", &["ending 18"]),
+        ("Rule.first.apply()", &["apply 13", "first 11"]),
+        ("_ = Rule { made in made.end(at: 1) }", &["end 8"]),
+        ("cell.named()", &["named 19"]),
+        ("spare?.show()", &["show 3"]),
+        // `Int` has no such method, whoever else has one.
+        ("count.words()", &[]),
+    ] {
+        let source = format!(
+            "func run(store: Store, name: String, cell: Row.Cell, count: Int, spare: Row?) {{\n  {body}\n}}\n"
+        );
+        write(&root, &[("Sources/Shop/Use.swift", &source)])?;
+        let mut found: Vec<String> = targets(&root, "run")?
+            .iter()
+            .map(|target| target.replace("Sources/Shop/Rows.swift:", ""))
+            .map(|target| target.trim_end_matches('?').to_owned())
+            .filter(|target| !target.starts_with(|ch: char| ch.is_ascii_uppercase()))
+            .collect();
+        found.sort();
+        assert_eq!(found, expected, "{body}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Swift: members without their type in comparisons, lists and arguments of lists.
+#[test]
+fn swift_places_type_their_members() -> TestResult {
+    let root = support::exclusive_dir("receiver-swift-places")?;
+    write(
+        &root,
+        &[(
+            "Sources/Shop/Mark.swift",
+            "enum Mark {\n  case word(String)\n  case end\n}\nenum Zone { case word(String) }\nclass Rows {\n  var marks: [Mark] = []\n  func last(before index: Int) -> Mark? { nil }\n  func find(if matches: (Mark) -> Bool) {}\n  func take(_ marks: [Mark]) {}\n}\nstruct Names: ExpressibleByArrayLiteral {\n  struct Part { static func long(_ a: String) -> Part { Part() } }\n  init(arrayLiteral parts: Part...) {}\n}\nstruct Decoy { static func long(_ a: String) -> Decoy { Decoy() } }\nfunc open(names: Names) {}\n",
+        )],
+    )?;
+    for (body, expected) in [
+        ("_ = rows.marks[0] == .word(\"a\")", &["word 2"][..]),
+        (
+            "_ = rows.last(before: 1) == .word(\"a\")",
+            &["last 8", "word 2"],
+        ),
+        (
+            "rows.find(if: { $0 == .word(\"a\") })",
+            &["find 9", "word 2"],
+        ),
+        (
+            "_ = [.word(\"a\"), .end].contains(mark)",
+            &["end 3", "word 2"],
+        ),
+        ("rows.marks.append(.word(\"a\"))", &["word 2"]),
+        ("rows.take([.word(\"a\")])", &["take 10", "word 2"]),
+        ("let list: [Mark] = [.word(\"a\")]", &["word 2"]),
+        ("let next = spare ?? .word(\"a\")", &["word 2"]),
+        ("open(names: [.long(\"a\")])", &["long 13", "open 17"]),
+        // Nothing tells which enum is meant.
+        ("_ = other == .word(\"a\")", &[]),
+    ] {
+        let source = format!("func run(rows: Rows, mark: Mark, spare: Mark?) {{\n  {body}\n}}\n");
+        write(&root, &[("Sources/Shop/Use.swift", &source)])?;
+        let mut found: Vec<String> = targets(&root, "run")?
+            .iter()
+            .map(|target| target.replace("Sources/Shop/Mark.swift:", ""))
+            .map(|target| target.trim_end_matches('?').to_owned())
+            .filter(|target| !target.starts_with(|ch: char| ch.is_ascii_uppercase()))
+            .collect();
+        found.sort();
+        assert_eq!(found, expected, "{body}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Swift: initializers of the compiler beside those of an extension, types of one name in several
+/// types, private types of other files, associated types and texts outside of functions.
+#[test]
+fn swift_types_of_one_name_stay_apart() -> TestResult {
+    let root = support::exclusive_dir("receiver-swift-names")?;
+    write(
+        &root,
+        &[
+            (
+                "Sources/Shop/Spec.swift",
+                "struct Spec {\n  struct Element {\n    enum Form {\n      case long(String)\n    }\n    var base: Form\n    static func made(_ a: String) -> Element { self.init(base: .long(a)) }\n  }\n}\nextension Spec.Element {\n  init(text: String) { self = .made(text) }\n}\nstruct Decoy { static func long(_ a: String) -> Decoy { Decoy() } }\n",
+            ),
+            (
+                "Sources/Shop/Split.swift",
+                "struct Split {\n  struct Element {\n    enum Value {\n      case option(String)\n    }\n    var value: Value\n    static func option(_ a: String) -> Element { Element(value: .option(a)) }\n  }\n}\n",
+            ),
+            (
+                "Sources/Shop/Name.swift",
+                "enum Name {\n  case single(String)\n}\nstruct Help {\n  init(rows: Int, text: String) {}\n}\nstruct Hint {\n  init(_ text: String) {}\n}\nstruct Rule {\n  init(help: Help) {}\n}\nextension Rule {\n  init(help: Hint, more: Int) {}\n}\n",
+            ),
+            (
+                "Sources/Shop/Mark.swift",
+                "extension Character {\n  static let start: Character = \"<\"\n}\nextension Substring {\n  func collecting(until end: (Element) -> Bool) {}\n}\nextension StringProtocol {\n  func wrapped(to columns: Int) {}\n}\nstruct Paper { func wrapped(to columns: Int) {} }\n",
+            ),
+            (
+                "Tests/ShopTests/Other.swift",
+                "@testable import Shop\nprivate enum Name { case other }\n",
+            ),
+            (
+                "Tests/ShopTests/Use.swift",
+                "@testable import Shop\nlet first = 1\nlet sample = \"\"\"\n  a long\n  text\n  \"\"\"\nfunc expect(names: [Name]) {}\nfunc one() { expect(names: [.single(\"a\")]) }\nfunc text() { sample.wrapped(to: 40) }\n",
+            ),
+            (
+                "Sources/Shop/Use.swift",
+                "func until(text: String) {\n  let line = text[...]\n  line.collecting(until: { $0 == .start })\n}\nfunc help() { _ = Rule(help: .init(rows: 1, text: \"a\")) }\n",
+            ),
+            (
+                "Package.swift",
+                "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"Shop\", targets: [.target(name: \"Shop\"), .testTarget(name: \"ShopTests\", dependencies: [\"Shop\"])])\n",
+            ),
+        ],
+    )?;
+    for (caller, expected, absent) in [
+        (
+            "Element.made",
+            &["Element :2", "long :4"][..],
+            &["init ", "Spec.swift:13"][..],
+        ),
+        (
+            "Element.option",
+            &[
+                "Element Sources/Shop/Split.swift:2",
+                "option Sources/Shop/Split.swift:4",
+            ],
+            &["Spec.swift"],
+        ),
+        (
+            "one",
+            &["single Sources/Shop/Name.swift:2"],
+            &["Other.swift"],
+        ),
+        (
+            "text",
+            &["wrapped Sources/Shop/Mark.swift:8"],
+            &["Mark.swift:10"],
+        ),
+        (
+            "until",
+            &[
+                "collecting Sources/Shop/Mark.swift:5",
+                "start Sources/Shop/Mark.swift:2",
+            ],
+            &["Spec.swift", "Split.swift"],
+        ),
+        (
+            "help",
+            &["init Sources/Shop/Name.swift:5"],
+            &["Name.swift:8"],
+        ),
+    ] {
+        assert_members(&root, caller, expected, absent)?;
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Swift: closures behind optional ones, comments and tight defaults in parameter lists, paths of
+/// extensions, types written in them, and parameters that hide a function.
+#[test]
+fn swift_declarations_are_read_as_written() -> TestResult {
+    let root = support::exclusive_dir("receiver-swift-declarations")?;
+    write(
+        &root,
+        &[
+            (
+                "Sources/Shop/Decl.swift",
+                "struct Row { let id: Int }\nfunc sheet(shown: Bool, onDismiss: (() -> Void)? = nil, content: () -> Row) {}\nfunc listing(\n  _ row: Int, // the row, the first\n  at: Int /* a, b */\n) {}\nfunc tight(row: Int=1, at: Int) {}\nfunc body(_ x: Int) {}\nstruct Hold { let body: (Int) -> Void ; func call() { body(1) } }\nstruct Line { struct Cell {} }\nstruct Table { struct Cell {} }\nstruct Name { func label() {} }\nextension Line.Cell { func show() {} }\nextension Table.Cell { func show() {} }\nextension Notification.Name { func label() {} }\nextension Line { struct Edge { func draw() {} } }\nextension Line.Edge { func fill() {} }\n",
+            ),
+            (
+                "Sources/Shop/Use.swift",
+                "func one() { sheet(shown: true) { Row(id: 1) } }\nfunc two() { listing(1, at: 2) }\nfunc three() { tight(at: 2) }\nfunc four(body: (Int) -> Void) { body(1) }\nfunc five(_ c: Line.Cell) { c.show() }\nfunc six(_ c: Table.Cell) { c.show() }\nfunc seven(_ n: Name) { n.label() }\nfunc eight(_ n: Notification.Name) { n.label() }\nfunc nine(_ e: Line.Edge) { e.draw(); e.fill() }\nfunc ten() { body(1) }\n",
+            ),
+        ],
+    )?;
+    for (caller, expected, absent) in [
+        ("one", &["sheet 2"][..], &["listing 3"][..]),
+        ("two", &["listing 3"], &[]),
+        ("three", &["tight 7"], &[]),
+        ("four", &[], &["body 8"]),
+        ("Hold.call", &[], &["body 8"]),
+        ("five", &["show 13"], &["show 14"]),
+        ("six", &["show 14"], &["show 13"]),
+        ("seven", &["label 12"], &["label 15"]),
+        ("eight", &["label 15"], &["label 12"]),
+        ("nine", &["draw 16", "fill 17"], &[]),
+        ("ten", &["body 8"], &[]),
+    ] {
+        let place = |member: &&str| member.replace(' ', " Sources/Shop/Decl.swift:");
+        let expected: Vec<String> = expected.iter().map(place).collect();
+        let absent: Vec<String> = absent.iter().map(place).collect();
+        assert_members(
+            &root,
+            caller,
+            &expected.iter().map(String::as_str).collect::<Vec<_>>(),
+            &absent.iter().map(String::as_str).collect::<Vec<_>>(),
+        )?;
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Swift: static methods of the types around a nested one, `Self` in its constants, nested types
+/// that only those around them see, and type parameters that hide a type of their name.
+#[test]
+fn swift_names_mean_what_their_place_sees() -> TestResult {
+    let root = support::exclusive_dir("receiver-swift-places-of-names")?;
+    write(
+        &root,
+        &[(
+            "A.swift",
+            "struct Math {}\nextension Math {\n  static func format(_ a: Int, hex: Bool) -> String { \"\" }\n  func plain() {}\n  struct Add { func run() { print(format(1, hex: true)); plain() } }\n  struct Local { static let text = \"a\" ; static let more = make(info: Self.text) }\n}\nstruct Check { struct Error {} }\nextension Error { func describe() -> String { \"\" } }\nstruct Spec { struct Element { static func name(for key: Int) -> String { \"\" } ; func show() {} } }\nprotocol Flagged { static func name(for value: Self) -> String ; func show() }\nstruct Box<Value: Flagged> {\n  let value: Value\n  func one() { _ = Value.name(for: value); value.show() }\n  init<Element>(_ a: Element) where Element: Flagged { _ = Element.name(for: a); a.show() }\n  func free<Element>(_ a: Element) { _ = Element.name(for: a); a.show() }\n}\nprotocol Holder { associatedtype Element: Flagged }\nextension Holder { func held(_ a: Element) { _ = Element.name(for: a); a.show() } }\nstruct Value { static func name(for key: Int) -> String { \"\" } ; func show() {} }\nstruct Plain<Item> {}\nextension Plain where Item: Flagged { func two(_ a: Item) { _ = Item.name(for: a) } }\nfunc fail(_ error: Error) { _ = error.describe() }\nfunc typed(_ a: Check.Error) {}\n",
+        )],
+    )?;
+    let flagged = &["name A.swift:11", "show A.swift:11"][..];
+    // The types and methods that only share a name.
+    let others = &["A.swift:10", "A.swift:20"][..];
+    for (caller, expected, absent) in [
+        ("Add.run", &["format A.swift:3"][..], &["plain"][..]),
+        ("Local.more", &["text A.swift:6"], &[]),
+        ("fail", &["describe A.swift:9"], &["A.swift:8"]),
+        ("typed", &["Error A.swift:8"], &[]),
+        ("Box.one", flagged, others),
+        ("Box.init", flagged, others),
+        ("Box.free", &[], &["name", "show", "A.swift:10"]),
+        ("Holder.held", flagged, others),
+        ("Plain.two", &["name A.swift:11"], others),
+    ] {
+        assert_members(&root, caller, expected, absent)?;
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Swift: `self`, `Self` and a type parameter reach the members of every extension and the
+/// implementations of a protocol; a type that only shares the name stays apart.
+#[test]
+fn swift_open_receivers_reach_extensions_and_implementations() -> TestResult {
+    let root = support::exclusive_dir("receiver-swift-open-receivers")?;
+    write(
+        &root,
+        &[(
+            "A.swift",
+            "enum Shade { case hidden, open }\nstruct Group<Value> {\n  init(title: String = \"\", shade: Shade = .open) {}\n  init(from a: Int) {}\n}\nextension Group {\n  func one() { self.init(shade: .hidden) }\n}\nextension Group {\n  init(shade _shade: Shade = .open) {}\n}\nenum Parsed<Value> {\n  case value(Value)\n  case other\n}\nstruct Decoy { static func value(_ a: Int) -> Decoy { Decoy() } }\nprotocol Wrapper {\n  associatedtype Value\n  init(parsed: Parsed<Value>)\n}\nextension Wrapper {\n  init(decoder: Int) {}\n  func two(a: Value) { self.init(parsed: .value(a)) }\n}\nstruct Definition {\n  struct Help { init(all: [String], help: String?) {} }\n  init(kind: Int, help: Help) {}\n}\nextension Definition {\n  init(plain: Int) {}\n  func three<Box>(box: Box.Type) where Box: Generator { self.init(kind: 1, help: .init(all: [], help: nil)) }\n}\nprotocol Generator {\n  static func out(context: Int) -> String\n  func show()\n  init(text: String)\n}\nextension Generator {\n  func four() { _ = Self.out(context: 1); self.show() }\n}\nstruct Docs: Generator {\n  static func out(context: Int) -> String { \"\" }\n  func show() {}\n  init(text: String) {}\n}\nstruct Manual: Generator {\n  static func out(context: Int) -> String { \"\" }\n  func show() {}\n  init(text: String) {}\n}\nstruct Key { init(text: String) {} ; static func out(context: Int) -> String { \"\" } }\nstruct Value { init(_ text: String) {} }\nfunc five<Key: Generator>(key: Key.Type) { _ = Key.out(context: 1) }\nfunc six<Key: CodingKey, Value>(key: Key.Type, value: Value.Type) { _ = Key(text: \"a\"); _ = Value(\"a\"); _ = Key.out(context: 1) }\n",
+        )],
+    )?;
+    for (caller, expected, absent) in [
+        // An initialiser of the type and one of another extension take the argument.
+        (
+            "Group.one",
+            &["init A.swift:3", "init A.swift:10"][..],
+            &["init A.swift:4"][..],
+        ),
+        // The place of an implicit member is an argument of such a call.
+        (
+            "Wrapper.two",
+            &["value A.swift:13", "init A.swift:19"],
+            &["A.swift:16", "A.swift:22"],
+        ),
+        (
+            "Definition.three",
+            &["init A.swift:26", "init A.swift:27"],
+            &["A.swift:30"],
+        ),
+        // The requirement and what runs for it.
+        (
+            "Generator.four",
+            &[
+                "out A.swift:34",
+                "out A.swift:42",
+                "out A.swift:47",
+                "show A.swift:35",
+                "show A.swift:43",
+                "show A.swift:48",
+            ],
+            &["A.swift:51"],
+        ),
+        (
+            "five",
+            &["out A.swift:34", "out A.swift:42", "out A.swift:47"],
+            &["A.swift:51"],
+        ),
+        ("six", &[], &["init", "out", "Key", "Value"]),
+    ] {
+        assert_members(&root, caller, expected, absent)?;
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Swift: a long signature keeps no types; a new type of its parameter reaches the unchanged
+/// file that calls it.
+#[test]
+fn swift_long_signatures_keep_their_parameter_types_up_to_date() -> TestResult {
+    let root = support::exclusive_dir("receiver-swift-long-signature")?;
+    write(
+        &root,
+        &[
+            (
+                "Sources/Shop/Mark.swift",
+                "enum Mark { case word(String) }\nenum Zone {\n  case word(String)\n}\n",
+            ),
+            (
+                "Sources/Shop/Use.swift",
+                "func run() {\n  open(mark: .word(\"a\"))\n}\n",
+            ),
+        ],
+    )?;
+    for (kind, expected) in [("Mark", "word 1"), ("Zone", "word 3"), ("Mark", "word 1")] {
+        let text = "\"a value that makes the signature long\"";
+        let source = format!(
+            "func open(first: String = {text}, second: String = {text}, third: String = {text}, mark: {kind}? = nil) {{}}\n"
+        );
+        write(&root, &[("Sources/Shop/Open.swift", &source)])?;
+        let found: Vec<String> = targets(&root, "run")?
+            .iter()
+            .filter(|target| target.starts_with("word"))
+            .map(|target| target.replace("Sources/Shop/Mark.swift:", ""))
+            .map(|target| target.trim_end_matches('?').to_owned())
+            .collect();
+        assert_eq!(found, [expected], "{kind}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 /// Dart: aliases, `show`, local functions, cascades, fields and values of calls.
 #[test]
 fn dart_values_reach_their_methods() -> TestResult {
@@ -3973,6 +4672,106 @@ fn zig_values_reach_their_functions() -> TestResult {
     Ok(())
 }
 
+/// Zig: a name for a path is followed from file to file and into types, `@This()` has any name,
+/// a union has functions, and a type inside of another one hides nothing outside.
+#[test]
+fn zig_names_lead_through_other_names() -> TestResult {
+    let root = support::exclusive_dir("receiver-zig-names")?;
+    write(
+        &root,
+        &[
+            (
+                "src/request.zig",
+                "const Self = @This();\npub const Request = struct {\n    url: u8,\n    pub const State = Self.State;\n    pub fn path(self: *Request) u8 {\n        return 1;\n    }\n};\npub const State = struct {\n    pos: u8,\n    pub fn init(a: u8) Request.State {\n        return .{ .pos = a };\n    }\n    pub fn parse(self: *State) bool {\n        return true;\n    }\n};\n",
+            ),
+            (
+                "src/config.zig",
+                "pub const Config = struct {\n    port: u16,\n    pub fn count(self: *const Config) u32 {\n        return 1;\n    }\n};\npub const Address = extern union {\n    any: u8,\n    pub fn initIp4(port: u16) !Address {\n        return undefined;\n    }\n    pub fn len(self: Address) u32 {\n        return 1;\n    }\n};\n",
+            ),
+            (
+                "src/lib.zig",
+                "const request = @import(\"request.zig\");\npub const Request = request.Request;\npub const Config = @import(\"config.zig\").Config;\npub const Address = @import(\"config.zig\").Address;\npub fn Server(comptime H: type) type {\n    return struct {\n        handler: H,\n        pub fn init(a: u8) void {}\n    };\n}\n",
+            ),
+            (
+                "src/bind.zig",
+                "pub const Interface = struct { a: u8 };\npub fn Bind(T: type) type {\n    return struct {\n        endpoint: *T,\n        const Bound = @This();\n        pub fn unwrap(interface: *Interface) *Bound {\n            return undefined;\n        }\n        pub fn on(interface: *Interface) !void {\n            var self: *Bound = Bound.unwrap(interface);\n            try self.handle(1);\n        }\n        pub fn handle(self: *Bound, r: u8) !void {}\n    };\n}\n",
+            ),
+        ],
+    )?;
+    for (body, expected) in [
+        ("_ = conn.state.parse();", &["parse src/request.zig:14"][..]),
+        ("_ = Request.State.init(1);", &["init src/request.zig:11"]),
+        (
+            "_ = lib.Request.State.init(1);",
+            &["init src/request.zig:11"],
+        ),
+        ("_ = r.path();", &["path src/request.zig:5"]),
+        ("_ = config.count();", &["count src/config.zig:3"]),
+        (
+            "const a = try lib.Address.initIp4(1); _ = a.len();",
+            &["initIp4 src/config.zig:9", "len src/config.zig:12?"],
+        ),
+    ] {
+        let source = format!(
+            "const lib = @import(\"lib.zig\");\nconst Config = lib.Config;\nconst Request = lib.Request;\nconst Conn = struct {{ state: Request.State }};\npub fn run(conn: *Conn, r: *Request, config: *const Config) !void {{\n    {body}\n}}\nconst Other = struct {{\n    const Config = struct {{ size: u8 }};\n}};\n"
+        );
+        write(&root, &[("src/use.zig", &source)])?;
+        let mut found: Vec<String> = targets(&root, "run")?
+            .into_iter()
+            .filter(|target| target.starts_with(|ch: char| ch.is_ascii_lowercase()))
+            .collect();
+        found.sort();
+        found.dedup();
+        assert_eq!(found, expected, "{body}");
+    }
+    assert_members(
+        &root,
+        "Bind.on",
+        &["unwrap src/bind.zig:6", "handle src/bind.zig:13"],
+        &[],
+    )?;
+    // `@This()` under any name inside of another type, of a struct without a name, and of a file.
+    write(
+        &root,
+        &[
+            (
+                "src/pools.zig",
+                "const Pool = struct {\n    const Owner = @This();\n    pub fn load(self: *Owner) void {}\n    pub const Item = struct {\n        pub fn load(self: *Item) void {}\n        pub fn run(owner: *Owner) void {\n            owner.load();\n        }\n        pub fn own(self: *Item) void {\n            self.load();\n        }\n    };\n    pub fn sort(self: *Owner) void {\n        run(struct {\n            const Ctx = @This();\n            pub fn load(c: Ctx) void {}\n            pub fn less(c: Ctx) void {\n                c.load();\n            }\n        });\n    }\n};\n",
+            ),
+            (
+                "src/space.zig",
+                "const Self = @This();\npub fn load() void {}\npub const Item = struct {\n    pub fn load(self: *Item) void {}\n    pub fn third() void {\n        Self.load();\n    }\n};\n",
+            ),
+        ],
+    )?;
+    assert_members(
+        &root,
+        "Item.run",
+        &["load src/pools.zig:3"],
+        &["load src/pools.zig:5"],
+    )?;
+    assert_members(
+        &root,
+        "Item.own",
+        &["load src/pools.zig:5"],
+        &["load src/pools.zig:3"],
+    )?;
+    assert_members(
+        &root,
+        "less",
+        &[],
+        &["load src/pools.zig:3", "load src/pools.zig:5"],
+    )?;
+    assert_members(
+        &root,
+        "third",
+        &["load src/space.zig:2"],
+        &["load src/space.zig:4"],
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 /// The root file of a module in `build.zig` decides what an import of its name reaches.
 #[test]
 fn a_remapped_zig_module_reaches_its_new_root() -> TestResult {
@@ -4064,6 +4863,174 @@ fn beam_calls_reach_the_function_with_their_arguments() -> TestResult {
     }
     assert_eq!(run("all")?, ["pay src/bank.erl:3", "pay src/bank.erl:4"]);
     assert_eq!(run("both")?, ["pay src/bank.erl:4"]);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Elixir: functions that `use` writes into a module, several modules of one alias and delegates.
+#[test]
+fn elixir_modules_offer_what_they_use_and_delegate() -> TestResult {
+    let root = support::exclusive_dir("receiver-elixir-use")?;
+    write(
+        &root,
+        &[
+            (
+                "lib/repo.ex",
+                "defmodule Shop.Repo do\n  defmacro __using__(opts) do\n    quote do\n      use Shop.Base\n\n      def insert(row, opts \\\\ []) do\n        {row, opts}\n      end\n    end\n  end\nend\ndefmodule Shop.Base do\n  defmacro __using__(_) do\n    quote do\n      def stop(row), do: row\n    end\n  end\nend\ndefmodule Shop.Other do\n  defmacro __using__(_) do\n    quote do\n      def insert(row), do: row\n      def drop(row), do: row\n    end\n  end\nend\n",
+            ),
+            (
+                "lib/own.ex",
+                "defmodule Shop.Own do\n  use Shop.Repo\n  def keep(row), do: row\nend\ndefmodule Shop.Kinds.Row do\n  def load(row), do: row\nend\ndefmodule Shop.Kinds.Cell do\n  def load(row), do: row\nend\n",
+            ),
+        ],
+    )?;
+    let (row, cell) = ("load lib/own.ex:6", "load lib/own.ex:9");
+    for (head, call, expected) in [
+        (
+            "alias Shop.Own",
+            "Own.insert(1)",
+            &["insert lib/repo.ex:6"][..],
+        ),
+        ("alias Shop.Own", "Own.stop(1)", &["stop lib/repo.ex:15"]),
+        ("alias Shop.Own", "Own.keep(1)", &["keep lib/own.ex:3"]),
+        // `Shop.Own` does not use `Shop.Other`.
+        ("alias Shop.Own", "Own.drop(1)", &[]),
+        ("alias Shop.Kinds.{Row, Cell}", "Cell.load(1)", &[cell]),
+        (
+            "alias Shop.Kinds.{\n    # the first\n    Row,\n    Cell\n  }",
+            "Row.load(1)",
+            &[row],
+        ),
+        ("@moduledoc \"alias Shop.Kinds.{Row}\"", "Row.load(1)", &[]),
+    ] {
+        let source = format!(
+            "defmodule Shop.Use do\n  {head}\n  def run(row) do\n    {call}\n  end\n  defdelegate fetch(row), to: Shop.Kinds.Row, as: :load\nend\n"
+        );
+        write(&root, &[("lib/use.ex", &source)])?;
+        let found: Vec<String> = targets(&root, "Shop.Use.run")?
+            .into_iter()
+            .filter(|target| target.starts_with(|ch: char| ch.is_ascii_lowercase()))
+            .collect();
+        assert_eq!(found, expected, "{head}: {call}");
+    }
+    assert_members(&root, "Shop.Use.fetch", &[row], &[cell])?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Elixir: `use` in a macro brings its functions along, `use` behind the macro does not. Only the
+/// ends of the macro move, the file that calls stays as it is.
+#[test]
+fn elixir_uses_of_a_macro_stay_up_to_date() -> TestResult {
+    let root = support::exclusive_dir("receiver-elixir-use-update")?;
+    write(
+        &root,
+        &[
+            (
+                "lib/base.ex",
+                "defmodule Shop.Base do\n  defmacro __using__(_) do\n    quote do\n      def basic(row), do: row\n    end\n  end\nend\n",
+            ),
+            (
+                "lib/repo.ex",
+                "defmodule Shop.Repo do\n  use Shop.Store\nend\n",
+            ),
+            (
+                "lib/user.ex",
+                "defmodule Shop.User do\n  def go(row), do: Shop.Repo.basic(row)\nend\n",
+            ),
+        ],
+    )?;
+    let head = "defmodule Shop.Store do\n  defmacro __using__(_) do\n    quote do\n      :ok\n";
+    let inside = format!("{head}\n      use Shop.Base\n    end\n  end\nend\n");
+    let behind = format!("{head}    end end end\nuse Shop.Base\n");
+    let brought = "basic lib/base.ex:4";
+    for (store, expected) in [
+        (&inside, &[brought][..]),
+        (&behind, &[]),
+        (&inside, &[brought]),
+    ] {
+        write(&root, &[("lib/store.ex", store)])?;
+        let found: Vec<String> = targets(&root, "Shop.User.go")?
+            .into_iter()
+            .filter(|target| target.starts_with("basic"))
+            .collect();
+        assert_eq!(found, expected, "{store}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Elixir and Erlang: an escaped backslash in a long head is a character and no default.
+#[test]
+fn long_beam_heads_keep_backslash_characters_apart_from_defaults() -> TestResult {
+    let root = support::exclusive_dir("receiver-beam-backslash")?;
+    let long = "a_name_that_makes_the_head_of_this_function_longer_than_the_part_that_is_kept";
+    let elixir = format!(
+        "defmodule Shop.Text do\n  def escape(<<?\\\\, ?,, rest::bits>>, %{{{long}: first}}, \"\\\\, (\", {long}, five), do: {{rest, first, five}}\n  def escape(a, b, c, d), do: {{a, b, c, d}}\n  def fill(%{{{long}: first}}, {long}_too, opts \\\\ [mark: ?\\\\]), do: {{first, opts}}\n  def fill(a), do: a\n  def four(a), do: escape(a, 1, 2, 3)\n  def five(a), do: escape(a, 1, 2, 3, 4)\n  def two(a), do: fill(a, 1)\nend\n"
+    );
+    let erlang = format!(
+        "-module(text).\n-export([one/1, both/1]).\nquote([$\\\\ | Rest], #{{{long} := First}}, $\\\\, {{$\", {long}}}) -> {{Rest, First}}.\nquote(A, B, C) -> {{A, B, C}}.\none(A) -> quote(A, 1, 2).\nboth(A) -> quote(A, 1, 2, 3).\n"
+    );
+    write(
+        &root,
+        &[("lib/text.ex", &elixir), ("src/text.erl", &erlang)],
+    )?;
+    for (caller, right, wrong) in [
+        ("four", "escape lib/text.ex:3", "escape lib/text.ex:2"),
+        ("five", "escape lib/text.ex:2", "escape lib/text.ex:3"),
+        ("two", "fill lib/text.ex:4", "fill lib/text.ex:5"),
+        ("one", "quote src/text.erl:4", "quote src/text.erl:3"),
+        ("both", "quote src/text.erl:3", "quote src/text.erl:4"),
+    ] {
+        assert_members(&root, caller, &[right], &[wrong])?;
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Erlang and Elixir: a head too long to keep still tells how many arguments it takes.
+#[test]
+fn long_beam_heads_keep_their_number_of_arguments() -> TestResult {
+    let root = support::exclusive_dir("receiver-beam-long")?;
+    let fields = (0..12)
+        .map(|index| format!("field_number_{index} := F{index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let keys = (0..12)
+        .map(|index| format!("field_number_{index}: f{index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let erlang = format!(
+        "-module(bank).\n-export([one/1, two/1]).\npay(#{{{fields}}}) -> ok.\npay(State = #{{{fields}}}, Id) -> {{State, Id}}.\none(R) -> pay(R).\ntwo(R) -> pay(R, 1).\n"
+    );
+    let elixir = format!(
+        "defmodule Shop.Long do\n  def save(%{{{keys}}} = row, opts \\\\ [a: 1, b: 2]), do: {{row, opts}}\n  def save(a, b, c), do: {{a, b, c}}\n  def first(x), do: save(x)\n  def second(x), do: save(x, 1)\n  def third(x), do: save(x, 1, 2)\nend\n"
+    );
+    write(
+        &root,
+        &[("src/bank.erl", &erlang), ("lib/long.ex", &elixir)],
+    )?;
+    for (caller, right, wrong) in [
+        ("one", "pay src/bank.erl:3", "pay src/bank.erl:4"),
+        ("two", "pay src/bank.erl:4", "pay src/bank.erl:3"),
+        (
+            "Shop.Long.first",
+            "save lib/long.ex:2",
+            "save lib/long.ex:3",
+        ),
+        (
+            "Shop.Long.second",
+            "save lib/long.ex:2",
+            "save lib/long.ex:3",
+        ),
+        (
+            "Shop.Long.third",
+            "save lib/long.ex:3",
+            "save lib/long.ex:2",
+        ),
+    ] {
+        assert_members(&root, caller, &[right], &[wrong])?;
+    }
     fs::remove_dir_all(root)?;
     Ok(())
 }
@@ -4160,6 +5127,570 @@ fn ruby_values_reach_their_methods() -> TestResult {
     Ok(())
 }
 
+/// Ruby: a name alone means the own object, the one of its block, or a class below.
+#[test]
+fn ruby_names_alone_reach_their_object() -> TestResult {
+    let root = support::exclusive_dir("receiver-ruby-names")?;
+    write(
+        &root,
+        &[
+            (
+                "lib/shop.rb",
+                "module Shop
+  class Builder
+    def initialize(&block)
+      instance_eval(&block)
+    end
+    def use(a); end
+  end
+  class Other
+    def use(a); end
+    def stamp(a); end
+  end
+  module Dsl
+    def halt!(code)
+      ready?(code)
+    end
+  end
+  class Api
+    extend Dsl
+    def self.ready?(a); end
+  end
+  class Base
+    def check_all
+      check!(1)
+      step
+      @rows ||= rows_of
+      total = 1
+      [total]
+    end
+    def check!(a); end
+    def step; end
+    def rows_of; end
+    def total; end
+  end
+  class Child < Base
+    def check!(a); end
+  end
+end
+",
+            ),
+            (
+                "lib/label.rb",
+                "class Label\n  def label(a); end\nend\nclass Tag\n  attr_reader :label\nend\n",
+            ),
+            (
+                "bench/client.rb",
+                "class Client\n  def fetch_page(a); end\nend\n",
+            ),
+            (
+                "spec/api/one_spec.rb",
+                "describe 'one' do
+  def build(a); end
+  def first_one
+    build(1)
+  end
+  def self.serve(a); end
+end
+describe 'two' do
+  def build(a); end
+  def second_one
+    build(2)
+  end
+end
+",
+            ),
+            (
+                "lib/use.rb",
+                "def in_builder
+  Shop::Builder.new do
+    use 1
+  end
+end
+def in_class
+  Class.new(Shop::Api) do
+    halt! 1
+  end
+end
+def in_route
+  get '/' do
+    halt! 1
+    fetch_page 1
+    label 1
+  end
+end
+def in_loop
+  api.serve(1)
+  rows.each do |row|
+    stamp(row)
+  end
+end
+",
+            ),
+        ],
+    )?;
+    let show = |name: &str| targets(&root, name);
+    assert_members(
+        &root,
+        "in_builder",
+        &["use lib/shop.rb:6?"],
+        &["use lib/shop.rb:9"],
+    )?;
+    assert_members(&root, "in_class", &["halt! lib/shop.rb:13?"], &[])?;
+    assert_members(
+        &root,
+        "in_route",
+        &["halt! lib/shop.rb:13?"],
+        &["fetch_page", "label"],
+    )?;
+    assert_members(&root, "in_loop", &[], &["stamp", "serve"])?;
+    assert_eq!(show("first_one")?, ["build spec/api/one_spec.rb:2"]);
+    assert_eq!(show("second_one")?, ["build spec/api/one_spec.rb:9"]);
+    assert_eq!(show("halt!")?, ["ready? lib/shop.rb:19?"]);
+    let all = show("check_all")?;
+    for expected in [
+        "check! lib/shop.rb:29?",
+        "check! lib/shop.rb:35?",
+        "step lib/shop.rb:30",
+        "rows_of lib/shop.rb:31",
+    ] {
+        assert!(
+            all.iter().any(|line| line == expected),
+            "{expected}: {all:?}"
+        );
+    }
+    assert!(
+        !all.iter().any(|line| line.starts_with("total ")),
+        "{all:?}"
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Ruby: a list of names that the source spells out declares one method for each.
+#[test]
+fn ruby_lists_of_names_declare_methods() -> TestResult {
+    let root = support::exclusive_dir("receiver-ruby-made")?;
+    write(
+        &root,
+        &[(
+            "lib/shop.rb",
+            "class Shop
+  VERBS = %i[fetch store].freeze
+  %i[before after].each do |name|
+    define_method name do |&block|
+      block
+    end
+  end
+  VERBS.each { |verb| define_method(\"#{verb}_row\") { verb } }
+  { needed: true, wanted: false }.each do |name, value|
+    define_method(name) { value }
+  end
+  def self.setting(*keys)
+    keys.each do |key|
+      define_method(key) { key }
+      define_method(:\"#{key}=\") { |value| value }
+    end
+  end
+  setting :color,
+          :size_of
+  OTHER.each { |verb| define_method(verb.downcase) { verb } }
+  def run
+    before(1)
+    fetch_row(1)
+    needed(1)
+    color
+    self.size_of = 1
+    value(1)
+    verb(1)
+    fetch(1)
+  end
+end
+",
+        )],
+    )?;
+    assert_members(
+        &root,
+        "run",
+        &[
+            "before lib/shop.rb:4",
+            "fetch_row lib/shop.rb:8",
+            "needed lib/shop.rb:10",
+            "color lib/shop.rb:14",
+            "size_of= lib/shop.rb:15",
+        ],
+        &["value ", "verb ", "fetch "],
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// RSpec: `described_class`, `subject` and `let` tell the class of a receiver, each in its group.
+#[test]
+fn rspec_groups_type_their_subjects() -> TestResult {
+    let root = support::exclusive_dir("receiver-rspec")?;
+    write(
+        &root,
+        &[
+            (
+                "lib/shop.rb",
+                "module Shop
+  class Row
+    def self.open(a); end
+    def sell(a); end
+  end
+  class Other
+    def self.open(a); end
+    def sell(a); end
+  end
+  module Dsl
+    def halt!(a); end
+  end
+  module Rows
+    def sell(a); end
+  end
+end
+",
+            ),
+            (
+                "spec/shop_spec.rb",
+                "describe Shop::Row do
+  def opens
+    described_class.open(1)
+  end
+  context 'one' do
+    def first_sale
+      item.sell(1)
+    end
+    let(:item) do
+      described_class.new
+    end
+  end
+  context 'two' do
+    let(:item) { Class.new(Shop::Other).new }
+    def second_sale
+      item.sell(1)
+    end
+  end
+  context 'three' do
+    subject { mixed }
+    let(:mixed) do
+      Class.new do
+        extend Shop::Dsl
+        extend Shop::Rows
+      end
+    end
+    def third_sale
+      subject.halt!(1)
+      subject.sell(1)
+    end
+  end
+end
+",
+            ),
+            (
+                "spec/plain_spec.rb",
+                "describe Shop::Row do
+  def plain_sale
+    subject.sell(1)
+  end
+end
+",
+            ),
+        ],
+    )?;
+    let show = |name: &str| targets(&root, name);
+    assert_members(
+        &root,
+        "opens",
+        &["open lib/shop.rb:3"],
+        &["open lib/shop.rb:7"],
+    )?;
+    assert_members(
+        &root,
+        "first_sale",
+        &["sell lib/shop.rb:4?"],
+        &["sell lib/shop.rb:8"],
+    )?;
+    assert_members(
+        &root,
+        "plain_sale",
+        &["sell lib/shop.rb:4?"],
+        &["sell lib/shop.rb:8"],
+    )?;
+    let third = show("third_sale")?;
+    assert!(
+        third.iter().any(|line| line == "halt! lib/shop.rb:11?"),
+        "{third:?}"
+    );
+    assert!(
+        third.iter().any(|line| line == "sell lib/shop.rb:14?"),
+        "{third:?}"
+    );
+    assert_members(
+        &root,
+        "second_sale",
+        &["sell lib/shop.rb:8?"],
+        &["sell lib/shop.rb:4"],
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Ruby: a module means its own object, a constant names an owner, a block its own parameter.
+#[test]
+fn ruby_owners_and_parameters_stay_apart() -> TestResult {
+    let root = support::exclusive_dir("receiver-ruby-owners")?;
+    write(
+        &root,
+        &[
+            (
+                "lib/request.rb",
+                "module Shop
+  class Request
+    module Env
+      def set_header(name, value); end
+    end
+    module Helpers
+      def session
+        fetch(1) do |key|
+          set_header 'a', key
+        end
+      end
+      def own_session
+        self.set_header('a', 1)
+      end
+    end
+    include Env
+    include Helpers
+  end
+  class Response
+    def set_header(name, value); end
+  end
+  class Row
+    def go; end
+    def run; end
+  end
+  class Other
+    def go; end
+    def run; end
+  end
+  class Api
+    def self.name_it(a); end
+  end
+  module Dsl
+    def halt!(a); end
+  end
+  class Endpoint
+    include Dsl
+    def halts; end
+  end
+  class Proxy
+    def self.method_missing(name, ...); end
+  end
+  class Deep
+    def hand_over(a, b); end
+    def label(a); end
+  end
+end
+",
+            ),
+            ("test/yaml_fix.rb", "def YAML.load_row(a)\n  a\nend\n"),
+            (
+                "test/spec_yaml.rb",
+                "require_relative 'yaml_fix'
+def loads_rows
+  YAML.load_row(1)
+end
+def loads_nothing
+  load_row(1)
+  unknown.load_row(1)
+end
+",
+            ),
+            (
+                "test/spec_dsl.rb",
+                "describe Shop::Dsl do
+  let(:shared) do
+    Module.new do
+      extend Shop::Api::Dsl
+      halt! 1
+    end
+  end
+  let(:mixed) { Class.new { extend Shop::Dsl } }
+  def mixed_calls
+    mixed.halts
+    Shop::Api.halt!(1)
+  end
+  let(:proxy) { Shop::Proxy }
+  let(:api) { Shop::Api }
+  def handed
+    proxy.hand_over(1, 2)
+    proxy.label
+    api.hand_over(1, 2)
+  end
+end
+",
+            ),
+            (
+                "lib/use.rb",
+                "def two_blocks
+  Shop::Row.new.tap { |x| x.go }; Shop::Other.new.tap { |x| x.run }
+end
+def one_line
+  a = Shop::Row.new; a.go; a = Shop::Other.new; a.run
+end
+def hidden
+  row = Shop::Row.new
+  others.each { |row| row.go }
+  row.run
+end
+",
+            ),
+        ],
+    )?;
+    let show = |name: &str| targets(&root, name);
+    assert_members(
+        &root,
+        "session",
+        &["set_header lib/request.rb:4?"],
+        &["set_header lib/request.rb:20"],
+    )?;
+    assert_members(
+        &root,
+        "own_session",
+        &["set_header lib/request.rb:4?"],
+        &["set_header lib/request.rb:20"],
+    )?;
+    assert_eq!(show("loads_rows")?, ["load_row test/yaml_fix.rb:1?"]);
+    assert_members(&root, "loads_nothing", &[], &["load_row"])?;
+    assert_members(&root, "mixed_calls", &[], &["halts", "halt!"])?;
+    assert_eq!(show("handed")?, ["hand_over lib/request.rb:44?"]);
+    for (caller, right, wrong) in [
+        (
+            "two_blocks",
+            ["go lib/request.rb:23", "run lib/request.rb:28"],
+            ["go lib/request.rb:27", "run lib/request.rb:24"],
+        ),
+        (
+            "one_line",
+            ["go lib/request.rb:23", "run lib/request.rb:28"],
+            ["go lib/request.rb:27", "run lib/request.rb:24"],
+        ),
+        (
+            "hidden",
+            ["run lib/request.rb:24", "run lib/request.rb:24"],
+            ["go lib/request.rb", "run lib/request.rb:28"],
+        ),
+    ] {
+        assert_members(&root, caller, &right, &wrong)?;
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Ruby: a base class of very many classes is no search for each of its calls.
+#[test]
+fn ruby_calls_below_a_large_base_class_stay_cheap() -> TestResult {
+    let root = support::exclusive_dir("receiver-ruby-large-base")?;
+    let source = |classes: usize| {
+        let calls: String = (0..300)
+            .map(|call| format!("  def call_{call}\n    ready_now(1)\n  end\n"))
+            .collect();
+        let below: String = (0..classes)
+            .map(|class| format!("class Row{class} < Base\n  def other_{class}; end\nend\n"))
+            .collect();
+        format!("class Base\n{calls}end\n{below}class Ready < Base\n  def ready_now(a); end\nend\n")
+    };
+    write(&root, &[("lib/few.rb", &source(20))])?;
+    assert_eq!(targets(&root, "call_7")?, ["ready_now lib/few.rb:964?"]);
+    write(&root, &[("lib/few.rb", &source(6_000))])?;
+    let started = std::time::Instant::now();
+    assert_eq!(targets(&root, "call_7")?, [""; 0]);
+    let elapsed = started.elapsed();
+    assert!(elapsed.as_secs() < 20, "{elapsed:?}");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Ruby: every folder of the project can hold its classes; a script needs a `require`.
+#[test]
+fn ruby_calls_reach_classes_outside_of_lib() -> TestResult {
+    let root = support::exclusive_dir("receiver-ruby-folders")?;
+    write(
+        &root,
+        &[
+            (
+                "src/row.rb",
+                "class Row\n  def sell_everything(a); end\nend\n",
+            ),
+            (
+                "bin/run.rb",
+                "class Runner\n  def start_running(a); end\nend\ndef from_bin(row)\n  row.sell_everything(1)\nend\n",
+            ),
+            (
+                "test/row_test.rb",
+                "require_relative '../src/row'\ndef from_test(row)\n  row.sell_everything(1)\n  row.start_running(1)\nend\n",
+            ),
+            (
+                "test/run_test.rb",
+                "require_relative '../bin/run'\ndef from_required(row)\n  row.start_running(1)\nend\n",
+            ),
+        ],
+    )?;
+    assert_eq!(
+        targets(&root, "from_bin")?,
+        ["sell_everything src/row.rb:2?"]
+    );
+    assert_eq!(
+        targets(&root, "from_test")?,
+        ["sell_everything src/row.rb:2?"]
+    );
+    assert_eq!(
+        targets(&root, "from_required")?,
+        ["start_running bin/run.rb:2?"]
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Ruby: what a method yields, or gives back through a local, counts for the callers of an
+/// existing index as well.
+#[test]
+fn ruby_values_of_other_files_stay_up_to_date() -> TestResult {
+    let root = support::exclusive_dir("receiver-ruby-update")?;
+    write(
+        &root,
+        &[
+            (
+                "lib/rows.rb",
+                "class Row\n  def self.load(a) = Row.new(a)\n  def sell; end\nend\nclass Cell\n  def self.load(a) = Cell.new(a)\n  def sell; end\nend\n",
+            ),
+            (
+                "lib/use.rb",
+                "def yields_one\n  Maker.new.build do |made|\n    made.sell\n  end\nend\ndef gives_one\n  Maker.new.pick.sell\nend\n",
+            ),
+        ],
+    )?;
+    for (class, line) in [("Row", 3), ("Cell", 7), ("Row", 3)] {
+        let maker = format!(
+            "class Maker\n  def build\n    yield {class}.new(1)\n  end\n  def pick\n    row = {class}.load(1)\n    row\n  end\nend\n"
+        );
+        write(&root, &[("lib/maker.rb", &maker)])?;
+        let expected = format!("sell lib/rows.rb:{line}");
+        for caller in ["yields_one", "gives_one"] {
+            let found: Vec<String> = targets(&root, caller)?
+                .into_iter()
+                .filter(|target| target.starts_with("sell "))
+                .map(|target| target.trim_end_matches('?').to_owned())
+                .collect();
+            assert_eq!(found, [expected.as_str()], "{caller} {class}");
+        }
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 /// PHP: documented types, elements of a collection, results of calls and tests type a receiver.
 #[test]
 fn php_values_reach_their_methods() -> TestResult {
@@ -4244,6 +5775,347 @@ fn php_values_reach_their_methods() -> TestResult {
     Ok(())
 }
 
+/// PHP: a check or a documented parameter names the class of a value, as far as it holds.
+#[test]
+fn php_checks_name_the_class_of_a_value() -> TestResult {
+    let root = support::exclusive_dir("receiver-php-checks")?;
+    write(
+        &root,
+        &[(
+            "src/Nodes.php",
+            "<?php\nnamespace Shop;\nabstract class Node {\n    public function up(): ?Node { return null; }\n}\nclass Row extends Node {\n    public function sell(): int { return 1; }\n}\nclass Cell extends Node {\n    public function sell(): int { return 2; }\n}\n",
+        )],
+    )?;
+    let row = "sell src/Nodes.php:7";
+    let cell = "sell src/Nodes.php:10";
+    let up = "up src/Nodes.php:4";
+    for (body, expected) in [
+        ("$told->sell();", &[row][..]),
+        ("$vague->up();", &[up]),
+        (
+            "$this->assertInstanceOf(Row::class, $node);\n$node->sell();",
+            &[row],
+        ),
+        ("\\assert($node instanceof Row);\n$node->sell();", &[row]),
+        (
+            "if (! ($up = $node->up()) instanceof Row) {\nreturn;\n}\n$up->sell();",
+            &[row, up],
+        ),
+        (
+            "if (($up = $node->up()) instanceof Row) {\n$up->sell();\n}",
+            &[row, up],
+        ),
+        (
+            "if (! $node instanceof Row || $node->sell() > 1) {\nreturn;\n}",
+            &[row],
+        ),
+        ("return $node instanceof Row && $node->sell() > 1;", &[row]),
+        ("return $node instanceof Row\n? $node->sell() : 0;", &[row]),
+        (
+            "if ($this->held instanceof Row) {\n$this->held->sell();\n}",
+            &[row],
+        ),
+        (
+            "if ($node instanceof Row || $node instanceof Cell) {\n$node->sell();\n}",
+            &[cell, row],
+        ),
+        // A class outside of the project hides nothing.
+        (
+            "if ($row instanceof \\Countable) {\n$row->sell();\n}",
+            &[row],
+        ),
+        // Nothing is known here.
+        (
+            "if ($node instanceof Row || $any) {\n$node->sell();\n}",
+            &[],
+        ),
+        (
+            "if (! $node instanceof Row && $any) {\nreturn;\n}\n$node->sell();",
+            &[],
+        ),
+        (
+            "if ($any) {\n\\assert($node instanceof Row);\n}\n$node->sell();",
+            &[],
+        ),
+        (
+            "if (! $any instanceof Row) {\n$any = 1;\n}\n$any->sell();",
+            &[],
+        ),
+        // A field holds what it held until a call may change it.
+        (
+            "if ($this->held instanceof Row) {\nchange($this->held->sell(), $this);\n}",
+            &[row],
+        ),
+        (
+            "$this->assertInstanceOf(Row::class, $this->held);\n$this->assertSame(1, 1);\n$this->held->sell();",
+            &[row],
+        ),
+        (
+            "if ($this->held instanceof Row) {\n$this->change();\n$this->held->sell();\n}",
+            &[],
+        ),
+        (
+            "if ($this->held instanceof Row) {\nchange($this);\n$this->held->sell();\n}",
+            &[],
+        ),
+        (
+            "if ($this->held instanceof Row) {\nparent::change();\n$this->held->sell();\n}",
+            &[],
+        ),
+        (
+            "if ($this->held instanceof Row) {\nreturn fn () => $this->held->sell();\n}",
+            &[],
+        ),
+        // The second round of a loop.
+        (
+            "\\assert($this->held instanceof Row);\nwhile ($any) {\n$this->held->sell();\n$this->change();\n}",
+            &[],
+        ),
+        (
+            "\\assert($any instanceof Row);\nwhile ($row) {\n$any->sell();\n$any = $any[0];\n}",
+            &[],
+        ),
+        (
+            "\\assert($any instanceof Row);\n$any = $any[0];\n$any->sell();",
+            &[],
+        ),
+        // The class of `instanceof` stands in a property.
+        ("if ($any instanceof self::$kind) {\n$any->sell();\n}", &[]),
+        // A comparison with `true` or `false` turns a check around, any other tells nothing.
+        (
+            "if ($any instanceof Row === true) {\n$any->sell();\n}",
+            &[row],
+        ),
+        (
+            "if (false === ($any instanceof Row)) {\nreturn;\n}\n$any->sell();",
+            &[row],
+        ),
+        (
+            "if (true !== $any instanceof Row) {\nreturn;\n}\n$any->sell();",
+            &[row],
+        ),
+        (
+            "if (! ($any instanceof Row == FALSE)) {\n$any->sell();\n}",
+            &[row],
+        ),
+        (
+            "if ($any instanceof Row === false) {\n$any->sell();\n}",
+            &[],
+        ),
+        (
+            "if (false === ($any instanceof Row)) {\n$any->sell();\n}",
+            &[],
+        ),
+        ("if (true !== $any instanceof Row) {\n$any->sell();\n}", &[]),
+        (
+            "if ($any instanceof Row === $row->is()) {\n$any->sell();\n}",
+            &[],
+        ),
+        (
+            "if ($row->is() != $any instanceof Row) {\nreturn;\n}\n$any->sell();",
+            &[],
+        ),
+        ("return ! $any instanceof Row xor $any->sell();", &[]),
+        (
+            "if (! $any instanceof Row || $any instanceof Cell) {\nreturn;\n}\n$any->sell();",
+            &[row],
+        ),
+    ] {
+        let source = format!(
+            "<?php\nnamespace Shop;\nclass Page {{\n    private Node $held;\n    /**\n     * @param Row $told\n     * @param TNode $vague\n     */\n    public function run(Node $node, Node $told, Node $vague, Row $row, $any) {{\n{body}\n    }}\n}}\n"
+        );
+        write(&root, &[("src/Page.php", &source)])?;
+        let mut found: Vec<String> = targets(&root, "run")?
+            .into_iter()
+            .map(|target| target.trim_end_matches('?').to_owned())
+            .filter(|target| target.starts_with(|ch: char| ch.is_ascii_lowercase()))
+            .collect();
+        found.sort();
+        found.dedup();
+        assert_eq!(found, expected, "{body}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// PHP: a name keeps its class until it gets a new value, and only in its own function.
+#[test]
+fn php_names_keep_their_class_in_their_function() -> TestResult {
+    let root = support::exclusive_dir("receiver-php-names")?;
+    write(
+        &root,
+        &[(
+            "src/Rows.php",
+            "<?php\nnamespace Shop;\nclass Row { public function show(): int { return 1; } }\nclass Cell { public function show(): int { return 2; } }\n",
+        )],
+    )?;
+    let row = "show src/Rows.php:3";
+    let cell = "show src/Rows.php:4";
+    let checked = "\\assert($a instanceof Row);\n";
+    for (body, expected) in [
+        // New values nobody states, for a check and for a typed parameter.
+        (
+            "[$a, $typed] = pair();\n$a->show();\n$typed->show();",
+            &[][..],
+        ),
+        ("list($b, $a) = pair();\n$a->show();", &[]),
+        (
+            "['x' => $a, 'y' => [$typed]] = pair();\n$a->show();\n$typed->show();",
+            &[],
+        ),
+        ("foreach ($rows as [$a, $b]) {\n$a->show();\n}", &[]),
+        (
+            "foreach ($rows as $b => ['x' => $a]) {\n$a->show();\n}",
+            &[],
+        ),
+        ("foreach ($rows as $typed) {\n$typed->show();\n}", &[]),
+        ("global $b, $a;\n$a->show();", &[]),
+        (
+            "static $a = null, $typed;\n$a->show();\n$typed->show();",
+            &[],
+        ),
+        ("$b = [1, &$a];\nchange($b);\n$a->show();", &[]),
+        ("unset($b, $a);\n$a->show();", &[]),
+        (
+            "try {\nchange();\n} catch (\\A | \\B $a) {\n$a->show();\n}",
+            &[],
+        ),
+        ("$typed = $rows[0];\n$typed->show();", &[]),
+        // An index, a key and the other side are read.
+        ("[$rows[$a]] = pair();\n$a->show();", &[row]),
+        ("[$a => $b] = pair();\n$a->show();", &[row]),
+        ("$b = [$a];\n$a->show();", &[row]),
+        ("$rows[0] = $typed;\n$typed->show();", &[row]),
+        (
+            "/** @var Cell $typed */\nforeach ($rows as $typed) {\n$typed->show();\n}",
+            &[cell],
+        ),
+        // Inner functions have their own names.
+        (
+            "return array_map(function ($a) {\nreturn $a->show();\n}, $rows);",
+            &[],
+        ),
+        (
+            "return array_map(function ($typed) {\nreturn $typed->show();\n}, $rows);",
+            &[],
+        ),
+        ("return array_map(fn ($a) => $a->show(), $rows);", &[]),
+        ("return function () {\nreturn $a->show();\n};", &[]),
+        (
+            "return new class {\npublic function go($a) {\nreturn $a->show();\n}\n};",
+            &[],
+        ),
+        (
+            "return array_map(function (Cell $a) {\nreturn $a->show();\n}, $rows);",
+            &[cell],
+        ),
+        (
+            "return function () use ($b, $a) {\nreturn $a->show();\n};",
+            &[row],
+        ),
+        ("return fn ($b) => $a->show();", &[row]),
+        // What an inner function binds ends with it.
+        (
+            "array_map(function (Row $b) {\nreturn 1;\n}, $rows);\n$b->show();",
+            &[],
+        ),
+        (
+            "array_map(function () {\n$b = new Row();\nreturn 1;\n}, $rows);\n$b->show();",
+            &[],
+        ),
+        (
+            "array_map(function (Cell $a) {\nreturn 1;\n}, $rows);\n$typed->show();",
+            &[row],
+        ),
+        // A static property is no local name.
+        ("self::$b = new Row();\n$b->show();", &[]),
+        ("$b = new self::$kinds[1](2);\n$b->show();", &[]),
+    ] {
+        let source = format!(
+            "<?php\nnamespace Shop;\nclass Page {{\n    public static $b;\n    public static array $kinds = [];\n    public function run($a, Row $typed, $b, $rows, Row $default = null) {{\n{checked}{body}\n    }}\n}}\n"
+        );
+        write(&root, &[("src/Page.php", &source)])?;
+        let mut found: Vec<String> = targets(&root, "run")?
+            .into_iter()
+            .map(|target| target.trim_end_matches('?').to_owned())
+            .filter(|target| target.starts_with("show"))
+            .collect();
+        found.sort();
+        found.dedup();
+        assert_eq!(found, expected, "{body}");
+    }
+    // A function sees no name of the file, a default of a parameter keeps its type.
+    write(
+        &root,
+        &[
+            (
+                "src/Page.php",
+                "<?php\nnamespace Shop;\n$top = new Row();\nfunction uses_top($top) {\n    return $top->show();\n}\nfunction optional(?Row $row = null) {\n    return $row->show();\n}\n",
+            ),
+            (
+                "src/Made.php",
+                "<?php\nnamespace Shop;\nclass Made {\n    public static array $kinds = [];\n    public static string $model = '';\n    public function kinds() { return new self::$kinds[1](2); }\n    public function model() { return new static::$model(1); }\n}\n",
+            ),
+        ],
+    )?;
+    assert_members(&root, "uses_top", &[], &["show"])?;
+    assert_members(&root, "optional", &[row], &["?"])?;
+    assert_members(&root, "Made.kinds", &[], &["Made"])?;
+    assert_members(&root, "Made.model", &[], &["Made"])?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// PHP: objects of the own class, `self` of a trait, exceptions of the project and long chains.
+#[test]
+fn php_objects_of_the_own_class_and_chains_are_followed() -> TestResult {
+    let root = support::exclusive_dir("receiver-php-own")?;
+    write(
+        &root,
+        &[
+            (
+                "src/BadValue.php",
+                "<?php\nnamespace Shop\\Exception;\nclass InvalidArgumentException extends \\InvalidArgumentException {}\n",
+            ),
+            (
+                "src/Rows.php",
+                "<?php\nnamespace Shop;\nuse Shop\\Exception\\InvalidArgumentException;\ntrait Finds {\n    public static function find(int $a): self { return new self(); }\n}\nclass Store {\n    use Finds;\n    public function open(): int { return 1; }\n    public static function fresh(): static { return new static(); }\n}\nclass Shed {\n    use Finds;\n    public function open(): int { return 2; }\n}\nfinal class Row {\n    public static function make(): self { return new self(); }\n    public static function late(): self { return new static(); }\n    public function wrapped(): object {\n        return new class { public function copy(): self { return new self(); } };\n    }\n    public function other(): Cell { return new Cell(); }\n    public function sell(int $a): Row { return $this; }\n    public function fail(): void { throw new InvalidArgumentException('a'); }\n    public function plain(): void { throw new \\InvalidArgumentException('a'); }\n}\nclass Cell {\n    public function sell(int $a): int { return 1; }\n    public function other(): int { return 1; }\n}\n",
+            ),
+            (
+                "src/Page.php",
+                "<?php\nnamespace Shop;\nclass Page {\n    public function found(): void {\n        $store = Store::find(1);\n        $store->open();\n    }\n    public function chained(): void {\n        (new Row())->other()->sell(1);\n    }\n    public function fluent(Row $theRowWithALongName): void {\n        $theRowWithALongName\n            ->sell(1)\n            ->sell(2)\n            ->sell(3)\n            ->sell(4)\n            ->sell(5)\n            ->sell(6)\n            ->sell(7)\n            ->sell(8)\n            ->other();\n    }\n    public function asked(Row $row): void {\n        $row = $row->other() ? $row\n            ->sell(1) : null;\n    }\n}\n",
+            ),
+        ],
+    )?;
+    let bad = "InvalidArgumentException src/BadValue.php:3";
+    for (caller, expected, absent) in [
+        ("Row.make", "Row src/Rows.php:16", "?"),
+        ("Row.late", "Row src/Rows.php:16", "?"),
+        ("Store.fresh", "Store src/Rows.php:7?", "Shed"),
+        ("Row.fail", bad, "?"),
+        ("Page.found", "open src/Rows.php:9", "open src/Rows.php:14"),
+        (
+            "Page.chained",
+            "sell src/Rows.php:28",
+            "sell src/Rows.php:23",
+        ),
+        (
+            "Page.fluent",
+            "other src/Rows.php:22",
+            "other src/Rows.php:29",
+        ),
+        ("Page.asked", "sell src/Rows.php:23", "sell src/Rows.php:28"),
+    ] {
+        assert_members(&root, caller, &[expected], &[absent])?;
+    }
+    // A class without a name is not the class around it, a rooted name is none of the project.
+    assert_members(&root, "Row.wrapped", &[], &["Row src"])?;
+    assert_members(&root, "Row.plain", &[], &[bad])?;
+    assert_members(&root, "Finds.find", &[], &["Finds", "Store", "Shed"])?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 /// Kotlin, Scala and Groovy: the types and the names of the arguments choose one overload.
 #[test]
 fn arguments_choose_the_overload_in_other_jvm_languages() -> TestResult {
@@ -4276,9 +6148,11 @@ fn arguments_choose_the_overload_in_other_jvm_languages() -> TestResult {
         ("spec.tag(\"a\") { it }", &["tag src/Spec.kt:11"]),
         ("spec.tag(\"a\", listOf(\"b\"))", &["tag src/Spec.kt:10"]),
         ("spec.size(b = 1)", &["size src/Spec.kt:13"]),
+        // Both take an `Int`, so Kotlin prefers the one that needs no default value.
+        ("spec.size(unknown())", &["size src/Spec.kt:12"]),
         (
-            "spec.size(unknown())",
-            &["size src/Spec.kt:12?", "size src/Spec.kt:13?"],
+            "spec.tag(\"a\", unknown())",
+            &["tag src/Spec.kt:10?", "tag src/Spec.kt:11?"],
         ),
     ] {
         let source = format!("package shop\nfun run(spec: Spec) {{\n  {body}\n}}\n");
@@ -4374,6 +6248,284 @@ fn lua_function_values_reach_their_calls() -> TestResult {
     Ok(())
 }
 
+/// Lua: `T[name] = function(self) .. end` declares a method for every name that the file states,
+/// in a loop over a list or through a function that gets the list, and none for a computed text.
+#[test]
+fn lua_methods_with_listed_names_are_declared() -> TestResult {
+    let root = support::exclusive_dir("receiver-lua-listed-names")?;
+    write(
+        &root,
+        &[(
+            "shop.lua",
+            "local function class(properties)\n  local made = {}\n  for _, property in ipairs(properties) do\n    local name, check = property[1], property[2]\n    made[name] = function(self, value) return check(value) and self end\n  end\n  return made\nend\nlocal function checked(name, kind)\n  return {name, function(value) return type(value) == kind end}\nend\nlocal size = {\"size\", function() return true end}\nlocal Row = class({count = 2, checked(\"title\", \"string\"), size})\nlocal M = {}\nfor _, key in ipairs{\"year\", \"month\"} do\n  M[key] = function(self) return self end\nend\nfor _, key in ipairs(arg) do\n  M[key .. \"s\"] = function(self) return self end\nend\nfunction M.new() return setmetatable({}, Row) end\nreturn M\n",
+        )],
+    )?;
+    for (body, expected) in [
+        (
+            "shop.new():title(1):size(2)",
+            &["new shop.lua:21", "size shop.lua:5", "title shop.lua:5"][..],
+        ),
+        ("shop.year(1)", &["year shop.lua:16"]),
+        // The second text of a property, a key of the list and a joined text are no methods.
+        ("shop.new():string()", &["new shop.lua:21"]),
+        ("shop.new():count()", &["new shop.lua:21"]),
+        ("shop.new():years()", &["new shop.lua:21"]),
+        // A method is no global function.
+        ("title(1)", &[]),
+    ] {
+        let source = format!("local shop = require 'shop'\nfunction run()\n  {body}\nend\n");
+        write(&root, &[("use.lua", &source)])?;
+        let mut found: Vec<String> = targets(&root, "run")?
+            .into_iter()
+            .map(|target| target.trim_end_matches('?').to_owned())
+            .filter(|target| !target.ends_with(".lua:1"))
+            .collect();
+        found.sort();
+        found.dedup();
+        assert_eq!(found, expected, "{body}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Lua: a method call on an unknown value reaches the only method of that name; a plain function,
+/// a standard method, an object of another library and an ambiguous name are left alone.
+#[test]
+fn lua_unknown_receivers_reach_the_only_method() -> TestResult {
+    let root = support::exclusive_dir("receiver-lua-only-method")?;
+    write(
+        &root,
+        &[
+            (
+                "shop.lua",
+                "local M = {}\nlocal Row = {}\nfunction Row:sell(a) end\nfunction Row:keep() end\nfunction Row:find(a) end\nfunction Row:count() end\nfunction M.count(rows) end\nfunction M.total(rows) end\nfunction M.new() return setmetatable({}, Row) end\nfunction Row:next() return self end\nreturn M\n",
+            ),
+            (
+                "box.lua",
+                "local Box = {}\nfunction Box:keep() end\nreturn Box\n",
+            ),
+        ],
+    )?;
+    for (body, expected) in [
+        ("first:sell(1)", &["sell shop.lua:3"][..]),
+        ("first.rows[1]:sell(1)", &["sell shop.lua:3"]),
+        ("first:open('a'):sell(1)", &["sell shop.lua:3"]),
+        ("first:keep()", &[]),
+        ("first:find('a')", &[]),
+        ("first:total()", &[]),
+        ("first.sell(1)", &[]),
+        ("local row = lib.new()\n  row:sell(1)", &[]),
+        ("local row = lib.new()\n  row:open('a'):sell(1)", &[]),
+        (
+            "local row = shop.new()\n  row:next('a'):keep()",
+            &["keep shop.lua:4", "new shop.lua:9", "next shop.lua:10"],
+        ),
+        (
+            "shop.new():count()",
+            &["count shop.lua:6", "new shop.lua:9"],
+        ),
+    ] {
+        let source = format!(
+            "local shop = require 'shop'\nlocal lib = require 'lib'\nfunction run(first)\n  {body}\nend\n"
+        );
+        write(&root, &[("use.lua", &source)])?;
+        let mut found: Vec<String> = targets(&root, "run")?
+            .into_iter()
+            .map(|target| target.trim_end_matches('?').to_owned())
+            .filter(|target| !target.ends_with(".lua:1"))
+            .collect();
+        found.sort();
+        found.dedup();
+        assert_eq!(found, expected, "{body}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Lua: an object of a table of the file has the methods of that table, also `write` and `read`;
+/// what another function gives back can be a file.
+#[test]
+fn lua_objects_have_the_methods_of_their_table() -> TestResult {
+    let root = support::exclusive_dir("receiver-lua-own-objects")?;
+    for (body, expected) in [
+        (
+            "local w = new_writer()\n  w:write('a')",
+            &["new_writer use.lua:7", "write use.lua:3"][..],
+        ),
+        (
+            "new_writer():write('a')",
+            &["new_writer use.lua:7", "write use.lua:3"],
+        ),
+        (
+            "local w = M.new()\n  w:write('a')",
+            &["new use.lua:8", "write use.lua:3"],
+        ),
+        (
+            "local w = M.made()\n  w:write('a')",
+            &["made use.lua:9", "write use.lua:3"],
+        ),
+        (
+            "local w = maybe(1)\n  w:write('a')",
+            &["maybe use.lua:14", "write use.lua:3"],
+        ),
+        (
+            "local w = setmetatable({}, Writer)\n  w:write('a')",
+            &["write use.lua:3"],
+        ),
+        (
+            "local w = setmetatable({}, { __index = Writer })\n  w:write('a')",
+            &["write use.lua:3"],
+        ),
+        // Methods that the table itself does not declare are looked for in the file.
+        (
+            "local w = new_writer()\n  w:push('a')",
+            &["new_writer use.lua:7", "push use.lua:6"],
+        ),
+        (
+            "local w = new_writer()\n  w:close()",
+            &["new_writer use.lua:7"],
+        ),
+        (
+            "local w = open_file('a')\n  w:write('a')",
+            &["open_file use.lua:18"],
+        ),
+        (
+            "local w = either(1)\n  w:write('a')",
+            &["either use.lua:19"],
+        ),
+    ] {
+        let source = format!(
+            "local Writer = {{}}\nlocal Store = {{}}\nfunction Writer:write(s) end\nfunction Store:write(s) end\nfunction Store:close() end\nfunction Store:push(s) end\nlocal function new_writer() return setmetatable({{}}, Writer) end\nfunction M.new() return setmetatable({{}}, Writer) end\nM.made = function()\n  local self = setmetatable({{}}, Writer)\n  self.rows = 1\n  return self\nend\nlocal function maybe(a)\n  if not a then return nil, 'none' end\n  return new_writer()\nend\nlocal function open_file(name) return io.open(name) end\nlocal function either(a)\n  if a then return io.open(a) end\n  return new_writer()\nend\nfunction run()\n  {body}\nend\n"
+        );
+        write(&root, &[("use.lua", &source)])?;
+        let mut found: Vec<String> = targets(&root, "run")?
+            .into_iter()
+            .map(|target| target.trim_end_matches('?').to_owned())
+            .collect();
+        found.sort();
+        found.dedup();
+        assert_eq!(found, expected, "{body}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Lua: a name that gets another value without `local` names no computed method, and the colons of
+/// a label are no method call.
+#[test]
+fn lua_changed_names_and_labels_say_nothing() -> TestResult {
+    let root = support::exclusive_dir("receiver-lua-changed-names")?;
+    write(
+        &root,
+        &[(
+            "shop.lua",
+            "local M = {}\nfunction M:start(a) end\nlocal key = 'open_first'\nkey = 'open_second'\nM[key] = function(self) end\nlocal list = {'one', 'two'}\nlist[1] = 'three'\nfor _, name in ipairs(list) do M[name] = function(self) end end\nlocal kept = {'four'}\nkept[#kept + 1] = 'five'\nlocal rows = {key = 1, kept = 2, list = 3}\nfor _, name in ipairs(kept) do M[name] = function(self) end end\nreturn M\n",
+        )],
+    )?;
+    for (body, expected) in [
+        ("shop.four(1)", &["four shop.lua:12"][..]),
+        ("shop.open_first(1)", &[]),
+        ("shop.open_second(1)", &[]),
+        ("shop.one(1)", &[]),
+        ("start:start(1)", &["start shop.lua:2"]),
+        ("::again:: start(1)", &[]),
+    ] {
+        let source = format!("local shop = require 'shop'\nfunction run(start)\n  {body}\nend\n");
+        write(&root, &[("use.lua", &source)])?;
+        let mut found: Vec<String> = targets(&root, "run")?
+            .into_iter()
+            .map(|target| target.trim_end_matches('?').to_owned())
+            .filter(|target| !target.ends_with(".lua:1"))
+            .collect();
+        found.sort();
+        found.dedup();
+        assert_eq!(found, expected, "{body}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Lua: every form in which a module reaches a name leads to its functions, also to a member that
+/// is a function of another name; a conditional module is inferred.
+#[test]
+fn lua_module_values_reach_their_names() -> TestResult {
+    let root = support::exclusive_dir("receiver-lua-module-values")?;
+    write(
+        &root,
+        &[
+            (
+                "tools.lua",
+                "local T = {}\nlocal Other = {}\nfunction T.cut(a) end\nfunction T.unpack(a) end\nfunction T.keys(a) end\nOther.gone = T.cut\nreturn T\n",
+            ),
+            (
+                "rows.lua",
+                "local tools = require 'tools'\nlocal Row = {}\nlocal cut = tools.cut\nRow.names = tools.keys\nRow.trim = cut\nRow.size = 5\nRow.late = cut\nlocal function swap(f) Row.late = f end\nfunction Row.new() return setmetatable({}, Row) end\nfunction Row:show() return self:names() end\nreturn Row\n",
+            ),
+        ],
+    )?;
+    for (head, body, expected) in [
+        (
+            "local ok, tools = pcall(require, 'tools')",
+            "tools.cut(1)",
+            &["cut tools.lua:3"][..],
+        ),
+        (
+            "local ok, tools = pcall(require, 'tools')\nif not ok then tools = require 'other' end",
+            "tools.cut(1)",
+            &["cut tools.lua:3?"],
+        ),
+        (
+            "tools = require 'tools'",
+            "tools.cut(1)",
+            &["cut tools.lua:3"],
+        ),
+        ("", "require 'tools'.cut(1)", &["cut tools.lua:3"]),
+        ("", "require('tools') . cut(1)", &["cut tools.lua:3"]),
+        (
+            "local unpack = require('tools').unpack",
+            "unpack({})",
+            &["unpack tools.lua:4"],
+        ),
+        ("", "unpack({})", &[]),
+        (
+            "local ok, tools = pcall(load, 'tools')",
+            "tools.cut(1)",
+            &[],
+        ),
+        (
+            "local rows = require 'rows'",
+            "rows.trim(1)",
+            &["cut tools.lua:3"],
+        ),
+        (
+            "local rows = require 'rows'",
+            "rows.new():names()",
+            &["keys tools.lua:5?", "new rows.lua:9"],
+        ),
+        ("local rows = require 'rows'", "rows.size()", &[]),
+        // Another function gets the name as well.
+        ("local rows = require 'rows'", "rows.late(1)", &[]),
+        ("local tools = require 'tools'", "tools.gone()", &[]),
+    ] {
+        let source = format!("{head}\nfunction run()\n  {body}\nend\n");
+        write(&root, &[("use.lua", &source)])?;
+        let mut found: Vec<String> = targets(&root, "run")?
+            .into_iter()
+            .filter(|target| !target.trim_end_matches('?').ends_with(".lua:1"))
+            .collect();
+        found.sort();
+        found.dedup();
+        assert_eq!(found, expected, "{head}: {body}");
+    }
+    let shown = targets(&root, "show")?;
+    assert!(
+        shown.iter().any(|target| target == "keys tools.lua:5"),
+        "{shown:?}"
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 /// Julia: a call runs the method that takes its arguments, from any file of the package, and
 /// never the function of a name that is bound where the call stands.
 #[test]
@@ -4421,6 +6573,109 @@ fn julia_calls_pick_the_method() -> TestResult {
         found.dedup();
         assert_eq!(found, expected, "{body}");
     }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Julia: only what the text decides leaves a method out, a name with parameters stands for its
+/// type, and with too many constructors the type is used, not called.
+#[test]
+fn julia_arguments_decide_only_what_they_prove() -> TestResult {
+    let root = support::exclusive_dir("receiver-julia-arguments")?;
+    write(
+        &root,
+        &[
+            (
+                "src/Shop.jl",
+                "module Shop\nusing Base: Ordering, Forward\ninclude(\"rows.jl\")\ninclude(\"use.jl\")\nend\n",
+            ),
+            (
+                "src/rows.jl",
+                "small(n::Int64) = 1\nsmall(n) = 2\nstruct Own <: AbstractDict{Int,Int} end\nown(d::Own) = 1\nown(d) = 2\narr(v::AbstractArray{Pair}) = 1\narr(v) = 2\npick(p::Pair) = 1\npick(t::Tuple) = 2\nsorted(o::Ordering, x) = 1\nsorted(x::Pair, y) = 2\nstruct Heap{T,O}\n    x::T\n    Heap{T}(o::Int) where T = new{T,Int}(o)\nend\nHeap{T,O}() where {T,O} = Heap{T}(1)\nconst MinHeap{T} = Heap{T,Int}\nMinHeap(xs::Vector) = MinHeap{Int}()\nstruct Bag\n    x::Vector\n    Bag(a::Int, b, c) = new([])\nend\nBag(x::Int) = Bag(x, 1, 2)\nBag(x::String) = Bag(1, 1, 2)\nBag(x::Pair...) = Bag(1, 1, 2)\nBag(x::AbstractDict) = Bag(1, 1, 2)\nBag(x) = Bag(1, 1, 2)\nflat(x::AbstractVector) = 1\nflat(x) = 2\nwhole(x::Integer) = 1\nwhole(x) = 2\npairs(p::Pair...) = 1\npairs(p) = 2\npairs(a, b) = 3\n",
+            ),
+        ],
+    )?;
+    for (head, body, expected) in [
+        (
+            "run(n::Integer)",
+            "small(n)",
+            &["small src/rows.jl:1?", "small src/rows.jl:2?"][..],
+        ),
+        ("run(n::Int64)", "small(n)", &["small src/rows.jl:1"]),
+        // Types without a row in the table and abstract ones between two others.
+        (
+            "run(r::AbstractUnitRange)",
+            "flat(r)",
+            &["flat src/rows.jl:28"],
+        ),
+        ("run(n::Signed)", "whole(n)", &["whole src/rows.jl:30"]),
+        (
+            "run(a::StridedArray)",
+            "flat(a)",
+            &["flat src/rows.jl:28?", "flat src/rows.jl:29?"],
+        ),
+        ("run(n::String)", "small(n)", &["small src/rows.jl:2"]),
+        (
+            "run(d::AbstractDict)",
+            "own(d)",
+            &["own src/rows.jl:4?", "own src/rows.jl:5?"],
+        ),
+        (
+            "run()",
+            "arr([1, 2])",
+            &["arr src/rows.jl:6?", "arr src/rows.jl:7?"],
+        ),
+        ("run(ps::Pair...)", "pick(ps)", &["pick src/rows.jl:9"]),
+        ("run(x)", "pick((x, 1))", &["pick src/rows.jl:9"]),
+        ("run(x)", "pick((\"a\" => 1))", &["pick src/rows.jl:8"]),
+        (
+            "run(o::Ord, x) where {Ord<:Ordering}",
+            "sorted(o, x)",
+            &["sorted src/rows.jl:10"],
+        ),
+        ("run(x)", "sorted(Forward, x)", &["sorted src/rows.jl:10"]),
+        ("run()", "MinHeap{Int}()", &["Heap src/rows.jl:16"]),
+        ("run(xs)", "MinHeap(xs)", &["MinHeap src/rows.jl:18"]),
+        // A generator is one argument and neither a pair nor what it goes over.
+        (
+            "run(d)",
+            "pairs(k => v for (k, v) in d)",
+            &["pairs src/rows.jl:33"],
+        ),
+        (
+            "run(n::Int64)",
+            "small(n for n in 1:2 if n > 1)",
+            &["small src/rows.jl:2"],
+        ),
+    ] {
+        let source = format!("function {head}\n    {body}\nend\n");
+        write(&root, &[("src/use.jl", &source)])?;
+        let mut found: Vec<String> = targets(&root, "run")?
+            .into_iter()
+            // The uses of the types beside the calls.
+            .filter(|target| {
+                !matches!(
+                    target.as_str(),
+                    "Own src/rows.jl:3" | "MinHeap src/rows.jl:17"
+                )
+            })
+            .collect();
+        found.sort();
+        assert_eq!(found, expected, "{head}: {body}");
+    }
+    write(&root, &[("src/use.jl", "run(x) = Bag(x)\n")])?;
+    let output = support::command(BINARY, &root)
+        .args(["show", "run", "-C"])
+        .arg(&root)
+        .output()?;
+    let card = String::from_utf8(output.stdout)?;
+    let bag = card
+        .lines()
+        .find(|line| line.starts_with("> ") && line.contains("Bag"));
+    assert!(
+        bag.is_some_and(|line| line.contains("rows.jl:19") && line.ends_with("uses")),
+        "{card}"
+    );
     fs::remove_dir_all(root)?;
     Ok(())
 }
@@ -4501,6 +6756,11 @@ fn fortran_calls_pick_the_specific_procedure() -> TestResult {
                 "src/other_start.f90",
                 "submodule (other) starting\ncontains\n  module subroutine start(n)\n    integer :: n\n  end subroutine\nend submodule\n",
             ),
+            (
+                "src/alone.f90",
+                "subroutine alone()\nend subroutine\nsubroutine twice()\nend subroutine\n",
+            ),
+            ("src/twice.f90", "subroutine twice()\nend subroutine\n"),
         ],
     )?;
     for (body, expected) in [
@@ -4519,11 +6779,14 @@ fn fortran_calls_pick_the_specific_procedure() -> TestResult {
         ("s = text(3)", &["int_text src/lists.f90:32"]),
         ("call hidden()", &["hidden src/other.f90:8"]),
         ("call start(1)", &["start src/other_start.f90:3"]),
+        // One procedure outside of modules is the one of the interface, of two nobody knows.
+        ("call alone()", &["alone src/alone.f90:1"]),
+        ("call twice()", &["twice src/use.f90:10"]),
         ("s = int_text(3)", &[]),
         ("y = x(3)", &[]),
     ] {
         let source = format!(
-            "subroutine run(l, x)\n  use lists, only: list, wp, to_text, text => to_text\n  use other\n  type(list) :: l\n  real(wp) :: x(:), y\n  character(len=9) :: s\n  {body}\nend subroutine\n"
+            "subroutine run(l, x)\n  use lists, only: list, wp, to_text, text => to_text\n  use other\n  type(list) :: l\n  real(wp) :: x(:), y\n  character(len=9) :: s\n  interface\n    subroutine alone()\n    end subroutine\n    subroutine twice()\n    end subroutine\n  end interface\n  {body}\nend subroutine\n"
         );
         write(&root, &[("src/use.f90", &source)])?;
         let mut found: Vec<String> = targets(&root, "run")?
@@ -4595,6 +6858,116 @@ fn pascal_calls_pick_the_routine() -> TestResult {
     Ok(())
 }
 
+/// Pascal: a class constructor takes no body of a constructor, an interface gives a class no
+/// methods, and a type inside of a type belongs to its unit.
+#[test]
+fn pascal_types_keep_their_own_routines() -> TestResult {
+    let root = support::exclusive_dir("receiver-pascal-own")?;
+    write(
+        &root,
+        &[
+            (
+                "Fact.pas",
+                "unit Fact;\ninterface\ntype\n  TBytes = array of Byte;\n  TMime = class\n    class constructor Create;\n    constructor Create;\n  end;\n  IFeed = interface\n    procedure Feed(const A: TBytes); overload;\n    procedure Feed(const A: TBytes; N: Integer); overload;\n  end;\n  THash = class(TObject)\n    procedure Feed(const A: TBytes); overload;\n    procedure Feed(const A: TBytes; N: Integer); overload; virtual;\n  end;\n  TBlock = class(THash)\n  end;\n  TShake = class(TBlock, IFeed)\n    procedure Feed(const A: TBytes; N: Integer); override;\n  end;\n  TFactory = class\n  public type\n    TCRC = class\n      class function Make(N: Integer): Integer; static;\n    end;\n  end;\nimplementation\nconstructor TMime.Create;\nbegin\nend;\nclass constructor TMime.Create;\nbegin\nend;\nprocedure THash.Feed(const A: TBytes);\nbegin\nend;\nprocedure THash.Feed(const A: TBytes; N: Integer);\nbegin\nend;\nprocedure TShake.Feed(const A: TBytes; N: Integer);\nbegin\nend;\nclass function TFactory.TCRC.Make(N: Integer): Integer;\nbegin\nend;\nend.\n",
+            ),
+            (
+                "Crc.pas",
+                "unit Crc;\ninterface\ntype\n  TCRC = class\n    class function Make(N: Integer): Integer; static;\n  end;\nimplementation\nclass function TCRC.Make(N: Integer): Integer;\nbegin\nend;\nend.\n",
+            ),
+        ],
+    )?;
+    for (body, expected) in [
+        ("TMime.Create;", "Create Fact.pas:29"),
+        ("S.Feed(B);", "Feed Fact.pas:35"),
+        ("S.Feed(B, 1);", "Feed Fact.pas:41"),
+        ("TFactory.TCRC.Make(1);", "Make Fact.pas:44"),
+        ("TCRC.Make(1);", "Make Crc.pas:8"),
+    ] {
+        let source = format!(
+            "unit Main;\ninterface\nuses Fact, Crc;\nimplementation\nprocedure Run(S: TShake; B: TBytes);\nbegin\n  {body}\nend;\nend.\n"
+        );
+        write(&root, &[("Main.pas", &source)])?;
+        let found: Vec<String> = targets(&root, "Run")?
+            .into_iter()
+            .filter(|target| !target.starts_with('T'))
+            .collect();
+        assert_eq!(found, [expected], "{body}");
+    }
+    // Two types with inner types of one name, a type declared once per condition.
+    write(
+        &root,
+        &[
+            (
+                "Deep.pas",
+                "unit Deep;\ninterface\nuses Crc, Fact;\ntype\n{$IFDEF FPC}\n  TSlice = record\n    function Size: Integer;\n  end;\n{$ELSE}\n  TSlice = record\n    function Size: Integer;\n  end;\n{$ENDIF}\n  TOne = class\n  type\n    TNode = class\n      procedure Run;\n    end;\n  public\n    procedure Go;\n  end;\n  TTwo = class\n  type\n    TNode = class\n      procedure Run;\n    end;\n  public\n    procedure Go;\n  end;\nimplementation\n{$IFDEF FPC}\nfunction TSlice.Size: Integer;\nbegin\nend;\n{$ELSE}\nfunction TSlice.Size: Integer;\nbegin\nend;\n{$ENDIF}\nprocedure TOne.TNode.Run;\nbegin\nend;\nprocedure TTwo.TNode.Run;\nbegin\nend;\nprocedure TOne.Go;\nbegin\n  TNode.Run();\nend;\nprocedure TTwo.Go;\nbegin\n  TNode.Run();\nend;\nend.\n",
+            ),
+            (
+                "Abc.pas",
+                "unit Abc;\ninterface\ntype\n  TCRC = class\n    class function Make(N: Integer): Integer; static;\n  end;\nimplementation\nclass function TCRC.Make(N: Integer): Integer;\nbegin\nend;\nend.\n",
+            ),
+        ],
+    )?;
+    for (caller, expected) in [
+        ("TOne.Go", "Run Deep.pas:40"),
+        ("TTwo.Go", "Run Deep.pas:43"),
+    ] {
+        let found: Vec<String> = targets(&root, caller)?
+            .into_iter()
+            .filter(|target| !target.starts_with('T'))
+            .collect();
+        assert_eq!(found, [expected], "{caller}");
+    }
+    // The unit used last wins, whatever its name; an inner type of it hides nothing.
+    for (uses, body, expected) in [
+        ("Crc, Abc", "TCRC.Make(1);", "Make Abc.pas:8"),
+        ("Abc, Crc", "TCRC.Make(1);", "Make Crc.pas:8"),
+        ("Crc, Fact", "TCRC.Make(1);", "Make Crc.pas:8"),
+        ("Crc, Fact", "TFactory.TCRC.Make(1);", "Make Fact.pas:44"),
+        ("Deep, Fact", "V.Size();", "Size Deep.pas:32"),
+    ] {
+        let source = format!(
+            "unit Main;\ninterface\nuses {uses};\nimplementation\nprocedure Run(V: TSlice);\nbegin\n  {body}\nend;\nend.\n"
+        );
+        write(&root, &[("Main.pas", &source)])?;
+        let found: Vec<String> = targets(&root, "Main.pas:5")?
+            .into_iter()
+            .filter(|target| !target.starts_with('T'))
+            .collect();
+        assert_eq!(found, [expected], "{uses}: {body}");
+    }
+    // A type or alias inside of a class is known in the classes below it; the elements of a list
+    // tell an array from a set.
+    write(
+        &root,
+        &[
+            (
+                "Base.pas",
+                "unit Base;\ninterface\ntype\n  TBase = class\n  protected type\n    TKey = Integer;\n    TStyle = (fsBold, fsItalic);\n    TStyles = set of TStyle;\n    TCell = class\n      procedure Copy;\n    end;\n  public\n    procedure Put(A: TKey); overload;\n    procedure Put(A: string); overload;\n    procedure Draw(Styles: TStyles); overload;\n    procedure Draw(Items: array of Integer); overload;\n  end;\nimplementation\nprocedure TBase.TCell.Copy;\nbegin\nend;\nprocedure TBase.Put(A: TKey);\nbegin\nend;\nprocedure TBase.Put(A: string);\nbegin\nend;\nprocedure TBase.Draw(Styles: TStyles);\nbegin\nend;\nprocedure TBase.Draw(Items: array of Integer);\nbegin\nend;\nend.\n",
+            ),
+            (
+                "Child.pas",
+                "unit Child;\ninterface\nuses Base;\ntype\n  TChild = class(TBase)\n    procedure Run(K: TKey);\n    procedure Move(C: TCell);\n    procedure Bold;\n    procedure Count;\n    procedure Style(S: TStyle);\n  end;\nimplementation\nprocedure TChild.Run(K: TKey);\nbegin\n  Put(K);\nend;\nprocedure TChild.Move(C: TCell);\nbegin\n  C.Copy();\nend;\nprocedure TChild.Bold;\nbegin\n  Draw([fsBold]);\nend;\nprocedure TChild.Count;\nbegin\n  Draw([1, 2]);\nend;\nprocedure TChild.Style(S: TStyle);\nbegin\n  Draw([S]);\nend;\nend.\n",
+            ),
+        ],
+    )?;
+    for (caller, expected) in [
+        ("TChild.Run", &["Put Base.pas:22"][..]),
+        ("TChild.Move", &["Copy Base.pas:19"]),
+        ("TChild.Bold", &["Draw Base.pas:28?", "Draw Base.pas:31?"]),
+        ("TChild.Count", &["Draw Base.pas:31"]),
+        ("TChild.Style", &["Draw Base.pas:28"]),
+    ] {
+        let mut found: Vec<String> = targets(&root, caller)?
+            .into_iter()
+            .filter(|target| !target.starts_with('T'))
+            .collect();
+        found.sort();
+        assert_eq!(found, expected, "{caller}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 /// OCaml: the last binding in front of a use decides, `open` and `include` bind the names of a
 /// module, and functors, aliases and `and` lead to the definition.
 #[test]
@@ -4612,6 +6985,10 @@ fn ocaml_names_follow_the_scope() -> TestResult {
                 "include Rows\nlet load x = x\nmodule Short = Rows.Cell\n",
             ),
             ("lib/list.ml", "let mine x = x\n"),
+            (
+                "lib/choice.ml",
+                "[@@@ifge 4.13]\nlet get x = x\n[@@@else_]\nlet get x = x\nlet near x = get x\n[@@@endif]\nlet far x = get x\n",
+            ),
             ("lib/run.ml", "let run x = x\n"),
         ],
     )?;
@@ -4639,6 +7016,10 @@ fn ocaml_names_follow_the_scope() -> TestResult {
         ),
         ("{ run = own }", &["own lib/use.ml:1"]),
         ("let open Rows in iter x", &[]),
+        (
+            "Choice.get x",
+            &["get lib/choice.ml:2", "get lib/choice.ml:4"],
+        ),
         ("Hashtbl.load x", &[]),
         ("size x", &[]),
     ] {
@@ -4652,6 +7033,12 @@ fn ocaml_names_follow_the_scope() -> TestResult {
         found.dedup();
         assert_eq!(found, expected, "{body}");
     }
+    // The build has one of both, a use beside a definition that one.
+    assert_eq!(
+        targets(&root, "lib/choice.far")?,
+        ["get lib/choice.ml:4?", "get lib/choice.ml:2?"]
+    );
+    assert_eq!(targets(&root, "lib/choice.near")?, ["get lib/choice.ml:4"]);
     fs::remove_dir_all(root)?;
     Ok(())
 }

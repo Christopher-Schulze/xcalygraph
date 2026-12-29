@@ -68,6 +68,8 @@ mod salesforce;
 #[cfg(feature = "lang-solidity")]
 mod solidity;
 mod surface;
+mod swift_overloads;
+mod swift_types;
 mod swift_values;
 mod terraform;
 #[cfg(feature = "lang-typescript")]
@@ -107,7 +109,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 307;
+pub const RESOLVE_VERSION: u32 = 308;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -214,9 +216,13 @@ struct Index<'a> {
     python_files: Vec<std::sync::OnceLock<python_types::PythonFile<'a>>>,
     /// The modules that the imports of a JavaScript file lead to, found at the first question.
     js_reached: Vec<std::sync::OnceLock<HashSet<u32>>>,
+    /// `use Store` per Elixir file, found at the first question: the symbol around it and the
+    /// module it names.
+    elixir_uses: Vec<std::sync::OnceLock<Vec<(u32, u32)>>>,
     /// Per module its declaration file, see [`Index::js_declaration_module`].
     js_declarations: std::sync::OnceLock<Box<[u32]>>,
     ruby: std::sync::OnceLock<ruby::RubyClasses<'a>>,
+    ruby_below: std::sync::OnceLock<ruby::RubyBelow>,
     robot: std::sync::OnceLock<robot::Robot>,
     apex: std::sync::OnceLock<apex::Apex<'a>>,
     blade: std::sync::OnceLock<blade::Blade<'a>>,
@@ -225,6 +231,10 @@ struct Index<'a> {
     cobol: std::sync::OnceLock<cobol::Cobol<'a>>,
     xaml: std::sync::OnceLock<xaml::Xaml<'a>>,
     config_keys: std::sync::OnceLock<HashSet<&'a str>>,
+    /// The Lua methods of a name, which get the object as their first argument.
+    lua_methods: std::sync::OnceLock<HashMap<&'a str, Ids>>,
+    /// Lua members that are functions of another name, per file and member.
+    lua_members: std::sync::OnceLock<HashMap<(u32, &'a str), Vec<LuaMember<'a>>>>,
     by_cics: std::sync::OnceLock<HashMap<String, Ids>>,
     powershell: std::sync::OnceLock<powershell::PowerShell<'a>>,
 
@@ -344,11 +354,26 @@ enum Target {
     External(String),
 }
 
+/// `const Config = httpz.Config;` or, inside of a type, `pub const State = Self.State;`: a name for
+/// a path that other files complete.
+#[derive(Debug, Clone)]
+struct ZigAlias {
+    /// The type around it, `NONE` for the file.
+    class: u32,
+    /// The module that the path starts in; without one it starts in the file of the alias.
+    module: Option<u32>,
+    path: String,
+}
+
 /// Per-file import environment.
 #[derive(Default, Clone)]
 struct Imports {
     /// Local name -> target (Go package aliases, Rust `use` leaves).
     names: HashMap<String, Target>,
+    /// Zig names of the file and of its types by their last word.
+    zig_aliases: HashMap<String, Vec<ZigAlias>>,
+    /// Zig names that a function of the file binds or may bind: they end with it.
+    zig_locals: HashSet<String>,
     /// Modules whose names are all visible (Rust globs).
     globs: Vec<u32>,
     /// Modules the file imports (fallback scope of step 7).
@@ -608,6 +633,7 @@ impl<'a> Index<'a> {
     fn rebuild_tables_and_imports(&mut self) {
         self.by_module.clear();
         self.ruby = std::sync::OnceLock::new();
+        self.ruby_below = std::sync::OnceLock::new();
         self.rust_reexporting.clear();
         self.methods.clear();
         self.types.clear();
@@ -911,6 +937,9 @@ impl<'a> Index<'a> {
             js_reached: std::iter::repeat_with(std::sync::OnceLock::new)
                 .take(input.files.len())
                 .collect(),
+            elixir_uses: std::iter::repeat_with(std::sync::OnceLock::new)
+                .take(input.files.len())
+                .collect(),
             #[cfg(feature = "lang-cpp")]
             cpp_files: Self::cpp_files(input.files.len()),
             python_exports: Mutex::default(),
@@ -951,6 +980,7 @@ impl<'a> Index<'a> {
             by_module: HashMap::default(),
             js_declarations: std::sync::OnceLock::new(),
             ruby: std::sync::OnceLock::new(),
+            ruby_below: std::sync::OnceLock::new(),
             robot: std::sync::OnceLock::new(),
             apex: std::sync::OnceLock::new(),
             blade: std::sync::OnceLock::new(),
@@ -959,6 +989,8 @@ impl<'a> Index<'a> {
             cobol: std::sync::OnceLock::new(),
             xaml: std::sync::OnceLock::new(),
             config_keys: std::sync::OnceLock::new(),
+            lua_methods: std::sync::OnceLock::new(),
+            lua_members: std::sync::OnceLock::new(),
             by_cics: std::sync::OnceLock::new(),
             powershell: std::sync::OnceLock::new(),
 
@@ -1163,6 +1195,11 @@ impl<'a> Index<'a> {
                         .filter(|parent| parent.kind().is_type())
                         .map(|parent| parent.name.as_ref())
                 };
+                // The methods of `extension Row.Cell` are looked up by `Cell`.
+                let owner = owner.map(|owner| match record_type {
+                    Some(FileType::Swift) => owner.rsplit('.').next().unwrap_or(owner),
+                    _ => owner,
+                });
                 match owner {
                     Some(owner)
                         if kind == SymKind::Method
@@ -1689,8 +1726,21 @@ impl<'a> Index<'a> {
             // `:binary.match`: an Erlang module.
             Some(FileType::Elixir) if qualifier.starts_with(':') => Some(Outcome::External),
             Some(FileType::Elixir) if qualifier.starts_with(|ch: char| ch.is_ascii_uppercase()) => {
-                if imports.names.contains_key(qualifier) {
-                    return None;
+                if let Some(target) = imports.names.get(qualifier) {
+                    // Behind `alias Shop.Store` the members of `Store` are found like others, but
+                    // not what `use` writes into it.
+                    let Target::Symbols(modules) = target else {
+                        return None;
+                    };
+                    let &[module] = modules.as_slice() else {
+                        return None;
+                    };
+                    if !self.members(module, &reference.name).is_empty() {
+                        return None;
+                    }
+                    let (written, confidence) = self.elixir_written(module, &reference.name);
+                    return (!written.is_empty())
+                        .then(|| pick_members(self, written, confidence, reference.arity));
                 }
                 // `Conn.Utils.token(x)` behind `alias Plug.Conn`
                 let full = qualifier.split_once('.').and_then(|(first, rest)| {
@@ -1706,16 +1756,17 @@ impl<'a> Index<'a> {
                 if modules.is_empty() {
                     return Some(Outcome::External);
                 }
-                let members: Ids = modules
+                let mut members: Ids = modules
                     .iter()
                     .flat_map(|&m| self.members(m, &reference.name))
                     .collect();
-                Some(pick_members(
-                    self,
-                    members,
-                    Confidence::Exact,
-                    reference.arity,
-                ))
+                let mut confidence = Confidence::Exact;
+                if members.is_empty()
+                    && let &[module] = modules.as_slice()
+                {
+                    (members, confidence) = self.elixir_written(module, &reference.name);
+                }
+                Some(pick_members(self, members, confidence, reference.arity))
             }
             Some(FileType::Erlang) => {
                 let own;
@@ -2175,6 +2226,13 @@ impl<'a> Index<'a> {
             .get(&(scope, symbol.name.as_str(), name))
             .cloned()
             .unwrap_or_default();
+        // `Cell` of one Swift type has nothing of the `Cell` in another one.
+        if self.file_type(symbol.file) == Some(FileType::Swift) {
+            return methods
+                .into_iter()
+                .filter(|&method| self.swift_member_of(type_symbol, method))
+                .collect();
+        }
         // A Dart class has one declaration, whatever other libraries call theirs.
         // A Zig function belongs to the container it stands in.
         if matches!(
@@ -2405,6 +2463,17 @@ impl<'a> Index<'a> {
                 .owner_type(file, scope)
                 .map(|types| (types, Confidence::Exact));
         }
+        if self.file_type(file) == Some(FileType::Swift)
+            && let Some(bounds) = self.swift_bounds(file, scope, name)
+        {
+            // A type parameter hides every type of its name and has what its constraints have.
+            let types: Ids = bounds
+                .iter()
+                .filter_map(|(bound, home)| self.resolve_type(*home, None, None, bound))
+                .flat_map(|(types, _)| types)
+                .collect();
+            return (!types.is_empty()).then_some((types, Confidence::Exact));
+        }
         if name.starts_with('\\') && self.file_type(file) == Some(FileType::Php) {
             let mut types = self.php_absolute(file, name);
             types.retain(|symbol| self.symbols[*symbol as usize].kind.is_type());
@@ -2430,6 +2499,7 @@ impl<'a> Index<'a> {
         } else {
             (Vec::new(), None)
         };
+        let swift = self.file_type(file) == Some(FileType::Swift);
         let rust = self.file_type(file) == Some(FileType::Rust);
         let closed = rust.then(|| self.rust_closed_module(file, scope)).flatten();
         let nested_visible = |symbol: u32| {
@@ -2440,6 +2510,9 @@ impl<'a> Index<'a> {
             // parameter, `Error` the type in scope.
             if rust && self.rust_associated_type(symbol) {
                 return false;
+            }
+            if swift {
+                return self.swift_visible_type(file, scope, symbol);
             }
             if !cfamily {
                 return true;
@@ -2614,6 +2687,7 @@ impl<'a> Index<'a> {
                 .copied()
                 .filter(|&symbol| nested_visible(symbol))
                 .filter(|&symbol| class_nested_visible(symbol))
+                .filter(|&symbol| !swift || !self.swift_hidden(file, symbol))
                 .filter(|&symbol| {
                     self.file_type(file) != Some(FileType::TypeScript)
                         || (self.symbols[symbol as usize].parent == NONE
@@ -2640,6 +2714,7 @@ impl<'a> Index<'a> {
                         .copied()
                         .filter(|&symbol| nested_visible(symbol))
                         .filter(|&symbol| class_nested_visible(symbol))
+                        .filter(|&symbol| !swift || !self.swift_hidden(file, symbol))
                         .filter(|&symbol| {
                             self.file_type(file) != Some(FileType::TypeScript)
                                 || (self.symbols[symbol as usize].parent == NONE
@@ -2666,6 +2741,7 @@ impl<'a> Index<'a> {
             .flatten()
             .copied()
             .filter(|&s| nested_visible(s))
+            .filter(|&s| !swift || !self.swift_hidden(file, s))
             .filter(|&s| {
                 self.file_type(file) != Some(FileType::Rust)
                     || self.file_type(self.symbols[s as usize].file) == Some(FileType::Rust)
@@ -2706,7 +2782,11 @@ impl<'a> Index<'a> {
             .copied()
             .filter(|&s| {
                 let symbol = &self.symbols[s as usize];
-                symbol.kind.is_type() && outers.contains(&symbol.parent)
+                symbol.kind.is_type()
+                    && (outers.contains(&symbol.parent)
+                        || symbol.parent == NONE
+                            && self.file_type(symbol.file) == Some(FileType::Swift)
+                            && self.swift_nested_in(s, &outers))
             })
             .collect()
     }
@@ -2819,6 +2899,10 @@ impl<'a> Index<'a> {
             {
                 found.retain(|id| self.js_assigned_static(*id) != instance);
             }
+        }
+        if found.is_empty() && self.file_type(file) == Some(FileType::Lua) {
+            let function = self.lua_assigned(file, Some(table), &reference.name)?;
+            return Some(pick(&[function], Confidence::Exact));
         }
         (!found.is_empty()).then(|| pick_members(self, found, Confidence::Exact, reference.arity))
     }
@@ -2992,6 +3076,10 @@ impl<'a> Index<'a> {
         let mut current = scope;
         while let Some(local) = current {
             let symbol = &facts.symbols[local as usize];
+            // A type that an extension of Swift declares has that one as its owner.
+            if symbol.kind().is_type() && self.file_type(file) == Some(FileType::Swift) {
+                return Some(vec![self.base[file as usize] + local].into());
+            }
             // The enclosing type itself when it carries the owner name (Elixir `Store.Repo`
             // would otherwise resolve as a qualified name).
             if let Some(parent) = symbol.parent
@@ -3200,7 +3288,9 @@ impl<'a> Index<'a> {
                 Target::External(_) => None,
             };
         }
-        let (types, _) = self.resolve_type(file, imports, None, qualifier)?;
+        // A type parameter of Swift is known only at its place.
+        let place = scope.filter(|_| self.file_type(file) == Some(FileType::Swift));
+        let (types, _) = self.resolve_type(file, imports, place, qualifier)?;
         if let [function] = types.as_slice()
             && self.symbols[*function as usize].kind == SymKind::Fn
         {
@@ -3578,7 +3668,8 @@ impl<'a> Index<'a> {
                 .as_deref()
                 .and_then(|qualifier| qualifier.strip_prefix(facts::IMPLICIT_MEMBER))
             {
-                self.swift_implicit_member(file, imports, reference, place)
+                let forms = call_arguments.get(&reference.byte).copied();
+                self.swift_implicit_member(file, imports, reference, place, forms)
             } else if styled
                 && let Some(rules) = self.stylesheet_member(file, file_type, facts, reference)
             {
@@ -3589,7 +3680,7 @@ impl<'a> Index<'a> {
                     .as_deref()
                     .and_then(|q| q.strip_prefix(facts::LUA_LOCAL_PREFIX))
             {
-                self.lua_local_call(file, reference, alias)
+                self.lua_call(file, imports, reference, alias)
             } else if file_type == Some(FileType::Python)
                 && reference.qualifier.as_deref() == Some(facts::PYTEST_FIXTURE)
             {
@@ -3869,6 +3960,35 @@ impl<'a> Index<'a> {
             {
                 outcome = sibling;
             }
+            if file_type == Some(FileType::Swift)
+                && let Outcome::Targets(targets, _) = &mut outcome
+            {
+                if reference.qualifier.is_none() {
+                    self.swift_retain_named(file, reference, targets);
+                } else if self.swift_unbound(file, reference) {
+                    targets.clear();
+                }
+                if targets.is_empty() {
+                    outcome = Outcome::Unresolved;
+                }
+            }
+            // The written type `Row.Cell`, or `Shop.Row` with the module in front.
+            if file_type == Some(FileType::Swift)
+                && reference.kind == RefKind::Type
+                && let Some(qualifier) = reference.qualifier.as_deref()
+            {
+                let module = self.modules.get(&format!("swift:{qualifier}")).is_some();
+                let written = if module {
+                    reference.name.to_string()
+                } else {
+                    format!("{qualifier}.{}", reference.name)
+                };
+                outcome = self
+                    .resolve_type(file, Some(imports), reference.scope, &written)
+                    .map_or(Outcome::Unresolved, |(types, confidence)| {
+                        pick(&types, confidence)
+                    });
+            }
             // Swift `Macro.EndList()` of a nested type and `Name.long(x)` of an enum case.
             if file_type == Some(FileType::Swift)
                 && matches!(reference.kind, RefKind::Call | RefKind::Value)
@@ -3889,6 +4009,43 @@ impl<'a> Index<'a> {
                     if !found.is_empty() {
                         outcome = pick_members(self, found, confidence, reference.arity);
                     }
+                }
+            }
+            // `index.moved(in: x)` of `extension Int`, `rows[0].show()`.
+            if file_type == Some(FileType::Swift)
+                && reference.kind == RefKind::Call
+                && matches!(
+                    outcome,
+                    Outcome::External | Outcome::Ambiguous | Outcome::Unresolved
+                )
+                && !reference
+                    .qualifier
+                    .as_deref()
+                    .is_some_and(|qualifier| qualifier.starts_with(facts::IMPLICIT_MEMBER))
+                && let Some(member) =
+                    self.swift_value_member(file, imports, reference, source_identity)
+            {
+                outcome = member;
+            }
+            if file_type == Some(FileType::Swift)
+                && reference.kind == RefKind::Call
+                && reference.qualifier.is_none()
+                && matches!(
+                    outcome,
+                    Outcome::External | Outcome::Ambiguous | Outcome::Unresolved
+                )
+                && let Some(member) = self.swift_outer_member(file, reference, source_identity)
+            {
+                outcome = member;
+            }
+            if file_type == Some(FileType::Swift)
+                && reference.kind == RefKind::Call
+                && reference.qualifier.is_none()
+                && let Outcome::Targets(targets, _) = &mut outcome
+            {
+                self.swift_retain_visible(file, imports, reference, targets);
+                if targets.is_empty() {
+                    outcome = Outcome::Unresolved;
                 }
             }
             if reference.kind == RefKind::Call
@@ -3919,7 +4076,7 @@ impl<'a> Index<'a> {
                     .starts_with(|ch: char| ch.is_ascii_uppercase())
                 && self.ruby_bare_call(file, reference).is_none()
             {
-                outcome = self.ruby_guess(file, outcome);
+                outcome = self.ruby_guess(file, reference, outcome);
             }
             if file_type == Some(FileType::Dart) {
                 outcome = self.dart_private(file, &reference.name, outcome);
@@ -3977,16 +4134,12 @@ impl<'a> Index<'a> {
                 && reference.kind == RefKind::Call
                 && reference.arity != facts::NO_ARITY
                 && let Outcome::Targets(targets, _) = &mut outcome
-                && let [(target, _)] = targets.as_mut_slice()
-                && let Some(inherited) = self.inherited_overload(
-                    file,
-                    imports,
-                    reference,
-                    call_arguments.get(&reference.byte).copied(),
-                    *target,
-                )
             {
-                *target = inherited;
+                let forms = call_arguments.get(&reference.byte).copied();
+                self.retain_callable(file, imports, reference, forms, targets);
+                if targets.is_empty() {
+                    outcome = Outcome::Unresolved;
+                }
             }
             #[cfg(any(
                 feature = "lang-java",
@@ -3996,6 +4149,7 @@ impl<'a> Index<'a> {
                 feature = "lang-groovy"
             ))]
             if reference.kind == RefKind::Call
+                && file_type != Some(FileType::Swift)
                 && let Outcome::Targets(targets, confidence) = &outcome
                 && targets.len() > 1
                 && let Some(forms) = call_arguments
@@ -4007,6 +4161,21 @@ impl<'a> Index<'a> {
                     self.matching_overloads(file, imports, reference, forms, targets, *confidence)
             {
                 outcome = chosen;
+            }
+            if file_type == Some(FileType::Swift)
+                && reference.kind == RefKind::Call
+                && let Outcome::Targets(targets, _) = &mut outcome
+                && let Some(forms) = call_arguments.get(&reference.byte)
+            {
+                targets.retain(|&mut (target, _)| self.swift_takes_labels(target, forms));
+                if targets.is_empty() {
+                    outcome = Outcome::Unresolved;
+                } else if targets.len() > 1
+                    && let Some(chosen) =
+                        self.swift_overloads(file, imports, reference, forms, targets)
+                {
+                    outcome = chosen;
+                }
             }
             if !call_chains.is_empty()
                 && reference.kind == RefKind::Call
@@ -4074,12 +4243,20 @@ impl<'a> Index<'a> {
                 outcome = chosen;
             }
             #[cfg(feature = "lang-julia")]
+            let mut followed = julia_methods::Followed::default();
+            #[cfg(feature = "lang-julia")]
             if file_type == Some(FileType::Julia)
                 && reference.kind == RefKind::Call
                 && julia_builtin.is_none()
                 && let forms = call_arguments.get(&reference.byte).copied()
-                && let Some(chosen) =
-                    self.julia_methods(file, imports, reference, forms.unwrap_or(""), &outcome, 0)
+                && let Some(chosen) = self.julia_methods(
+                    file,
+                    imports,
+                    reference,
+                    forms.unwrap_or(""),
+                    &outcome,
+                    &mut followed,
+                )
             {
                 outcome = chosen;
             }
@@ -4103,6 +4280,10 @@ impl<'a> Index<'a> {
             holds |= file_type == Some(FileType::Apex)
                 && matches!(&outcome, Outcome::Targets(targets, _)
                     if targets.iter().all(|(target, _)| *target >= self.symbols.len() as u32));
+            #[cfg(feature = "lang-julia")]
+            {
+                holds |= followed.open;
+            }
             // Ruby writes a constant like a class: `LIMIT`, `Limits::MAX`. PHP keeps functions and
             // constants apart: `limit()` never names a constant.
             if ((reference.kind == RefKind::Call
@@ -5562,10 +5743,12 @@ impl<'a> Index<'a> {
             // scripts, `if __name__ == "__main__": run()`). Passing its own callable as a value
             // is also real usage, even though it proves no invocation, where extraction records
             // the local bindings that could shadow it (Lua's `local f = load(...)` is not `f`).
+            // OCaml decides every name by its scope (`ocaml_scopes`).
             let value_use = reference_kind.is_value_access()
-                && self
-                    .file_type(source - symbols)
-                    .is_some_and(crate::extract::lang::records_local_bindings);
+                && self.file_type(source - symbols).is_some_and(|file_type| {
+                    file_type == FileType::OCaml
+                        || crate::extract::lang::records_local_bindings(file_type)
+                });
             // `it("...", () => { create<State>() })`: callbacks of a file own no symbol, so the
             // file stands for them.
             let local_type = reference_kind == RefKind::Type
@@ -5715,7 +5898,9 @@ impl<'a> Index<'a> {
         if self.file_type(file) == Some(FileType::Zig)
             && reference.kind == RefKind::Call
             && let Some(path) = reference.qualifier.as_deref()
-            && path.split('.').all(is_identifier)
+            && path
+                .split('.')
+                .all(|step| step == facts::ZIG_OWN_FILE || is_identifier(step))
             && self
                 .binding(
                     file,
@@ -6238,6 +6423,17 @@ impl<'a> Index<'a> {
         let Some((made, _)) = made.split_once(')') else {
             return Ids::new();
         };
+        // `(#3=Row)`: the function says which table its objects have.
+        let (made, class) = match made.split_once('=') {
+            Some((maker, class)) if !made.starts_with('@') => (maker, Some(class)),
+            _ => (made, None),
+        };
+        if let Some(class) = class {
+            let found = self.lua_methods_of(file, Some(class), name);
+            if !found.is_empty() {
+                return found;
+            }
+        }
         let (target, table) = match made
             .strip_prefix('@')
             .and_then(|path| path.rsplit_once('/'))
@@ -6246,19 +6442,186 @@ impl<'a> Index<'a> {
             None if made.starts_with('#') => (Some(file), None),
             None => (Some(file), made.split('.').next()),
         };
-        let Some(facts) = target.and_then(|target| self.facts(target)) else {
+        // `local file = open_file(name)`: what a function of this file gives back can be a file.
+        if made.starts_with('#') && lua_standard_method(name) {
+            return Ids::new();
+        }
+        target.map_or_else(Ids::new, |target| self.lua_methods_of(target, table, name))
+    }
+
+    /// The members of this name in a table of the file, without one in any of its tables.
+    fn lua_methods_of(&self, target: u32, table: Option<&str>, name: &str) -> Ids {
+        let Some(facts) = self.facts(target) else {
             return Ids::new();
         };
-        let target = target.unwrap_or(file);
-        self.named_symbols(target, facts, name)
-            .filter(|(_, symbol)| {
-                *symbol.name == *name
-                    && symbol.kind().is_callable()
-                    && lua_owner(&symbol.signature, &symbol.name)
-                        .is_some_and(|(owner, _)| table.is_none_or(|table| owner == table))
-            })
-            .map(|(local, _)| self.base[target as usize] + local as u32)
-            .collect()
+        let (mut members, mut fields) = (Ids::new(), Ids::new());
+        for (local, symbol) in self.named_symbols(target, facts, name) {
+            if *symbol.name != *name || !symbol.kind().is_callable() {
+                continue;
+            }
+            let id = self.base[target as usize] + local as u32;
+            match lua_owner(&symbol.signature, &symbol.name) {
+                Some((owner, _)) if table.is_none_or(|table| owner == table) => members.push(id),
+                // `local Row = { open = function(self) end }`
+                None if table.is_none() && lua_takes_object(&symbol.signature) => fields.push(id),
+                _ => {}
+            }
+        }
+        if members.is_empty() && fields.is_empty() {
+            // `m:keys()` with `Map.keys = tablex.keys`
+            return self
+                .lua_members()
+                .get(&(target, name))
+                .into_iter()
+                .flatten()
+                .filter(|known| table.is_none_or(|table| known.table == table))
+                .filter_map(|known| self.lua_assigned(target, Some(known.table), name))
+                .collect();
+        }
+        if members.is_empty() {
+            return fields;
+        }
+        // `rows:count()` runs a method, not `function actions.count(rows)` beside it.
+        let takes = |id: &u32| lua_takes_object(&self.symbols[*id as usize].signature);
+        if members.iter().any(takes) {
+            members.retain(|id| takes(&*id));
+        }
+        members
+    }
+
+    fn lua_members(&self) -> &HashMap<(u32, &'a str), Vec<LuaMember<'a>>> {
+        self.lua_members.get_or_init(|| {
+            let mut members: HashMap<(u32, &'a str), Vec<LuaMember<'a>>> = HashMap::default();
+            for (file, surface) in self.input.surfaces.iter().enumerate() {
+                let lines = surface
+                    .as_ref()
+                    .and_then(|surface| surface.source_identity(SourceIdentityKind::LuaMembers, 0));
+                for line in lines.unwrap_or_default().lines() {
+                    let mut parts = line.split('\t');
+                    let (Some(returned), Some(table), Some(member), Some(value)) =
+                        (parts.next(), parts.next(), parts.next(), parts.next())
+                    else {
+                        continue;
+                    };
+                    members
+                        .entry((file as u32, member))
+                        .or_default()
+                        .push(LuaMember {
+                            returned: returned == "1",
+                            table,
+                            value,
+                        });
+                }
+            }
+            members
+        })
+    }
+
+    /// The function that `table.member` of a file is by its only assignment. Without a table the
+    /// one that the file returns is meant.
+    fn lua_assigned(&self, file: u32, table: Option<&str>, member: &str) -> Option<u32> {
+        let (mut file, mut table, mut member) = (file, table, member);
+        for _ in 0..4 {
+            let known = self.lua_members().get(&(file, member))?;
+            let mut stated = known
+                .iter()
+                .filter(|known| table.map_or(known.returned, |table| known.table == table));
+            let value = stated.next()?.value;
+            if value == "?" || stated.next().is_some() {
+                return None;
+            }
+            if let Some(index) = value.strip_prefix('#') {
+                let id = self.base[file as usize].checked_add(index.parse::<u32>().ok()?)?;
+                let symbol = self.symbols.get(id as usize)?;
+                return (symbol.file == file && symbol.kind.is_callable()).then_some(id);
+            }
+            (file, table, member) = match value.strip_prefix('@') {
+                Some(path) => {
+                    let (spec, member) = path.rsplit_once('/')?;
+                    (self.lua_module_file(spec)?, None, member)
+                }
+                None => {
+                    let (table, member) = value.rsplit_once('.')?;
+                    (file, Some(table), member)
+                }
+            };
+            let content = self.facts(file)?;
+            let mut declared = self
+                .named_symbols(file, content, member)
+                .filter(|(_, symbol)| {
+                    let owner = lua_owner(&symbol.signature, &symbol.name);
+                    *symbol.name == *member
+                        && symbol.kind().is_callable()
+                        && match table {
+                            Some(table) => owner.is_some_and(|(owner, _)| owner == table),
+                            None => {
+                                symbol.exported && symbol.flags & facts::FLAG_LUA_OTHER_TABLE == 0
+                            }
+                        }
+                });
+            if let Some((local, _)) = declared.next() {
+                let id = self.base[file as usize] + local as u32;
+                return declared.next().is_none().then_some(id);
+            }
+        }
+        None
+    }
+
+    /// A call whose receiver or name is a local; see [`facts::LUA_LOCAL_PREFIX`].
+    fn lua_call(&self, file: u32, imports: &Imports, reference: &Ref, payload: &str) -> Outcome {
+        let (known, elsewhere) = if let Some(receiver) = payload.strip_prefix('?') {
+            let written = Ref {
+                qualifier: Some(Name::from(receiver)),
+                ..reference.clone()
+            };
+            (self.resolve_ref(file, imports, &written), false)
+        } else if let Some(value) = payload.strip_prefix(':') {
+            // The object of another module has the methods of that module.
+            let known = self.lua_local_call(file, reference, value);
+            (known, value.contains('@'))
+        } else {
+            return self.lua_local_call(file, reference, payload);
+        };
+        if elsewhere || matches!(known, Outcome::Targets(..) | Outcome::Ambiguous) {
+            return known;
+        }
+        self.lua_only_method(file, &reference.name)
+            .map_or(known, |method| pick(&[method], Confidence::Inferred))
+    }
+
+    /// The method of this name when the project has only one; those of tests belong to their file.
+    fn lua_only_method(&self, file: u32, name: &str) -> Option<u32> {
+        if lua_standard_method(name) {
+            return None;
+        }
+        let methods = self.lua_methods().get(name)?;
+        let mut seen = methods
+            .iter()
+            .copied()
+            .filter(|&id| self.symbols[id as usize].file == file || !self.is_test(id));
+        let method = seen.next()?;
+        seen.next().is_none().then_some(method)
+    }
+
+    fn lua_methods(&self) -> &HashMap<&'a str, Ids> {
+        self.lua_methods.get_or_init(|| {
+            let mut methods: HashMap<&'a str, Ids> = HashMap::default();
+            for (file, surface) in self.input.surfaces.iter().enumerate() {
+                let Some(surface) = surface else { continue };
+                if self.file_type(file as u32) != Some(FileType::Lua) {
+                    continue;
+                }
+                for (local, symbol) in surface.symbols.iter().enumerate() {
+                    if symbol.kind().is_callable() && lua_takes_object(&symbol.signature) {
+                        methods
+                            .entry(symbol.name.as_str())
+                            .or_default()
+                            .push(self.base[file] + local as u32);
+                    }
+                }
+            }
+            methods
+        })
     }
 
     fn lua_local_call(&self, file: u32, reference: &Ref, payload: &str) -> Outcome {
@@ -6309,7 +6672,13 @@ impl<'a> Index<'a> {
                             && symbol.flags & facts::FLAG_LUA_OTHER_TABLE == 0
                     })
                     .collect();
-                if found.is_empty() {
+                if let Some(function) = found
+                    .is_empty()
+                    .then(|| self.lua_assigned(target, None, member))
+                    .flatten()
+                {
+                    pick(&[function], confidence)
+                } else if found.is_empty() {
                     self.lua_imported_member(target, None, member, reference)
                 } else {
                     pick_members(self, found, confidence, reference.arity)
@@ -7211,7 +7580,10 @@ impl<'a> Index<'a> {
                 .binding(file, reference.scope, head, reference.line, reference.byte)
                 .is_some();
         // `db::Env::Default()`: the head is a path through namespaces.
-        let plain_head = chain.len() == 1 && (is_identifier(head) || cpp_qualified) && !shadowed;
+        let plain_head = chain.len() == 1
+            && (is_identifier(head) || cpp_qualified)
+            && !shadowed
+            && !self.swift_open_type(file, reference.scope, head);
         if plain_head
             && reference.kind == RefKind::Call
             && let Some(Target::Module(module)) = imports.names.get(head)
@@ -7263,7 +7635,7 @@ impl<'a> Index<'a> {
             .map(|(types, confidence)| Receiver::Known(types, confidence));
         if stated.is_none()
             && self.file_type(file) == Some(FileType::Java)
-            && cast_type(qualifier).is_some()
+            && cast_head(qualifier).is_some_and(|(head, _)| cast_type(head).is_some())
         {
             return Outcome::External;
         }
@@ -7455,12 +7827,15 @@ impl<'a> Index<'a> {
             }
         }
         // 5b. Receiver chain through calls and getters (`Builder::new().depth(1).build()`).
+        // `(new Row())->load()->name()` of PHP starts in brackets.
+        let bracketed = (self.file_type(file) == Some(FileType::Php) && qualifier.starts_with('('))
+            .then(|| dotted.replace(" .", "."));
         if !go
             && stated.is_none()
             && let Some(steps) = if rust {
                 chains::indexed_steps(qualifier)
             } else {
-                chains::receiver_steps(qualifier)
+                chains::receiver_steps(bracketed.as_deref().unwrap_or(qualifier))
             }
             && (rust || steps.len() > 1)
             && (steps
@@ -7562,6 +7937,8 @@ impl<'a> Index<'a> {
                     .unwrap_or(Outcome::External);
             }
             if let Receiver::Known(types, confidence) = receiver {
+                let confidence =
+                    self.php_confidence(file, imports, reference, &chain, &types, confidence);
                 let mut targets = Vec::new();
                 for &type_symbol in &types {
                     let mut members = self.members(type_symbol, name);
@@ -7659,7 +8036,12 @@ impl<'a> Index<'a> {
                         && self.members(type_symbol, name).iter().any(|&member| {
                             self.symbols[member as usize].signature.contains("virtual")
                         });
-                    if self.symbols[type_symbol as usize].kind.is_abstract() || virtual_member {
+                    // A Ruby object with a module mixed in is none of the other classes with it.
+                    let mixed = self.file_type(self.symbols[type_symbol as usize].file)
+                        == Some(FileType::Ruby);
+                    if self.symbols[type_symbol as usize].kind.is_abstract() && !mixed
+                        || virtual_member
+                    {
                         let implementations = self
                             .implementations
                             .get(&type_symbol)
@@ -7676,7 +8058,16 @@ impl<'a> Index<'a> {
                             if self.is_test(implementation) && !caller_is_test {
                                 continue;
                             }
-                            let members = self.members_direct(implementation, name);
+                            let mut members = self.members_direct(implementation, name);
+                            // `run(row)` of an interface is no `run(row, 1)` of a class.
+                            if matches!(
+                                self.file_type(file),
+                                Some(FileType::Java | FileType::CSharp)
+                            ) {
+                                members.retain(|&mut member| {
+                                    self.takes_count(member, reference.arity)
+                                });
+                            }
                             if !members.is_empty() {
                                 dispatched += 1;
                             }
@@ -7752,12 +8143,20 @@ impl<'a> Index<'a> {
                         return exact(*only);
                     }
                 }
-                let owner = types
-                    .first()
-                    .map(|&owner| self.symbols[owner as usize].name.as_str());
-                return self
-                    .extension(file, imports, reference.scope, name, owner)
-                    .unwrap_or(Outcome::Unresolved);
+                // A Ruby class with `method_missing` hands on what it does not have: the call goes
+                // to an object nobody names.
+                let hands_on = self.file_type(file) == Some(FileType::Ruby)
+                    && types
+                        .iter()
+                        .any(|&owner| !self.members(owner, "method_missing").is_empty());
+                if !hands_on {
+                    let owner = types
+                        .first()
+                        .map(|&owner| self.symbols[owner as usize].name.as_str());
+                    return self
+                        .extension(file, imports, reference.scope, name, owner)
+                        .unwrap_or(Outcome::Unresolved);
+                }
             }
         }
         // C++ operators are matched only on a known receiver type; an unresolved receiver must
@@ -7797,8 +8196,22 @@ impl<'a> Index<'a> {
         } else {
             Reach::Root
         };
+        let ruby = self.file_type(file) == Some(FileType::Ruby);
+        if ruby
+            && self
+                .by_name
+                .get(name)
+                .is_some_and(|named| named.len() > ruby::MOST_NAMED)
+        {
+            return Outcome::Unresolved;
+        }
         let found = self.unique_fallback(imports, name, reach, file, reference.scope, |s| {
-            self.symbols[s as usize].kind == SymKind::Method
+            let symbol = &self.symbols[s as usize];
+            symbol.kind == SymKind::Method
+                && (!ruby
+                    || (symbol.file == file
+                        || symbol.parent != NONE && self.ruby_loads(file, symbol.file))
+                        && self.ruby_takes(s, reference.arity))
         });
         // A parameter of a script has no type: `res.download()` is the one method of that name
         // which the imports of the file lead to, over as many modules as it takes.
@@ -7847,6 +8260,27 @@ impl<'a> Index<'a> {
         reached.contains(&wanted).then_some(method)
     }
 
+    /// The signature of a symbol with its whole parameter list, also where it had to be shortened.
+    fn header(&self, symbol: u32) -> &str {
+        let declared = &self.symbols[symbol as usize];
+        let index = symbol - self.base[declared.file as usize];
+        self.surface(declared.file)
+            .and_then(|surface| surface.source_identity(SourceIdentityKind::Parameters, index))
+            .unwrap_or(&declared.signature)
+    }
+
+    /// Whether the parameters of a method take this many arguments, as far as it shows them.
+    fn takes_count(&self, method: u32, arity: u8) -> bool {
+        let symbol = &self.symbols[method as usize];
+        let count = usize::from(arity);
+        arity == facts::NO_ARITY
+            || parameter_count(self.header(method), &symbol.name).is_none_or(
+                |(required, total, variadic)| {
+                    (required..=total).contains(&count) || variadic && count + 1 >= required
+                },
+            )
+    }
+
     /// Overload selection by argument count: the single candidate accepting `arity` is exact;
     /// otherwise the accepting candidates (all when none accepts) are inferred, since argument
     /// types decide, which names alone cannot.
@@ -7882,17 +8316,7 @@ impl<'a> Index<'a> {
         let accepting: Ids = candidates
             .iter()
             .copied()
-            .filter(|&candidate| {
-                let symbol = &self.symbols[candidate as usize];
-                arity != facts::NO_ARITY
-                    && parameter_count(&symbol.signature, &symbol.name).is_none_or(
-                        |(required, total, variadic)| {
-                            let arity = usize::from(arity);
-                            (required..=total).contains(&arity)
-                                || (variadic && arity + 1 >= required)
-                        },
-                    )
-            })
+            .filter(|&candidate| arity != facts::NO_ARITY && self.takes_count(candidate, arity))
             .collect();
         // `with()` means the method without parameters, whatever `with(Row...)` would take.
         if arity == 0 && accepting.len() > 1 && jvm::is_class_based(language) {
@@ -8045,7 +8469,8 @@ impl<'a> Index<'a> {
         // `if (this.disk instanceof Remote) this.disk.fetch()`: the longest tested part of the
         // chain has the type of the test.
         let mut fields = &chain[1..];
-        let tested = (self.is_ecmascript(file) && chain.len() > 1)
+        let tests_fields = self.is_ecmascript(file) || self.file_type(file) == Some(FileType::Php);
+        let tested = (tests_fields && chain.len() > 1)
             .then(|| {
                 (2..=chain.len()).rev().find_map(|length| {
                     self.binding(
@@ -8610,6 +9035,15 @@ impl<'a> Index<'a> {
         if binding.type_name.starts_with(facts::NARROWED_PREFIX) {
             return self.narrowed(file, binding);
         }
+        if self.file_type(file) == Some(FileType::Php) {
+            // A new value that nobody states.
+            if binding.type_name == facts::HIDING_BINDING {
+                return None;
+            }
+            if php::is_check(binding) {
+                return self.php_checked(file, imports, scope, binding);
+            }
+        }
         if let Some(expression) = binding.type_name.strip_prefix(facts::TYPEOF_PREFIX) {
             if let Some(path) = expression
                 .strip_suffix(facts::STEP_ITEM)
@@ -8722,6 +9156,18 @@ impl<'a> Index<'a> {
             && let Some(types) = self.ruby_constant(file, scope, class)
         {
             return Some((types, confidence));
+        }
+        // `shop_class.new()` is one of the class that `shop_class` holds.
+        if self.file_type(file) == Some(FileType::Ruby)
+            && binding.type_name.ends_with(".new()")
+            && let Some(steps) = chains::receiver_steps(&binding.type_name)
+            && steps.len() > 1
+        {
+            let reference =
+                receiver_call(&binding.type_name, scope, binding.line, binding.value_byte);
+            if let Ok(types) = self.chain_type(file, imports, &reference, &steps) {
+                return Some((types, Confidence::Inferred));
+            }
         }
         if let Some(call) = binding.type_name.strip_prefix(facts::YIELD_PREFIX) {
             return self
@@ -8845,7 +9291,7 @@ impl<'a> Index<'a> {
                 }
             }
             // `mount(): this` returns the receiver, whichever type declares it.
-            if self.returns_receiver(callee_file, result)
+            if self.method_returns_receiver(callee, result)
                 && let Some(steps) = reference
                     .qualifier
                     .as_deref()
@@ -8913,9 +9359,17 @@ impl<'a> Index<'a> {
         );
         // A Go local is visible behind its declaration: `x := x.Next()` reads the outer `x`.
         let go = self.file_type(file) == Some(FileType::Go);
+        // Ruby `a = Row.new; a.sell; a = Other.new`: on one line the place decides.
+        let ruby = self.file_type(file) == Some(FileType::Ruby);
         let active = |binding: &Binding| {
             binding.line <= line
                 && *binding.name == *name
+                && (!ruby
+                    || binding.line < line
+                    || binding.visibility.is_some()
+                    || byte == facts::NO_BYTE
+                    || binding.value_byte == facts::NO_BYTE
+                    || binding.value_byte <= byte)
                 && (!go || byte == facts::NO_BYTE || binding.value_byte < byte)
                 && (!ordered_writes
                     || byte == facts::NO_BYTE
@@ -9246,10 +9700,11 @@ impl<'a> Index<'a> {
         };
         // Ruby reopens classes and modules in several files: the parts are one constant.
         if matches!(family, None | Some(FileType::Ruby)) {
-            let parts: Ids = named.iter().copied().filter(eligible).collect();
-            if let [first, _, ..] = parts[..]
+            // The first that is no part ends the search.
+            let mut parts = named.iter().copied().filter(eligible);
+            if let (Some(first), Some(second)) = (parts.next(), parts.next())
                 && self.file_type(self.symbols[first as usize].file) == Some(FileType::Ruby)
-                && parts.iter().all(|&symbol| {
+                && [first, second].into_iter().chain(parts).all(|symbol| {
                     let symbol = &self.symbols[symbol as usize];
                     symbol.kind.is_type()
                         && symbol.qualified == self.symbols[first as usize].qualified
@@ -9366,6 +9821,10 @@ impl<'a> Index<'a> {
                 // Scoped Rust implementation refs encode generic parameter bounds, not a
                 // concrete `impl Trait for Type` declaration.
                 if self.file_type(file) == Some(FileType::Rust) && reference.scope.is_some() {
+                    continue;
+                }
+                // `extend Shop::Dsl` in a Ruby block has the module as qualifier, no type.
+                if self.file_type(file) == Some(FileType::Ruby) && reference.scope.is_none() {
                     continue;
                 }
                 // `class C implements Outer.I` names the implementing type by scope; Rust
@@ -9542,6 +10001,7 @@ impl<'a> Index<'a> {
         self.types_by_name = HashMap::default();
         self.by_module = HashMap::default();
         self.ruby = std::sync::OnceLock::new();
+        self.ruby_below = std::sync::OnceLock::new();
         self.types = HashMap::default();
         self.file_imports = Vec::new();
         crate::infra::alloc_stats::stage("graph-free");
@@ -10255,8 +10715,20 @@ fn split_list(text: &str) -> Vec<&str> {
     parts
 }
 
-/// `Row` of the receiver `((Row<A>) value)`.
+/// `((Row) value)` of the receiver `((Row) value).cells().size()`, and the steps behind it.
+fn cast_head(receiver: &str) -> Option<(&str, &str)> {
+    let close = receiver
+        .starts_with("((")
+        .then(|| chains::closing(receiver.as_bytes(), 0, b'(', b')'))
+        .flatten()?;
+    Some(receiver.split_at(close + 1))
+}
+
+/// `Row` of the receiver `((Row<A>) value)`; the steps behind a cast are no part of it.
 fn cast_type(receiver: &str) -> Option<&str> {
+    if !cast_head(receiver)?.1.is_empty() {
+        return None;
+    }
     let (written, value) = receiver
         .strip_prefix("((")?
         .strip_suffix(')')?
@@ -10499,6 +10971,55 @@ fn lua_owner<'s>(signature: &'s str, name: &str) -> Option<(&'s str, char)> {
     // `a.b.c` nested tables: the last table names the owner.
     let table = table.rsplit('.').next().unwrap_or(table);
     is_identifier(table).then_some((table, separator))
+}
+
+/// `function Row:open(a)`, `function Row.open(self, a)` and `open = function(self, a)`, but no
+/// `local function open(self)`, which no object has.
+fn lua_takes_object(signature: &str) -> bool {
+    let Some((head, parameters)) = signature.split_once('(') else {
+        return false;
+    };
+    let first = parameters.split([',', ')']).next().unwrap_or_default();
+    !head.starts_with("local ")
+        && (first.trim() == "self" || head.starts_with("function ") && head.contains(':'))
+}
+
+/// The methods of texts and files, which any value can have.
+fn lua_standard_method(name: &str) -> bool {
+    matches!(
+        name,
+        "byte"
+            | "char"
+            | "close"
+            | "dump"
+            | "find"
+            | "flush"
+            | "format"
+            | "gmatch"
+            | "gsub"
+            | "len"
+            | "lines"
+            | "lower"
+            | "match"
+            | "pack"
+            | "packsize"
+            | "read"
+            | "rep"
+            | "reverse"
+            | "seek"
+            | "setvbuf"
+            | "sub"
+            | "unpack"
+            | "upper"
+            | "write"
+    )
+}
+
+/// `Map.keys = tablex.keys`; see [`SourceIdentityKind::LuaMembers`].
+struct LuaMember<'a> {
+    returned: bool,
+    table: &'a str,
+    value: &'a str,
 }
 
 /// Object of a JavaScript member function: `app.enabled = function enabled(x)` gives

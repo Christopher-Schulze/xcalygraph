@@ -1381,7 +1381,7 @@ impl<'a> Skim<'a> {
                     .to_owned()
             };
             let signature = facts::clip(
-                &engine::compact_parameters(&format!("{prefix}{trimmed}"), &def.name, 160),
+                &engine::compact_patterns(&format!("{prefix}{trimmed}"), &def.name, 160, false),
                 160,
             );
             symbols.push(Symbol {

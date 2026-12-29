@@ -4,28 +4,98 @@
 
 use super::*;
 
-/// Built-in types by the types above them, except `Any`.
-const BUILTIN: [(&str, &[&str]); 24] = [
-    ("Int64", &["Int", "Integer", "Signed", "Real", "Number"]),
-    ("Int", &["Int64", "Integer", "Signed", "Real", "Number"]),
+/// Built-in types with every type above them except `Any`. Nothing is decided for a type without a
+/// row, and each name on the right has its own.
+const BUILTIN: [(&str, &[&str]); 69] = [
+    ("Number", &[]),
+    ("Real", &["Number"]),
+    ("Complex", &["Number"]),
+    ("Integer", &["Real", "Number"]),
+    ("Rational", &["Real", "Number"]),
+    ("AbstractFloat", &["Real", "Number"]),
+    ("AbstractIrrational", &["Real", "Number"]),
+    ("Irrational", &["AbstractIrrational", "Real", "Number"]),
     ("Bool", &["Integer", "Real", "Number"]),
+    ("Signed", &["Integer", "Real", "Number"]),
+    ("Unsigned", &["Integer", "Real", "Number"]),
+    ("Int", &["Int64", "Signed", "Integer", "Real", "Number"]),
+    ("Int64", &["Int", "Signed", "Integer", "Real", "Number"]),
+    ("Int8", &["Signed", "Integer", "Real", "Number"]),
+    ("Int16", &["Signed", "Integer", "Real", "Number"]),
+    ("Int32", &["Signed", "Integer", "Real", "Number"]),
+    ("Int128", &["Signed", "Integer", "Real", "Number"]),
+    ("BigInt", &["Signed", "Integer", "Real", "Number"]),
+    ("UInt", &["UInt64", "Unsigned", "Integer", "Real", "Number"]),
+    ("UInt64", &["UInt", "Unsigned", "Integer", "Real", "Number"]),
+    ("UInt8", &["Unsigned", "Integer", "Real", "Number"]),
+    ("UInt16", &["Unsigned", "Integer", "Real", "Number"]),
+    ("UInt32", &["Unsigned", "Integer", "Real", "Number"]),
+    ("UInt128", &["Unsigned", "Integer", "Real", "Number"]),
+    ("Float16", &["AbstractFloat", "Real", "Number"]),
+    ("Float32", &["AbstractFloat", "Real", "Number"]),
     ("Float64", &["AbstractFloat", "Real", "Number"]),
+    ("BigFloat", &["AbstractFloat", "Real", "Number"]),
+    ("AbstractString", &[]),
     ("String", &["AbstractString"]),
+    ("SubString", &["AbstractString"]),
+    ("AbstractChar", &[]),
     ("Char", &["AbstractChar"]),
     ("Symbol", &[]),
     ("Nothing", &[]),
+    ("Missing", &[]),
     ("Pair", &[]),
     ("Tuple", &[]),
+    ("NamedTuple", &[]),
+    ("Generator", &[]),
+    ("Callable", &[]),
     ("Function", &["Callable"]),
     ("Type", &["DataType", "Callable"]),
+    ("DataType", &["Type", "Callable"]),
+    ("AbstractArray", &[]),
+    ("AbstractVector", &["AbstractArray"]),
+    ("AbstractMatrix", &["AbstractArray"]),
+    ("DenseArray", &["AbstractArray"]),
+    (
+        "DenseVector",
+        &["DenseArray", "AbstractVector", "AbstractArray"],
+    ),
+    (
+        "DenseMatrix",
+        &["DenseArray", "AbstractMatrix", "AbstractArray"],
+    ),
+    ("Array", &["DenseArray", "AbstractArray"]),
     (
         "Vector",
         &[
             "Array",
-            "AbstractVector",
-            "AbstractArray",
             "DenseVector",
             "DenseArray",
+            "AbstractVector",
+            "AbstractArray",
+        ],
+    ),
+    (
+        "Matrix",
+        &[
+            "Array",
+            "DenseMatrix",
+            "DenseArray",
+            "AbstractMatrix",
+            "AbstractArray",
+        ],
+    ),
+    ("AbstractRange", &["AbstractVector", "AbstractArray"]),
+    (
+        "OrdinalRange",
+        &["AbstractRange", "AbstractVector", "AbstractArray"],
+    ),
+    (
+        "AbstractUnitRange",
+        &[
+            "OrdinalRange",
+            "AbstractRange",
+            "AbstractVector",
+            "AbstractArray",
         ],
     ),
     (
@@ -38,20 +108,78 @@ const BUILTIN: [(&str, &[&str]); 24] = [
             "AbstractArray",
         ],
     ),
-    ("Dict", &["AbstractDict"]),
-    ("Set", &["AbstractSet"]),
-    ("Array", &["AbstractArray", "DenseArray"]),
-    ("Matrix", &["Array", "AbstractMatrix", "AbstractArray"]),
-    ("Integer", &["Real", "Number"]),
-    ("AbstractFloat", &["Real", "Number"]),
-    ("Real", &["Number"]),
-    ("AbstractVector", &["AbstractArray"]),
+    (
+        "StepRange",
+        &[
+            "OrdinalRange",
+            "AbstractRange",
+            "AbstractVector",
+            "AbstractArray",
+        ],
+    ),
+    (
+        "LinRange",
+        &["AbstractRange", "AbstractVector", "AbstractArray"],
+    ),
+    (
+        "StepRangeLen",
+        &["AbstractRange", "AbstractVector", "AbstractArray"],
+    ),
     ("AbstractDict", &[]),
-    ("AbstractString", &[]),
+    ("Dict", &["AbstractDict"]),
+    ("IdDict", &["AbstractDict"]),
+    ("AbstractSet", &[]),
+    ("Set", &["AbstractSet"]),
+    ("BitSet", &["AbstractSet"]),
+    ("Ordering", &[]),
+    ("ForwardOrdering", &["Ordering"]),
+    ("ReverseOrdering", &["Ordering"]),
 ];
+
+/// Built-in types that stand for the types below them, some of them of a package.
+fn is_open(name: &str) -> bool {
+    name.starts_with("Abstract")
+        || matches!(
+            name,
+            "Number"
+                | "Real"
+                | "Integer"
+                | "Signed"
+                | "Unsigned"
+                | "Callable"
+                | "Function"
+                | "Ordering"
+                | "DenseArray"
+                | "DenseVector"
+                | "DenseMatrix"
+                | "OrdinalRange"
+        )
+}
+
+/// Whether a value of the built-in type `given` goes to `wanted`; nothing if some values do or a
+/// type is unknown. Two types have values in common only if a type stands below both: `Vector`
+/// below `Array` and `AbstractVector`.
+fn builtin_passes(given: &str, wanted: &str) -> Option<bool> {
+    if given == wanted {
+        return Some(true);
+    }
+    let above = builtin(given)?;
+    if above.contains(&wanted) {
+        return Some(true);
+    }
+    builtin(wanted)?;
+    let shared = BUILTIN.iter().any(|(name, above)| {
+        let below = |other: &str| *name == other || above.contains(&other);
+        below(given) && below(wanted)
+    });
+    (!shared).then_some(false)
+}
 
 /// More methods than an answer names; the caller then names none.
 const METHODS: usize = 4;
+
+/// Types above a type; longer chains are a cycle.
+const CHAIN: usize = 16;
 
 /// The modules of the Julia files. `include` puts a file into the module that says it, and a
 /// module that imports `nv` from `Graphs` adds methods to the function of `Graphs`.
@@ -78,8 +206,19 @@ struct Method<'t> {
 struct Parameter<'t> {
     /// The type without its parameters; nothing for any value.
     kind: Option<&'t str>,
+    /// `AbstractArray{Pair}`, `Tuple{}`: the type alone does not say that a value fits.
+    limited: bool,
     optional: bool,
     variadic: bool,
+}
+
+/// What the way from a call to its methods leaves behind.
+#[derive(Default)]
+pub(super) struct Followed {
+    /// Names of types that led to other names.
+    aliases: usize,
+    /// The call names a type, which of its constructors runs is open.
+    pub(super) open: bool,
 }
 
 /// What is known of an argument or of the type of a parameter.
@@ -100,7 +239,7 @@ impl<'a> Index<'a> {
         reference: &Ref,
         forms: &str,
         outcome: &Outcome,
-        depth: usize,
+        followed: &mut Followed,
     ) -> Option<Outcome> {
         if forms == "!" {
             let nested = matches!(outcome, Outcome::Targets(targets, _) if targets
@@ -108,10 +247,18 @@ impl<'a> Index<'a> {
                 .all(|&(target, _)| self.julia_local(target)));
             return (!nested).then_some(Outcome::External);
         }
+        let (curly, forms) = forms
+            .strip_prefix('{')
+            .and_then(|rest| rest.split_once('}'))
+            .map_or((0, forms), |(count, forms)| {
+                (count.parse().unwrap_or(0), forms)
+            });
         // `const Graph = SimpleGraphs.SimpleGraph`: the call makes a `SimpleGraph`.
-        if let Some(meant) = self.julia_alias(file, imports, &reference.name, outcome)
-            && depth < 3
+        if followed.aliases < 3
+            && let Some((meant, curly)) =
+                self.julia_alias(file, imports, &reference.name, outcome, curly)
         {
+            followed.aliases += 1;
             let mut renamed = reference.clone();
             renamed.name = meant.into();
             renamed.qualifier = None;
@@ -119,9 +266,9 @@ impl<'a> Index<'a> {
                 file,
                 imports,
                 &renamed,
-                forms,
+                &format!("{{{curly}}}{forms}"),
                 &Outcome::Unresolved,
-                depth + 1,
+                followed,
             );
         }
         // `Structures.push!(s, 1)` names the package or module.
@@ -136,8 +283,11 @@ impl<'a> Index<'a> {
             // A function of the enclosing function hides the package's.
             if targets.iter().any(|&(target, _)| {
                 self.symbols.get(target as usize).is_none_or(|symbol| {
+                    // `MinHeap(xs) = ..` gives `const MinHeap{T} = ..` a constructor.
+                    let named = symbol.kind == SymKind::Const
+                        && own_parameters(symbol.signature.as_str()) > 0;
                     self.file_type(symbol.file) != Some(FileType::Julia)
-                        || !(symbol.kind.is_callable() || symbol.kind.is_type())
+                        || !(named || symbol.kind.is_callable() || symbol.kind.is_type())
                         || self.julia_local(target)
                 })
             }) {
@@ -146,12 +296,6 @@ impl<'a> Index<'a> {
         } else if named.is_none() && !matches!(outcome, Outcome::Ambiguous | Outcome::Unresolved) {
             return None;
         }
-        let (curly, forms) = forms
-            .strip_prefix('{')
-            .and_then(|rest| rest.split_once('}'))
-            .map_or((0, forms), |(count, forms)| {
-                (count.parse().unwrap_or(0), forms)
-            });
         let mut candidates =
             self.julia_candidates(file, imports, &reference.name, named.as_deref());
         self.julia_same_function(file, imports, reference, &mut candidates);
@@ -235,11 +379,14 @@ impl<'a> Index<'a> {
                 .then_some(Outcome::External),
             ([only], _) => Some(targets_of(&[*only], Confidence::Exact)),
             (all, _) if all.len() <= METHODS => Some(targets_of(all, Confidence::Inferred)),
-            // Whichever constructor runs, it makes one of the type, and every method belongs to the
+            // Whichever constructor runs, the call uses the type, and every method belongs to the
             // declared function; else the method that takes whatever the others take says what the
             // call does.
             (all, _) => match made {
-                Some(made) => Some(targets_of(&[made], Confidence::Exact)),
+                Some(made) => {
+                    followed.open = self.symbols[made as usize].kind.is_type();
+                    Some(targets_of(&[made], Confidence::Exact))
+                }
                 None => self
                     .julia_general(all, arguments.len().max(1))
                     .map(|general| targets_of(&[general], Confidence::Inferred)),
@@ -247,20 +394,23 @@ impl<'a> Index<'a> {
         }
     }
 
-    /// The type behind a constant that only gives it another name.
+    /// The type behind a constant that only gives it another name, and how many of its parameters
+    /// a call with `curly` parameters of the constant names.
     fn julia_alias(
         &self,
         file: u32,
         imports: &Imports,
         name: &str,
         outcome: &Outcome,
-    ) -> Option<&str> {
+        curly: usize,
+    ) -> Option<(&str, usize)> {
         let constant = match outcome {
-            Outcome::Targets(targets, _) => match targets.as_slice() {
+            // `MinHeap{Int}()` never runs `MinHeap(xs)`, which has no parameters.
+            Outcome::Targets(targets, _) if curly == 0 => match targets.as_slice() {
                 [(target, _)] => *target,
                 _ => return None,
             },
-            Outcome::External | Outcome::Ambiguous | Outcome::Unresolved => {
+            _ => {
                 if !name.starts_with(char::is_uppercase) {
                     return None;
                 }
@@ -271,6 +421,7 @@ impl<'a> Index<'a> {
                 let mut constants = self.by_name.get(name)?.iter().copied().filter(|&symbol| {
                     let symbol = &self.symbols[symbol as usize];
                     self.file_type(symbol.file) == Some(FileType::Julia)
+                        && (curly == 0 || !symbol.kind.is_callable())
                         && (visible(symbol.file)
                             || package(&self.input.files[symbol.file as usize].path) == own)
                 });
@@ -285,11 +436,17 @@ impl<'a> Index<'a> {
             .symbols
             .get(constant as usize)
             .filter(|symbol| symbol.kind == SymKind::Const)?;
-        let (_, value) = symbol.signature.split_once('=')?;
-        let path = head(value.split('#').next().unwrap_or(value));
+        let signature = symbol.signature.as_str();
+        // `MinHeap(xs)` leaves the parameter of `const MinHeap{T} = Heap{T, Forward}` open.
+        if curly < own_parameters(signature) {
+            return None;
+        }
+        let (_, value) = signature.split_once('=')?;
+        let value = value.split('#').next().unwrap_or(value).trim();
+        let path = head(value);
         let meant = path.rsplit('.').next().unwrap_or(path);
         (is_julia_nominal_type(path) && meant != name && meant.starts_with(char::is_uppercase))
-            .then_some(meant)
+            .then_some((meant, parameters_of(value).unwrap_or(curly)))
     }
 
     fn julia_modules(&self) -> &JuliaModules<'a> {
@@ -526,8 +683,29 @@ impl<'a> Index<'a> {
         if let Some(binding) =
             self.binding(file, reference.scope, name, reference.line, reference.byte)
         {
-            let head = head(&binding.type_name);
-            return match self.julia_nominal_type(file, imports, reference.scope, head) {
+            let written = head(&binding.type_name);
+            // `o::Ord` of `where {Ord<:Ordering}` is an `Ordering`.
+            let head = reference
+                .scope
+                .and_then(|scope| {
+                    self.symbols
+                        .get((self.base[file as usize] + scope) as usize)
+                })
+                .and_then(|symbol| {
+                    variables(symbol.signature.as_str())
+                        .into_iter()
+                        .find(|(variable, _)| *variable == written)?
+                        .1
+                })
+                .unwrap_or(written);
+            let (head, declared) = match of_base(head) {
+                Some(last) => (last, None),
+                None => (
+                    head,
+                    self.julia_nominal_type(file, imports, reference.scope, head),
+                ),
+            };
+            return match declared {
                 Some(symbol)
                     if matches!(
                         self.symbols[symbol as usize].kind,
@@ -540,6 +718,14 @@ impl<'a> Index<'a> {
                 None if builtin(head).is_some() => Kind::Builtin(head),
                 None => Kind::Unknown,
             };
+        }
+        // The orders of `Base.Order`.
+        if matches!(name, "Forward" | "Reverse") && !self.by_name.contains_key(name) {
+            return Kind::Builtin(if name == "Forward" {
+                "ForwardOrdering"
+            } else {
+                "ReverseOrdering"
+            });
         }
         // `load(Row, path)` passes the type itself.
         let is_type = name.starts_with(char::is_uppercase)
@@ -559,6 +745,13 @@ impl<'a> Index<'a> {
         let Some(name) = kind else {
             return Kind::Unknown;
         };
+        if let Some(name) = of_base(name) {
+            return if builtin(name).is_some() {
+                Kind::Builtin(name)
+            } else {
+                Kind::Unknown
+            };
+        }
         let imports = &self.file_imports[file as usize];
         let scope = Some(method - self.base[file as usize]);
         match self.julia_nominal_type(file, imports, scope, name) {
@@ -571,28 +764,61 @@ impl<'a> Index<'a> {
                 Kind::Project(symbol)
             }
             Some(_) => Kind::Unknown,
-            None if is_builtin(name) => Kind::Builtin(name),
+            None if builtin(name).is_some() => Kind::Builtin(name),
             None => Kind::Unknown,
         }
+    }
+
+    /// The type outside of the project that a type of it stands below, `Any` without one; nothing
+    /// if the signature does not show it.
+    fn julia_base(&self, symbol: u32) -> Option<&str> {
+        let mut last = symbol;
+        for _ in 0..CHAIN {
+            match self.supertypes.get(&last).and_then(|above| above.first()) {
+                Some(&above) => last = above,
+                None => break,
+            }
+        }
+        let signature = self.symbols.get(last as usize)?.signature.as_str();
+        // `struct Row{T<:Real} <: AbstractDict{T, Int}`
+        let mut depth = 0usize;
+        for (at, ch) in signature.char_indices() {
+            match ch {
+                '{' | '(' => depth += 1,
+                '}' | ')' => depth = depth.saturating_sub(1),
+                '…' => return None,
+                '<' if depth == 0 && signature[at..].starts_with("<:") => {
+                    let base = head(&signature[at + 2..]);
+                    let base = base.split_whitespace().next()?;
+                    return Some(of_base(base).unwrap_or(base));
+                }
+                _ => {}
+            }
+        }
+        Some("Any")
     }
 
     /// Whether a value of type `given` goes to a parameter of type `wanted`; nothing if open.
     fn julia_passes(&self, given: Kind, wanted: Kind) -> Option<bool> {
         match (given, wanted) {
-            (Kind::Builtin(given), Kind::Builtin(wanted)) => {
-                Some(given == wanted || builtin(given).is_some_and(|above| above.contains(&wanted)))
-            }
-            (Kind::Builtin(_), Kind::Project(_)) => Some(false),
+            (Kind::Builtin(given), Kind::Builtin(wanted)) => builtin_passes(given, wanted),
+            // A value declared as `AbstractDict` may be of a type of the package below it.
+            (Kind::Builtin(given), Kind::Project(_)) if !is_open(given) => Some(false),
+            (Kind::Builtin(given), Kind::Project(wanted)) => match self.julia_base(wanted)? {
+                "Any" => Some(false),
+                base => builtin_passes(base, given).filter(|passes| !passes),
+            },
             (Kind::Project(given), Kind::Project(wanted)) => {
                 // A declared interface may hold any type below it.
                 (self.julia_subtype_of(given, wanted))
                     .then_some(true)
                     .or_else(|| (!self.julia_subtype_of(wanted, given)).then_some(false))
             }
-            // Types of a package have an abstract type above them, if any.
-            (Kind::Project(_), Kind::Builtin(wanted)) => (!wanted.starts_with("Abstract")
-                && !matches!(wanted, "Callable" | "Real" | "Number" | "Integer"))
-            .then_some(false),
+            (Kind::Project(_), Kind::Builtin(wanted)) if !is_open(wanted) => Some(false),
+            (Kind::Project(given), Kind::Builtin(wanted)) => match self.julia_base(given)? {
+                "Any" => Some(false),
+                base => builtin_passes(base, wanted),
+            },
             (Kind::Unknown, _) | (_, Kind::Unknown) => None,
         }
     }
@@ -657,12 +883,13 @@ impl<'a> Index<'a> {
                 narrower |= second.variadic && !first.variadic;
                 continue;
             }
+            let limited = first.limited;
             let first = self.julia_kind(
                 self.symbols[stricter_symbol as usize].file,
                 stricter_symbol,
                 first.kind,
             );
-            if self.julia_passes(argument, first) != Some(true) {
+            if limited || self.julia_passes(argument, first) != Some(true) {
                 return false;
             }
             let below = second.kind.is_none_or(|name| name == "Any")
@@ -738,15 +965,30 @@ fn builtin(name: &str) -> Option<&'static [&'static str]> {
         .map(|&(_, above)| above)
 }
 
-fn is_builtin(name: &str) -> bool {
-    BUILTIN
-        .iter()
-        .any(|(known, above)| *known == name || above.contains(&name))
+/// `Ordering` of `Base.Ordering` and `Base.Order.Ordering`.
+fn of_base(name: &str) -> Option<&str> {
+    let (module, last) = name.rsplit_once('.')?;
+    (module.split('.').next() == Some(JULIA_BASE_MODULE)).then_some(last)
 }
 
 /// `Pair` of `Pair{K, V}`.
 fn head(name: &str) -> &str {
     name.split('{').next().unwrap_or(name).trim()
+}
+
+/// How many parameters `const MinHeap{T} = ..` gives its own name.
+fn own_parameters(signature: &str) -> usize {
+    signature
+        .split_once('=')
+        .and_then(|(name, _)| parameters_of(name))
+        .unwrap_or(0)
+}
+
+/// 2 for `Heap{T, Forward}`; nothing without brackets.
+fn parameters_of(written: &str) -> Option<usize> {
+    let open = written.find('{')?;
+    let end = open + closing(&written[open..])?;
+    Some(split(&written[open + 1..end - 1])?.len())
 }
 
 /// `inc!(ct::Accumulator{T, V}, x, n = 1) where {T, V} = …`, `function Stack{T}(xs...) where T`.
@@ -779,7 +1021,23 @@ fn method<'t>(signature: &'t str, name: &str) -> Option<Method<'t>> {
             Some(part) => (part, true),
             None => (part, false),
         };
-        let kind = part.rsplit_once("::").map(|(_, kind)| head(kind));
+        let written = part.rsplit_once("::").map(|(_, kind)| kind.trim());
+        let kind = written.map(head);
+        // `Row{K, V}` takes every `Row` where `K` and `V` are free.
+        let limited = written.is_some_and(|written| {
+            let Some(open) = written.find('{') else {
+                return false;
+            };
+            let inside = written[open + 1..].strip_suffix('}').unwrap_or_default();
+            let parts = split(inside).unwrap_or_default();
+            parts.is_empty()
+                || parts.iter().any(|part| {
+                    !variables.iter().any(|(variable, bound)| {
+                        *variable == part.trim()
+                            && (bound.is_none() || builtin(head(written)).is_none())
+                    })
+                })
+        });
         let kind = match variables
             .iter()
             .find(|(variable, _)| Some(*variable) == kind)
@@ -789,6 +1047,7 @@ fn method<'t>(signature: &'t str, name: &str) -> Option<Method<'t>> {
         };
         parameters.push(Parameter {
             kind: kind.filter(|kind| is_julia_nominal_type(kind)),
+            limited,
             optional: default,
             variadic,
         });
@@ -866,6 +1125,33 @@ fn closing(text: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn built_in_types_decide_only_what_the_table_says() {
+        for (name, above) in BUILTIN {
+            for other in above {
+                assert!(builtin(other).is_some(), "{other} above {name} has no row");
+            }
+        }
+        for (given, wanted, expected) in [
+            ("AbstractUnitRange", "AbstractVector", Some(true)),
+            ("Signed", "Integer", Some(true)),
+            ("Integer", "Int64", None),
+            ("Integer", "String", Some(false)),
+            ("Array", "AbstractVector", None),
+            ("DenseArray", "AbstractVector", None),
+            ("AbstractRange", "DenseVector", Some(false)),
+            ("Real", "AbstractVector", Some(false)),
+            ("StridedArray", "AbstractVector", None),
+            ("Int64", "StridedArray", None),
+        ] {
+            assert_eq!(
+                builtin_passes(given, wanted),
+                expected,
+                "{given} to {wanted}"
+            );
+        }
+    }
 
     #[test]
     fn signatures_name_their_parameter_types() {

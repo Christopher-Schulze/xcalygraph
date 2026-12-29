@@ -1,7 +1,11 @@
 //! Import and module rules of the smaller languages (Zig, Lua, R, Elixir, Erlang, Dart, Swift, Ruby, OCaml).
 
 use super::Ids;
+use super::surface::{Around, around_line};
 use super::*;
+
+/// Zig names that lead to other names; longer chains are a cycle.
+const ZIG_ALIASES: usize = 8;
 
 impl<'a> Index<'a> {
     /// `require` and `require_relative`: `.rb` files relative to the file, the root and `lib/`;
@@ -11,6 +15,7 @@ impl<'a> Index<'a> {
         for reference in &facts.refs {
             if reference.kind == RefKind::Implement
                 && reference.scope.is_none()
+                && reference.qualifier.is_none()
                 && let Some(modules) = self.ruby_constant(file, None, &reference.name)
             {
                 imports.line = reference.line;
@@ -253,6 +258,76 @@ impl<'a> Index<'a> {
         }
     }
 
+    /// The functions `name` that `use Store` writes into `module`: they stand inside of a macro or
+    /// function of `Store`. Which helper of `Store` runs besides `__using__` is not known.
+    pub(super) fn elixir_written(&self, module: u32, name: &str) -> (Ids, Confidence) {
+        // The function around a function and the module of both.
+        let writer = |symbol: u32| -> Option<(u32, u32)> {
+            let symbol = &self.symbols[symbol as usize];
+            let around = self.symbols.get(symbol.parent as usize)?;
+            (symbol.kind.is_callable() && around.kind.is_callable() && around.parent != NONE)
+                .then_some((symbol.parent, around.parent))
+        };
+        let mut written: Ids = self
+            .by_name
+            .get(name)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&symbol| writer(symbol).is_some())
+            .collect();
+        if written.is_empty() {
+            return (written, Confidence::Exact);
+        }
+        let mut used: Ids = smallvec::smallvec![module];
+        let mut next = 0;
+        while let Some(&user) = used.get(next) {
+            for &(around, brought) in self.elixir_uses(self.symbols[user as usize].file) {
+                // `use` of the module itself, then those that its macros write.
+                let holder = if next == 0 {
+                    around
+                } else {
+                    self.symbols[around as usize].parent
+                };
+                if holder == user && !used.contains(&brought) {
+                    used.push(brought);
+                }
+            }
+            next += 1;
+        }
+        written.retain(|symbol| {
+            writer(*symbol).is_some_and(|(_, module)| used[1..].contains(&module))
+        });
+        let certain = written.iter().all(|&symbol| {
+            writer(symbol)
+                .is_some_and(|(around, _)| self.symbols[around as usize].name == "__using__")
+        });
+        let confidence = if certain {
+            Confidence::Exact
+        } else {
+            Confidence::Inferred
+        };
+        (written, confidence)
+    }
+
+    fn elixir_uses(&self, file: u32) -> &[(u32, u32)] {
+        self.elixir_uses[file as usize].get_or_init(|| {
+            let Some(facts) = self.facts(file) else {
+                return Vec::new();
+            };
+            let mut uses = Vec::new();
+            for import in facts.imports.iter().filter(|import| import.reexport) {
+                let Some(around) = enclosing_item(facts, import.line) else {
+                    continue;
+                };
+                let around = self.base[file as usize] + around;
+                let modules = self.elixir_modules(&import.spec, file);
+                uses.extend(modules.into_iter().map(|module| (around, module)));
+            }
+            uses
+        })
+    }
+
     fn elixir_import(&self, file: u32, import: &facts::Import, imports: &mut Imports) {
         let spec = import.spec.as_str();
         let modules = self.elixir_modules(spec, file);
@@ -451,20 +526,35 @@ impl<'a> Index<'a> {
     /// What `httpz.Request.State` names: every step is a file, a name that the file declares or
     /// takes over (`pub const Request = request.Request;`), or a type inside of a type.
     pub(super) fn zig_path(&self, file: u32, scope: Option<u32>, path: &str) -> Option<Target> {
+        self.zig_steps(file, scope, path, 0)
+    }
+
+    fn zig_steps(&self, file: u32, scope: Option<u32>, path: &str, depth: usize) -> Option<Target> {
         let mut steps = path.split('.');
         let first = steps.next()?;
-        let mut at = match self.file_imports.get(file as usize)?.names.get(first) {
+        let imports = self.file_imports.get(file as usize)?;
+        let mut at = match imports.names.get(first) {
+            // `Self` of the file, written in one of its types.
+            None if first == facts::ZIG_OWN_FILE => Target::Module(self.module_of(file)),
             Some(target) => target.clone(),
+            None if imports
+                .zig_aliases
+                .get(first)
+                .is_some_and(|all| all.iter().any(|alias| alias.class == NONE)) =>
+            {
+                self.zig_alias(file, NONE, first, depth)?
+            }
             None => Target::Symbols(self.resolve_type(file, None, scope, first)?.0),
         };
         for step in steps {
             at = match at {
-                Target::Module(module) => self.zig_module_member(module, step)?,
+                Target::Module(module) => self.zig_module_member(module, step, depth)?,
                 Target::Symbols(types) => {
                     let found: Ids = self
                         .by_name
-                        .get(step)?
-                        .iter()
+                        .get(step)
+                        .into_iter()
+                        .flatten()
                         .copied()
                         .filter(|&symbol| {
                             let symbol = &self.symbols[symbol as usize];
@@ -472,9 +562,13 @@ impl<'a> Index<'a> {
                         })
                         .collect();
                     if found.is_empty() {
-                        return None;
+                        types.iter().find_map(|&class| {
+                            let home = self.symbols.get(class as usize)?.file;
+                            self.zig_alias(home, class, step, depth)
+                        })?
+                    } else {
+                        Target::Symbols(found)
                     }
-                    Target::Symbols(found)
                 }
                 Target::External(_) => return None,
             };
@@ -482,12 +576,57 @@ impl<'a> Index<'a> {
         Some(at)
     }
 
+    /// What the name of a path in a file or in one of its types leads to.
+    fn zig_alias(&self, file: u32, class: u32, name: &str, depth: usize) -> Option<Target> {
+        if depth > ZIG_ALIASES {
+            return None;
+        }
+        let alias = self
+            .file_imports
+            .get(file as usize)?
+            .zig_aliases
+            .get(name)?
+            .iter()
+            .find(|alias| alias.class == class)?;
+        match alias.module {
+            Some(module) => self.zig_module_member(module, &alias.path, depth + 1),
+            None => {
+                let scope = (class != NONE).then(|| class - self.base[file as usize]);
+                self.zig_steps(file, scope, &alias.path, depth + 1)
+            }
+        }
+    }
+
+    /// Whether the file or a type around `scope` declares the type `name` itself.
+    fn zig_declares(&self, file: u32, scope: Option<u32>, name: &str) -> bool {
+        self.facts(file).is_some_and(|facts| {
+            let around: smallvec::SmallVec<[u32; 8]> = scope_chain(facts, scope).collect();
+            self.named_symbols(file, facts, name).any(|(_, symbol)| {
+                *symbol.name == *name
+                    && symbol.kind().is_type()
+                    && symbol.parent.is_none_or(|parent| around.contains(&parent))
+            })
+        })
+    }
+
     /// The type of a path; a file with fields is a type itself.
     pub(super) fn zig_type(&self, file: u32, scope: Option<u32>, path: &str) -> Option<Ids> {
         if !path.contains('.') {
-            return match self.file_imports.get(file as usize)?.names.get(path)? {
-                Target::Module(module) => self.zig_file_type(*module),
-                _ => None,
+            let target = match self.file_imports.get(file as usize)?.names.get(path) {
+                Some(target) => target.clone(),
+                None => self.zig_alias(file, NONE, path, 0)?,
+            };
+            return match target {
+                Target::Module(module) => self.zig_file_type(module),
+                // A `Config` inside of another type does not hide the one of the file.
+                Target::Symbols(found) => {
+                    let local = self
+                        .file_imports
+                        .get(file as usize)
+                        .is_some_and(|imports| imports.zig_locals.contains(path));
+                    (!local && !self.zig_declares(file, scope, path)).then_some(found)
+                }
+                Target::External(_) => None,
             };
         }
         match self.zig_path(file, scope, path)? {
@@ -502,7 +641,7 @@ impl<'a> Index<'a> {
         self.by_module.get(&(module, facts::ZIG_FILE_TYPE)).cloned()
     }
 
-    fn zig_module_member(&self, module: u32, name: &str) -> Option<Target> {
+    fn zig_module_member(&self, module: u32, name: &str, depth: usize) -> Option<Target> {
         let found = self.module_symbol(module, name, None);
         if !found.is_empty() {
             return Some(Target::Symbols(found));
@@ -522,6 +661,7 @@ impl<'a> Index<'a> {
             .names
             .get(name)
             .cloned()
+            .or_else(|| self.zig_alias(file, NONE, name, depth))
     }
 
     /// The functions `name` of what a path names.
@@ -533,7 +673,7 @@ impl<'a> Index<'a> {
         name: &str,
     ) -> Option<Ids> {
         let found = match self.zig_path(file, scope, path)? {
-            Target::Module(module) => match self.zig_module_member(module, name)? {
+            Target::Module(module) => match self.zig_module_member(module, name, 0)? {
                 Target::Symbols(found) => found,
                 _ => return None,
             },
@@ -553,8 +693,57 @@ impl<'a> Index<'a> {
             .iter()
             .filter(|import| !import.reexport)
             .partition(|import| !import.names.is_empty());
+        let base = self.base[file as usize];
         for import in modules.into_iter().chain(members) {
             imports.line = import.line;
+            let own = import.spec == facts::ZIG_OWN_FILE;
+            let lines = facts.symbols.iter();
+            let class = match around_line(
+                lines.map(|symbol| (symbol.line, symbol.end_line)),
+                import.line,
+            ) {
+                Around::Outside => Some(NONE),
+                Around::Inside(at) if facts.symbols[at as usize].kind().is_type() => {
+                    Some(base + at)
+                }
+                // A name inside of a function ends with it; on the last line of a type it may
+                // stand behind it.
+                Around::Inside(_) | Around::Edge => None,
+            };
+            if class.is_none()
+                && let Some(alias) = &import.alias
+            {
+                imports.zig_locals.insert(alias.to_string());
+            }
+            if let Some(class) = class
+                && let (Some(alias), Some(member)) = (&import.alias, import.names.first())
+            {
+                let module = if own {
+                    Some(self.module_of(file))
+                } else if import.spec.ends_with(".zig") {
+                    self.file_by_path(file, &import.spec)
+                        .map(|target| self.module_of(target))
+                } else {
+                    None
+                };
+                let path = if module.is_some() {
+                    member.to_string()
+                } else {
+                    format!("{}.{member}", import.spec)
+                };
+                imports
+                    .zig_aliases
+                    .entry(alias.to_string())
+                    .or_default()
+                    .push(ZigAlias {
+                        class,
+                        module,
+                        path,
+                    });
+            }
+            if own {
+                continue;
+            }
             let target = if let Some(bound) = imports
                 .names
                 .get(import.spec.as_str())

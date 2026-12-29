@@ -603,7 +603,9 @@ pub fn decode(decoder: &mut Decoder) -> DecodeResult<Facts> {
             | SourceIdentityKind::TypeScriptAugmentation
             | SourceIdentityKind::BashDefinitionSite
             | SourceIdentityKind::PythonDirectDefinition
-            | SourceIdentityKind::PythonContextManager => facts.symbols.len(),
+            | SourceIdentityKind::PythonContextManager
+            | SourceIdentityKind::Parameters
+            | SourceIdentityKind::Conversions => facts.symbols.len(),
             SourceIdentityKind::PythonContextBindingCall => facts.bindings.len(),
             SourceIdentityKind::Reference
             | SourceIdentityKind::PythonShadowedImport
@@ -638,6 +640,7 @@ pub fn decode(decoder: &mut Decoder) -> DecodeResult<Facts> {
             | SourceIdentityKind::Registrations
             | SourceIdentityKind::AnonymousBodies
             | SourceIdentityKind::CallChains
+            | SourceIdentityKind::LuaMembers
             | SourceIdentityKind::PowerShellDeclarations
             | SourceIdentityKind::CommonJsExport => 1,
             SourceIdentityKind::CommonJsRequire

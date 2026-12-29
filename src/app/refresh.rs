@@ -140,11 +140,12 @@ pub fn refresh(workspace: &Workspace, mode: Mode) -> Result<Report, AppError> {
         .copied()
         .zip(&extracted)
         .map(|(index, facts)| {
+            let file_type = changes.records[index].file_type;
             (
                 index,
                 facts.as_ref().map_or_else(
-                    || resolve::surface_hash(&Facts::default()),
-                    |facts| resolve::surface_hash(facts),
+                    || resolve::surface_hash(&Facts::default(), file_type),
+                    |facts| resolve::surface_hash(facts, file_type),
                 ),
             )
         })
@@ -371,10 +372,11 @@ fn write_derived(
         Some(plan) => plan.hashes.clone(),
         None => facts
             .iter()
-            .map(|facts| {
+            .zip(records)
+            .map(|(facts, record)| {
                 facts.as_ref().map_or_else(
-                    || resolve::surface_hash(&Facts::default()),
-                    |facts| resolve::surface_hash(facts),
+                    || resolve::surface_hash(&Facts::default(), record.file_type),
+                    |facts| resolve::surface_hash(facts, record.file_type),
                 )
             })
             .collect(),

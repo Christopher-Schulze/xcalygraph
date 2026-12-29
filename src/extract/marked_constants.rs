@@ -72,6 +72,8 @@ enum Role {
     Function(u8),
     /// `-include_lib("store/include/row.hrl")`
     Includes,
+    /// `{Repo, Row}` of `alias Store.{Repo, Row}`.
+    Group,
 }
 
 /// A marked name and its first byte.
@@ -108,6 +110,7 @@ pub(super) fn add(file_type: FileType, source: &[u8], spans: &Spans, facts: &mut
     if file_type == FileType::Elixir {
         piped(text, facts);
         renamed(text, facts);
+        delegated(spans, facts);
     }
     let mut defined: FastSet<(Option<u32>, &str)> = FastSet::default();
     let mut seen: FastSet<(Option<u32>, &str)> = FastSet::default();
@@ -121,6 +124,10 @@ pub(super) fn add(file_type: FileType, source: &[u8], spans: &Spans, facts: &mut
             continue;
         }
         let line = lines.at(mark.start);
+        if mark.role == Role::Group {
+            grouped(text, &mark, line, &mut facts.imports);
+            continue;
+        }
         let scope = scopes.at(mark.start);
         if let Role::Function(arity) = mark.role {
             let byte = u32::try_from(mark.start).unwrap_or(facts::NO_BYTE);
@@ -269,6 +276,80 @@ fn renamed(text: &str, facts: &mut Facts) {
             import.alias = Some(name.into());
         }
     }
+}
+
+/// `alias Store.{Repo, Row}` is `alias Store.Repo` and `alias Store.Row`.
+fn grouped(text: &str, group: &Mark<'_>, line: u32, imports: &mut Vec<Import>) {
+    let before = text[..group.start].trim_end_matches('.');
+    let start = before
+        .rfind(|ch: char| !ch.is_alphanumeric() && ch != '_' && ch != '.')
+        .map_or(0, |end| end + 1);
+    let (Some(base), Some(head)) = (before.get(start..), before.get(..start)) else {
+        return;
+    };
+    let word = head.split_whitespace().next_back().unwrap_or_default();
+    if base.is_empty() || !matches!(word, "alias" | "import" | "require" | "use") {
+        return;
+    }
+    for part in group.name.split(',') {
+        // A comment may stand on the line in front of a name.
+        let name = part.trim().rsplit('\n').next().unwrap_or_default().trim();
+        let end = name
+            .find(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '.')))
+            .unwrap_or(name.len());
+        let name = &name[..end];
+        if !name.starts_with(|ch: char| ch.is_ascii_uppercase()) {
+            continue;
+        }
+        let module = format!("{base}.{name}");
+        imports.push(Import {
+            alias: (word == "alias").then(|| module.as_str().into()),
+            spec: module.as_str().into(),
+            line,
+            reexport: word == "use",
+            ..Import::default()
+        });
+    }
+}
+
+/// `defdelegate load(row), to: Store, as: :fetch` calls `Store.fetch`.
+fn delegated(spans: &Spans, facts: &mut Facts) {
+    let mut calls = Vec::new();
+    for (index, symbol) in facts.symbols.iter().enumerate() {
+        let Some((head, options)) = symbol
+            .signature
+            .strip_prefix("defdelegate ")
+            .filter(|written| !written.ends_with('…'))
+            .and_then(|written| written.split_once(" to: "))
+        else {
+            continue;
+        };
+        let word = |text: &str, more: &str| -> usize {
+            text.find(|ch: char| !(ch.is_alphanumeric() || ch == '_' || more.contains(ch)))
+                .unwrap_or(text.len())
+        };
+        let module = &options[..word(options, ".")];
+        let name = match options.split_once("as: :") {
+            Some((_, name)) => &name[..word(name, "?!")],
+            None => symbol.name.as_str(),
+        };
+        let (Some(&(start, _)), Ok(scope)) = (spans.get(index), u32::try_from(index)) else {
+            continue;
+        };
+        // `to: unquote(module)` is known only when the macro runs.
+        if !module.starts_with(|ch: char| ch.is_ascii_uppercase()) || name.is_empty() {
+            continue;
+        }
+        let byte = u32::try_from(start).unwrap_or(facts::NO_BYTE);
+        let mut call = value(name, Some(module), Some(scope), symbol.line, byte);
+        call.kind = RefKind::Call;
+        call.arity = match head.find('(') {
+            Some(open) => arguments(head.as_bytes(), open).unwrap_or(facts::NO_ARITY),
+            None => 0,
+        };
+        calls.push(call);
+    }
+    facts.refs.extend(calls);
 }
 
 /// The number of arguments in the brackets at `open`; none in front of a `do` block, which is one
@@ -513,6 +594,15 @@ fn elixir(text: &str) -> Vec<Mark<'_>> {
                         });
                         at = start + name.len();
                     }
+                }
+                b'{' if at > 0 && bytes[at - 1] == b'.' => {
+                    let close = memchr::memchr(b'}', &bytes[at..end]).map_or(end, |to| at + to);
+                    marks.push(Mark {
+                        start: at,
+                        name: &text[at + 1..close],
+                        role: Role::Group,
+                    });
+                    at = close;
                 }
                 b'@' => {
                     let name = name_at(text, at + 1);

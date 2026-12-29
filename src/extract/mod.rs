@@ -116,6 +116,8 @@ mod kotlin_routes;
 pub mod lang;
 #[cfg(feature = "lang-commonlisp")]
 mod lisp_forms;
+#[cfg(feature = "lang-lua")]
+mod lua_values;
 pub mod manifest;
 pub mod markdown;
 #[cfg(any(feature = "lang-elixir", feature = "lang-erlang"))]
@@ -216,6 +218,7 @@ pub mod test_checks;
 #[cfg(any(
     feature = "lang-csharp",
     feature = "lang-dart",
+    feature = "lang-lua",
     feature = "lang-php",
     feature = "lang-ruby",
     feature = "lang-swift",
@@ -254,7 +257,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 358;
+const EXTRACTION_VERSION: u32 = 359;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -732,7 +735,15 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     ) = record.file_type
     {
         let text = String::from_utf8_lossy(content);
-        call_arguments::add(file_type, &text, &mut facts);
+        let texts = call_arguments::Texts::read(&text);
+        if matches!(file_type, FileType::Java | FileType::CSharp) {
+            call_arguments::add_names(file_type, &text, &texts, &spans, &mut facts);
+        }
+        call_arguments::add(file_type, &text, &texts, &spans, &mut facts);
+        call_arguments::add_parameters(&text, &spans, &mut facts);
+        if file_type == FileType::CSharp {
+            call_arguments::add_conversions(&text, &texts, &spans, &mut facts);
+        }
         if matches!(file_type, FileType::Java | FileType::Groovy) {
             call_arguments::add_bodies(&text, &mut facts);
         }
@@ -768,6 +779,10 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     #[cfg(feature = "lang-ruby")]
     if record.file_type == Some(FileType::Ruby) {
         ruby_values::add(&String::from_utf8_lossy(content), &spans, &mut facts);
+    }
+    #[cfg(feature = "lang-lua")]
+    if record.file_type == Some(FileType::Lua) && !toc {
+        lua_values::add(&String::from_utf8_lossy(content), &spans, &mut facts);
     }
     #[cfg(feature = "lang-zig")]
     if record.file_type == Some(FileType::Zig) {

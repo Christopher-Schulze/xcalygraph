@@ -525,8 +525,9 @@ impl<'a> Skim<'a> {
             }
             kinds.push(kind);
             let owner = match &def.owner {
-                Some(owner) => owner.clone(),
-                None => match (kind == SymKind::Method && parent_is_type, parent) {
+                // A type written in an extension has its members itself.
+                Some(owner) if !parent_is_type => owner.clone(),
+                _ => match (kind == SymKind::Method && parent_is_type, parent) {
                     (true, Some(p)) => self.defs[p].name.clone(),
                     _ => String::new(),
                 },
@@ -548,11 +549,12 @@ impl<'a> Skim<'a> {
             let exported = (self.hooks.exported)(&definition);
             let flags = (self.hooks.flags)(&definition, &context) | inherited;
             let prefix = (self.hooks.signature_prefix)(kind, node_text);
-            let raw: &str = match def.body_start {
+            let raw = match def.body_start {
                 Some(body) => self.text.get(def.start..body).unwrap_or_default(),
                 None => engine::first_header(self.text.get(def.start..def.end).unwrap_or_default()),
             };
-            let trimmed = engine::tidy_brackets(&facts::normalize_space(raw))
+            let raw = engine::without_comments(raw);
+            let trimmed = engine::tidy_brackets(&facts::normalize_space(&raw))
                 .trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())
                 .trim_end_matches(" =")
                 .to_owned();
@@ -1913,14 +1915,13 @@ impl<'a> Skim<'a> {
         if written.is_some() {
             super::beyond_grammar();
         }
-        let owner = info
+        // `Row.Cell` of `extension Row<Int>.Cell`
+        let names: Vec<&str> = info
             .segments
-            .first()
+            .iter()
             .map(|(name, _)| self.text_of(*name))
-            .filter(|_| written.is_none())
-            .or(written)
-            .unwrap_or_default()
-            .to_owned();
+            .collect();
+        let owner = written.map_or_else(|| names.join("."), str::to_owned);
         self.inheritance()?;
         self.constraints()?;
         self.impl_owner.push(owner);

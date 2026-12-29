@@ -166,6 +166,9 @@ impl Symbol {
 
 /// End of the signature of a Zig file that is a type itself.
 pub const ZIG_FILE_TYPE: &str = "@This()";
+/// What `Self` names in `pub const State = Self.State;` where the file says
+/// `const Self = @This();`.
+pub const ZIG_OWN_FILE: &str = "@This";
 
 /// Qualifiers of Common Lisp uses: the class of `(make-instance 'row)`, the methods behind
 /// `(defgeneric load ..)` and, with the package behind it, the function of `#'rows:load`.
@@ -405,8 +408,19 @@ pub const CONSTRUCTED: &str = "silphscope:new";
 /// `silphscope:closure:Formatter,Int` for `(Formatter, Int) -> Void`.
 pub const CLOSURE_TYPES: &str = "silphscope:closure:";
 
+/// Name of the binding that holds the type of a Swift `extension` over its body: a computed
+/// property in it is no symbol. A keyword, so no value has the name.
+pub const SWIFT_EXTENSION: &str = "extension";
+
+/// Name in front of the binding of a constraint: `where Value` holds `Flagged` over the body of a
+/// Swift `extension Flag where Value: Flagged`, `associatedtype Item` in a protocol holds what
+/// `Item` has to be, nothing for one without a constraint.
+pub const SWIFT_WHERE: &str = "where ";
+pub const SWIFT_ASSOCIATED: &str = "associatedtype ";
+
 /// Qualifier prefix of a Swift member without its type (`show(.long)`); the place that tells the
-/// type follows: `type:Name`, `of:self.name`, `argument:show#label` or `result`.
+/// type follows: `type:Name`, `of:self.name`, `argument:show#label` or `result`; `item:` in front
+/// of one that holds the list around the member.
 pub const IMPLICIT_MEMBER: &str = "silphscope:implicit:";
 
 /// Binding type of a name bound by a destructuring pattern: its value exists, its type is unknown.
@@ -416,6 +430,9 @@ pub const HIDING_BINDING: &str = "hides:";
 /// Internal qualifier for lexical Lua uses. An empty payload shadows globals.
 /// `#index` names a symbol in this file, `@spec/member` names a required member.
 /// A qualified or plain identifier retains the lexical alias expression.
+/// `(maker=Row)` is an object of the table `Row`; the function that made it can be missing.
+/// In front of a method call (`row:open()`) stands `:` and one of these, or `?` and the receiver as
+/// written when the scopes do not know it.
 pub const LUA_LOCAL_PREFIX: &str = "silphscope:lua-local:";
 /// A leading separator marks conditional candidates, even for one known target.
 pub const LUA_LOCAL_SEPARATOR: char = '\u{1f}';
@@ -498,6 +515,21 @@ pub const JS_PART_SYMBOL_IDENTITY: &str = "js:part:";
 pub const TYPEOF_PREFIX: &str = "typeof:";
 /// What a Ruby method hands to the block of its call: `yield:store.open()`.
 pub const YIELD_PREFIX: &str = "yield:";
+/// Qualifier of a name alone in a Ruby block that runs on another object: `do:120:Shop::Row` has
+/// the byte behind the start of the class that a block makes (0 for none) and the class of the
+/// object, if the source names it.
+pub const RUBY_BLOCK_PREFIX: &str = "do:";
+
+/// Binding of a file for each name that Ruby declares without a method of its own:
+/// `attr_reader :rows`, `alias size count`, `def_delegators :@rows, :size`.
+pub const RUBY_OTHER_NAME: &str = "def ";
+
+/// The parts of a [`RUBY_BLOCK_PREFIX`] qualifier.
+pub fn ruby_block(qualifier: &str) -> Option<(u32, &str)> {
+    let (start, class) = qualifier.strip_prefix(RUBY_BLOCK_PREFIX)?.split_once(':')?;
+    Some((start.parse().ok()?, class))
+}
+
 /// What a test of an ECMAScript name says about its type: `is isDisk` for `isDisk(x)`,
 /// `is x.isDisk()`, `assertis assertDisk`, `of Disk` for `instanceof`, `eq kind 'disk'|'tape'`
 /// for a member. A leading `!` marks a failed test, ` || ` joins alternatives.
@@ -747,6 +779,16 @@ pub enum SourceIdentityKind {
     /// File-level lines `call, call before` of calls on the result of another one, by the byte of
     /// their names (`src/extract/call_arguments.rs`), which no other file sees.
     CallChains,
+    /// File-level lines `returned, table, member, value` of Lua members that are functions of
+    /// another name (`Map.keys = tablex.keys`); `returned` is `1` for the table that the file
+    /// returns, the value has a form of [`LUA_LOCAL_PREFIX`] (`src/extract/lang/lua.rs`).
+    LuaMembers,
+    /// The header of a method of Java, C#, Kotlin, Scala or Groovy whose signature had to be
+    /// shortened (`src/extract/call_arguments.rs`), by the index of its symbol.
+    Parameters,
+    /// Lines `from, to` of the implicit conversions that a class of C# declares
+    /// (`src/extract/call_arguments.rs`), by the index of its symbol.
+    Conversions,
 }
 
 impl SourceIdentityKind {
@@ -830,6 +872,9 @@ impl SourceIdentityKind {
             value if value == Self::Registrations as u8 => Some(Self::Registrations),
             value if value == Self::AnonymousBodies as u8 => Some(Self::AnonymousBodies),
             value if value == Self::CallChains as u8 => Some(Self::CallChains),
+            value if value == Self::LuaMembers as u8 => Some(Self::LuaMembers),
+            value if value == Self::Parameters as u8 => Some(Self::Parameters),
+            value if value == Self::Conversions as u8 => Some(Self::Conversions),
             value if value == Self::PowerShellDeclarations as u8 => {
                 Some(Self::PowerShellDeclarations)
             }

@@ -1,27 +1,88 @@
 //! The form of the arguments of a call in Java, C#, Kotlin, Scala and Groovy: what the text alone tells about their types. The
 //! resolver tells overloads apart by them (`crate::resolve::overloads`).
 
-use crate::domain::facts::{Facts, NO_BYTE, RefKind, SourceIdentity, SourceIdentityKind};
+use super::constant_reads::Scopes;
+use super::engine::{Spans, tidy_brackets, type_name, without_comments};
+use crate::domain::facts::{
+    self, Binding, Facts, Fields, NO_BYTE, RefKind, SourceIdentity, SourceIdentityKind, Symbol,
+};
 use crate::domain::filetype::FileType;
-use crate::domain::hash::FastSet;
+use crate::domain::hash::FastMap;
 
 /// More arguments than any overload needs to be told apart.
 const ARGUMENTS: usize = 8;
+/// Brackets, conditions and operands inside each other that are read; nothing is known of more.
+const DEPTH: usize = 32;
+/// The length of the head of a `for` that is looked back for.
+const LOOP_HEAD: usize = 400;
+/// The length of type arguments that are read. A longer `<` is a comparison.
+const TYPE_ARGUMENTS: usize = 512;
+
+/// The language of an argument and how deep the part of it that is read stands.
+#[derive(Clone, Copy)]
+struct Reader {
+    file_type: FileType,
+    depth: usize,
+}
+
+impl Reader {
+    fn new(file_type: FileType) -> Self {
+        Self {
+            file_type,
+            depth: 0,
+        }
+    }
+
+    fn read(self, argument: &str) -> String {
+        match self.file_type {
+            FileType::CSharp => csharp_form(argument, self),
+            FileType::Kotlin | FileType::Scala | FileType::Groovy => other_form(argument, self),
+            _ => form(argument, self),
+        }
+    }
+
+    /// The form of a part of an argument.
+    fn part(self, text: &str) -> String {
+        if self.depth == DEPTH {
+            return "?".to_owned();
+        }
+        let inner = Self {
+            depth: self.depth + 1,
+            ..self
+        };
+        inner.read(text)
+    }
+}
 
 /// Adds one file-level identity with a line `byte<TAB>form,form` per call that has a telling
 /// argument: `=String` for a known type (`=?[]` for some array), `@row.name()` for a path of
-/// variables, fields and calls, `null`, `->` for a lambda or method reference and `?` for
-/// anything else. `name:` in front of a form is the parameter that a named argument picks.
-pub(super) fn add(file_type: FileType, source: &str, facts: &mut Facts) {
-    let form = match file_type {
-        FileType::CSharp => csharp_form,
-        FileType::Kotlin | FileType::Scala | FileType::Groovy => kotlin_form,
-        _ => form,
-    };
+/// variables, fields and calls, `null`, `->` for a lambda or method reference (`->2` with its
+/// parameters) and `?` for anything else. `a|b` is one of both (`c ? a : b`), `+a+b` the result
+/// of an arithmetic operator. `name:` in front of a form is the parameter that a named argument
+/// picks, `<2>` in front of all forms counts the type arguments of a C# call.
+pub(super) fn add(
+    file_type: FileType,
+    source: &str,
+    texts: &Texts,
+    spans: &Spans,
+    facts: &mut Facts,
+) {
+    let reader = Reader::new(file_type);
     // `rows.each(1) { row -> }` passes the lambda behind the brackets as the last argument.
     let trailing = matches!(file_type, FileType::Kotlin | FileType::Groovy);
     let (mut lines, mut chains) = (String::new(), String::new());
-    let arrays = array_names(source);
+    let csharp = file_type == FileType::CSharp;
+    let arrays = Arrays::read(
+        source,
+        file_type,
+        texts,
+        spans,
+        &facts.symbols,
+        &facts.bindings,
+    );
+    if file_type == FileType::Java {
+        arrays.type_fields(&mut facts.fields);
+    }
     for reference in &mut facts.refs {
         if reference.kind != RefKind::Call
             || reference.byte == NO_BYTE
@@ -43,12 +104,18 @@ pub(super) fn add(file_type: FileType, source: &str, facts: &mut Facts) {
         {
             reference.arity += 1;
         }
+        let types = rest
+            .filter(|_| csharp)
+            .map_or(0, |rest| type_arguments(rest, &reference.name));
         if reference.arity == 0 {
+            if types > 0 {
+                lines.push_str(&format!("{}\t<{types}>\n", reference.byte));
+            }
             continue;
         }
         let forms = rest
             .and_then(|rest| opening(rest, &reference.name))
-            .and_then(|rest| arguments(rest, form));
+            .and_then(|rest| arguments(rest, reader));
         let mut forms = match forms {
             Some(forms) => forms,
             None if trailing && reference.arity == 1 => vec!["->".to_owned()],
@@ -58,24 +125,84 @@ pub(super) fn add(file_type: FileType, source: &str, facts: &mut Facts) {
             forms.push("->".to_owned());
         }
         for form in &mut forms {
-            // Bindings keep the element type of an array only.
-            let name = form
-                .strip_prefix('@')
-                .and_then(|path| path.rsplit('.').next());
-            if name.is_some_and(|name| arrays.contains(name)) {
-                "=?[]".clone_into(form);
-            }
+            *form = arrays.settle(&facts.symbols, reference.scope, reference.byte, form);
         }
-        if forms.len() != usize::from(reference.arity) || forms.iter().all(|form| form == "?") {
+        if forms.len() != usize::from(reference.arity)
+            || types == 0 && forms.iter().all(|form| form == "?")
+        {
             continue;
         }
         lines.push_str(&reference.byte.to_string());
         lines.push('\t');
+        if types > 0 {
+            lines.push_str(&format!("<{types}>"));
+        }
         lines.push_str(&forms.join(","));
         lines.push('\n');
     }
     push(facts, SourceIdentityKind::CallArguments, lines);
     push(facts, SourceIdentityKind::CallChains, chains);
+}
+
+/// The texts and comments of a file in order, whose words mean nothing.
+pub(super) struct Texts(Vec<std::ops::Range<usize>>);
+
+impl Texts {
+    pub(super) fn read(source: &str) -> Self {
+        let bytes = source.as_bytes();
+        let mut found = Vec::new();
+        let mut at = 0;
+        while let Some(next) = memchr::memchr3(b'"', b'\'', b'/', &bytes[at..]) {
+            let start = at + next;
+            let rest = &source[start..];
+            let end = |mark: &str| rest.find(mark).map_or(rest.len(), |end| end + mark.len());
+            let length = match (bytes[start], bytes.get(start + 1)) {
+                (b'/', Some(b'/')) => end("\n"),
+                (b'/', Some(b'*')) => end("*/"),
+                (b'/', _) => 1,
+                // `@"C:\"` of C# ends at the first quote that is not doubled.
+                (b'"', _)
+                    if source[..start].ends_with(['@']) || source[..start].ends_with("@$") =>
+                {
+                    verbatim(rest)
+                }
+                _ => string(rest).unwrap_or(1),
+            };
+            if length > 1 {
+                found.push(start..start + length);
+            }
+            at = start + length;
+        }
+        Self(found)
+    }
+
+    /// The text or comment around a place.
+    fn around(&self, at: usize) -> Option<&std::ops::Range<usize>> {
+        let before = self.0.partition_point(|text| text.start <= at);
+        let text = self.0.get(before.checked_sub(1)?)?;
+        text.contains(&at).then_some(text)
+    }
+
+    /// The places of a mark in the code of a file.
+    fn marks<'t>(&'t self, source: &'t str, mark: &'t str) -> impl Iterator<Item = usize> + 't {
+        source
+            .match_indices(mark)
+            .map(|(at, _)| at)
+            .filter(move |&at| self.around(at).is_none())
+    }
+}
+
+/// The length of the text of C# at the start in which `""` is a quote.
+fn verbatim(text: &str) -> usize {
+    let mut at = 1;
+    while let Some(quote) = text.get(at..).and_then(|rest| rest.find('"')) {
+        at += quote + 1;
+        if !text[at..].starts_with('"') {
+            return at;
+        }
+        at += 1;
+    }
+    text.len()
 }
 
 /// Where the name behind `name(..)` starts: `to` of `bind(row).to(..)`.
@@ -93,21 +220,473 @@ fn next_call(text: &str, name: &str) -> Option<usize> {
 }
 
 fn push(facts: &mut Facts, kind: SourceIdentityKind, lines: String) {
-    if lines.is_empty() {
-        return;
+    if !lines.is_empty() {
+        let identity = SourceIdentity {
+            kind,
+            index: 0,
+            identity: lines,
+        };
+        push_all(facts, vec![identity]);
     }
+}
+
+fn push_all(facts: &mut Facts, added: Vec<SourceIdentity>) {
     let mut identities = facts
         .source_identities
         .take()
         .unwrap_or_default()
         .into_vec();
-    identities.push(SourceIdentity {
-        kind,
-        index: 0,
-        identity: lines,
-    });
+    identities.extend(added);
     identities.sort_by_key(|identity| (identity.kind, identity.index));
     facts.source_identities = Some(identities.into_boxed_slice());
+}
+
+/// Characters that a signature keeps (`facts::clip`).
+const SIGNATURE: usize = 160;
+
+/// Adds the header with all names, type arguments and default values for each method whose signature
+/// had to do without them: overloads are told apart by what stands there.
+pub(super) fn add_parameters(source: &str, spans: &Spans, facts: &mut Facts) {
+    let mut added = Vec::new();
+    for (index, (symbol, &(start, end))) in facts.symbols.iter().zip(spans).enumerate() {
+        let Some(text) = source
+            .get(start..end)
+            .filter(|_| symbol.kind().is_callable())
+        else {
+            continue;
+        };
+        // A header that ends before the limit is whole.
+        let near = &text.as_bytes()[..text.len().min(SIGNATURE)];
+        if memchr::memchr2(b'{', b';', near).is_some() && !symbol.signature.contains('…') {
+            continue;
+        }
+        let list = list_open(text, &symbol.name)
+            .and_then(|open| text[open..].get(..brackets(&text[open..])?));
+        let Some(list) = list else {
+            continue;
+        };
+        let list = tidy_brackets(&facts::normalize_space(&without_comments(list)));
+        if symbol.signature.contains(&list) {
+            continue;
+        }
+        let head = list_open(&symbol.signature, &symbol.name)
+            .map_or(symbol.name.as_str(), |open| &symbol.signature[..open]);
+        if let Ok(index) = u32::try_from(index) {
+            added.push(SourceIdentity {
+                kind: SourceIdentityKind::Parameters,
+                index,
+                identity: format!("{head}{list}"),
+            });
+        }
+    }
+    if !added.is_empty() {
+        push_all(facts, added);
+    }
+}
+
+/// Adds for each class of C# the types that become another one without a cast, a line
+/// `from<TAB>to` per `public static implicit operator Key(string text)`.
+pub(super) fn add_conversions(source: &str, texts: &Texts, spans: &Spans, facts: &mut Facts) {
+    let scopes = Scopes::new(spans);
+    let mut classes: std::collections::BTreeMap<u32, String> = Default::default();
+    for at in texts.marks(source, "implicit operator ") {
+        let written = &source[at + "implicit operator ".len()..];
+        let Some((to, behind)) = written.split_once('(') else {
+            continue;
+        };
+        let from = behind.split([')', ',']).next().unwrap_or_default().trim();
+        let from = from.rsplit_once(' ').map_or(from, |(from, _)| from);
+        let mut class = scopes.at(at);
+        while let Some(symbol) = class.and_then(|class| facts.symbols.get(class as usize))
+            && !symbol.kind().is_type()
+        {
+            class = symbol.parent;
+        }
+        let (from, to) = (type_name(from), type_name(to));
+        if let Some(class) = class {
+            let line = format!("{}\t{}\n", csharp_type(&from), csharp_type(&to));
+            classes.entry(class).or_default().push_str(&line);
+        }
+    }
+    let added = classes.into_iter().map(|(index, identity)| SourceIdentity {
+        kind: SourceIdentityKind::Conversions,
+        index,
+        identity,
+    });
+    let added: Vec<SourceIdentity> = added.collect();
+    if !added.is_empty() {
+        push_all(facts, added);
+    }
+}
+
+/// Where the parameter list of the declaration of a method opens: `load(int a)`, `of<T>(T a)`.
+fn list_open(text: &str, name: &str) -> Option<usize> {
+    let (_, end) = text
+        .match_indices(name)
+        .map(|(at, _)| (at, at + name.len()))
+        .find(|&(at, end)| {
+            end > at
+                && !text[..at].ends_with(is_word)
+                && text[end..].trim_start().starts_with(['(', '<', '['])
+        })?;
+    Some(end + text[end..].find('(')?)
+}
+
+/// Adds a binding for each name that a handler or a test of a type declares: `catch (Row row)`,
+/// `value instanceof Row row`, `value is Row row`, `case Row row:` and `Row row => 1`. A name of
+/// a handler ends with its block, any other with the block around it. In Java also for
+/// `var row = store.rows().first();`, which only the called method types.
+pub(super) fn add_names(
+    file_type: FileType,
+    source: &str,
+    texts: &Texts,
+    spans: &Spans,
+    facts: &mut Facts,
+) {
+    let csharp = file_type == FileType::CSharp;
+    let test = if csharp { " is " } else { " instanceof " };
+    // Where the name starts, its type, where it is seen.
+    let mut names: Vec<(usize, &str, String, std::ops::Range<usize>)> = Vec::new();
+    for mark in ["catch", test, "case "] {
+        for at in texts.marks(source, mark) {
+            if mark != test && source[..at].ends_with(is_word) {
+                continue;
+            }
+            let rest = source[at + mark.len()..].trim_start();
+            let rest = if mark == "catch" {
+                rest.strip_prefix('(')
+            } else {
+                Some(rest)
+            };
+            let Some((class, name, behind)) = rest.and_then(typed_name) else {
+                continue;
+            };
+            let from = source.len() - behind.len();
+            let next = behind.trim_start();
+            let end = match mark {
+                "catch" => next.strip_prefix(')').and_then(|next| {
+                    let block = &next[next.find('{')?..];
+                    Some(only(from..source.len() - block.len() + brackets(block)?))
+                }),
+                "case " => ["->", "=>", ":", "when", "&&"]
+                    .iter()
+                    .any(|sign| next.starts_with(sign))
+                    .then(|| {
+                        // `case Row row -> row.go();` in Java
+                        let body = next.strip_prefix("->").filter(|_| !csharp);
+                        let end = body.map_or(from + block_end(behind), |body| {
+                            source.len() - body.len() + statement(body, 0)
+                        });
+                        only(from..end)
+                    }),
+                _ if csharp => Some(only(from..from + block_end(behind))),
+                _ => Some(tested(source, texts, at, from)),
+            };
+            for seen in end.into_iter().flatten() {
+                let start = from - name.len();
+                names.push((start, name, class.clone(), seen));
+            }
+        }
+    }
+    for at in texts.marks(source, "=>").filter(|_| csharp) {
+        let head = source[..at].trim_end();
+        let name = last_word(head);
+        let class = head[..head.len() - name.len()].trim_end();
+        let before = class.trim_end_matches(|ch: char| is_word(ch) || ch == '.');
+        // `value switch { Row row => 1, Cell cell => 2 }`
+        let arm = before.trim_end().ends_with(['{', ',']);
+        let class = &class[before.len()..];
+        let word = |text: &str| text.starts_with(|ch: char| ch.is_alphabetic() || ch == '_');
+        if arm && word(name) && word(class) && !matches!(class, "async" | "static" | "not") {
+            let end = at + block_end(&source[at..]);
+            let start = head.len() - name.len();
+            names.push((start, name, type_name(class), start..end));
+        }
+    }
+    for at in texts.marks(source, "var ").filter(|_| !csharp) {
+        let rest = source[at + 4..].trim_start();
+        let name = &rest[..rest.find(|ch| !is_word(ch)).unwrap_or(rest.len())];
+        let value = rest[name.len()..].trim_start().strip_prefix('=');
+        let Some(value) = value.filter(|_| !source[..at].ends_with(is_word)) else {
+            continue;
+        };
+        let called = path(value[..statement_end(value)].trim());
+        // `var row = load()` alone is a binding of the grammar.
+        let called = called
+            .filter(|path| path.contains('.') && path.ends_with("()") && !path.contains("[]"));
+        if let Some(called) = called.filter(|_| !name.is_empty()) {
+            let start = source.len() - rest.len();
+            let end = start + block_end(&source[start..]);
+            names.push((start, name, called, start..end));
+        }
+    }
+    names.sort_unstable_by_key(|(start, ..)| *start);
+    let scopes = Scopes::new(spans);
+    let (mut line, mut counted) = (1, 0);
+    for (start, name, class, seen) in names {
+        line += memchr::memchr_iter(b'\n', &source.as_bytes()[counted..start]).count();
+        counted = start;
+        let (Ok(byte), Ok(from), Ok(to), Ok(line)) = (
+            u32::try_from(start),
+            u32::try_from(seen.start),
+            u32::try_from(seen.end),
+            u32::try_from(line),
+        ) else {
+            return;
+        };
+        let declared = !class.ends_with("()");
+        facts.bindings.push(Binding {
+            scope: scopes.at(start),
+            name: name.into(),
+            type_name: class.into(),
+            line,
+            visibility: Some(from..to),
+            value_byte: byte,
+            // The result of a call is no written type.
+            declared,
+        });
+    }
+}
+
+/// The type and the name at the start of `Row<Cell> row)`, and the text behind it. `A | B row`
+/// has no single type.
+fn typed_name(text: &str) -> Option<(String, &str, &str)> {
+    let mut rest = text;
+    let mut types = 0;
+    let mut written;
+    loop {
+        rest = rest.trim_start();
+        for word in ["final ", "not "] {
+            rest = rest.strip_prefix(word).unwrap_or(rest).trim_start();
+        }
+        let start = rest;
+        let end = rest
+            .find(|ch| !(is_word(ch) || ch == '.'))
+            .unwrap_or(rest.len());
+        if end == 0 || rest.starts_with(|ch: char| ch.is_ascii_digit()) {
+            return None;
+        }
+        rest = &rest[end..];
+        if rest.starts_with('<') {
+            rest = &rest[angle(rest)?..];
+        }
+        rest = rest.trim_start_matches("[]");
+        written = &start[..start.len() - rest.len()];
+        types += 1;
+        rest = rest.trim_start();
+        // `Row { Id: 1 } row`
+        if rest.starts_with(['{', '(']) {
+            rest = rest[brackets(rest)?..].trim_start();
+        }
+        match rest.strip_prefix('|') {
+            Some(behind) if !behind.starts_with('|') => rest = behind,
+            _ => break,
+        }
+    }
+    let end = rest.find(|ch| !is_word(ch)).unwrap_or(rest.len());
+    let name = &rest[..end];
+    let keyword = matches!(
+        name,
+        "and" | "as" | "in" | "instanceof" | "is" | "or" | "switch" | "when" | "with"
+    );
+    if keyword || !name.starts_with(|ch: char| ch.is_alphabetic() || ch == '_') {
+        return None;
+    }
+    let class = if types == 1 {
+        type_name(written)
+    } else {
+        facts::PATTERN_BINDING.to_owned()
+    };
+    Some((class, name, &rest[end..]))
+}
+
+/// A list of one range.
+fn only<T>(range: std::ops::Range<T>) -> Vec<std::ops::Range<T>> {
+    std::iter::once(range).collect()
+}
+
+/// Where the name that `value instanceof Row row` declares is seen in Java: in the rest of the
+/// condition and the statement under it. Under `!` it is seen where the test failed: in the `else`
+/// and, if the statement leaves, behind it.
+fn tested(source: &str, texts: &Texts, test: usize, from: usize) -> Vec<std::ops::Range<usize>> {
+    let bytes = source.as_bytes();
+    let (mut depth, mut negated, mut head, mut at) = (0_usize, false, false, test);
+    let condition = loop {
+        let Some(before) = at.checked_sub(1) else {
+            break None;
+        };
+        at = before;
+        if let Some(text) = texts.around(at) {
+            at = text.start;
+            continue;
+        }
+        // `for (;o instanceof Row row;)` has its head on one line, more or less.
+        if head && test - at > LOOP_HEAD {
+            break None;
+        }
+        match bytes[at] {
+            b')' | b']' | b'}' => depth += 1,
+            b'(' if depth == 0 => {
+                let before = source[..at].trim_end();
+                let word = last_word(before);
+                if head && word != "for" {
+                    break None;
+                }
+                let grouped = ["", "return", "assert", "yield", "throw"].contains(&word);
+                if !grouped {
+                    break Some((word, at));
+                }
+                negated ^= before.ends_with('!');
+            }
+            b'(' | b'[' | b'{' if depth > 0 => depth -= 1,
+            b'[' | b'{' => break None,
+            b';' if depth == 0 => head = true,
+            _ => {}
+        }
+    };
+    let whole = |text: &str| source.len() - text.len();
+    let Some((word, open)) = condition else {
+        return only(from..from + statement_end(&source[from..]));
+    };
+    let Some(length) = brackets(&source[open..]) else {
+        return Vec::new();
+    };
+    if !matches!(word, "if" | "while" | "for") {
+        // The argument of a call is all of it.
+        return only(from..open + length);
+    }
+    let body = &source[open + length..];
+    let under = statement(body, 0);
+    let behind = &body[under..];
+    if !negated {
+        return only(from..whole(behind));
+    }
+    let mut seen = only(from..whole(body));
+    let other = behind[blank(behind)..].strip_prefix("else");
+    let other = other.filter(|other| !other.starts_with(is_word) && word == "if");
+    if word == "while" || leaves(&body[..under]) {
+        seen.push(whole(behind)..whole(behind) + block_end(behind));
+    } else if let Some(other) = other {
+        seen.push(whole(other)..whole(other) + statement(other, 0));
+    }
+    seen
+}
+
+/// Whether nothing runs behind a statement of Java: `return;`, `{ log(); throw e; }`.
+fn leaves(text: &str) -> bool {
+    let mut last = text.trim();
+    if let Some(inner) = last
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+    {
+        let mut rest = inner;
+        last = "";
+        while blank(rest) < rest.len() {
+            rest = &rest[blank(rest)..];
+            let length = statement(rest, 0).max(1);
+            last = rest.get(..length).unwrap_or(rest);
+            rest = rest.get(length..).unwrap_or_default();
+        }
+    }
+    let word = &last[..last.find(|ch| !is_word(ch)).unwrap_or(last.len())];
+    matches!(word, "break" | "continue" | "return" | "throw" | "yield")
+}
+
+/// The length of the blanks and comments at the start.
+fn blank(text: &str) -> usize {
+    let mut rest = text;
+    loop {
+        rest = rest.trim_start();
+        let end = if rest.starts_with("//") {
+            rest.find('\n').map(|end| end + 1)
+        } else if rest.starts_with("/*") {
+            rest.find("*/").map(|end| end + 2)
+        } else {
+            return text.len() - rest.len();
+        };
+        rest = end.map_or("", |end| &rest[end..]);
+    }
+}
+
+/// The length of the statement of Java at the start with what stands under it.
+fn statement(text: &str, depth: usize) -> usize {
+    let mut at = 0;
+    loop {
+        at += blank(&text[at..]);
+        let rest = &text[at..];
+        if rest.starts_with('{') {
+            return at + brackets(rest).unwrap_or(rest.len());
+        }
+        let word = &rest[..rest.find(|ch| !is_word(ch)).unwrap_or(rest.len())];
+        let head = at + word.len() + blank(&rest[word.len()..]);
+        let group = text[head..]
+            .starts_with('(')
+            .then(|| brackets(&text[head..]))
+            .flatten();
+        match (word, group) {
+            ("if", Some(group)) if depth < DEPTH => {
+                at = head + group + statement(&text[head + group..], depth + 1);
+                let next = at + blank(&text[at..]);
+                match text[next..].strip_prefix("else") {
+                    Some(other) if !other.starts_with(is_word) => at = text.len() - other.len(),
+                    _ => return at,
+                }
+            }
+            ("while" | "for" | "switch" | "synchronized", Some(group)) => at = head + group,
+            ("try", _) => {
+                at = head + group.unwrap_or(0);
+                at += statement(&text[at..], DEPTH);
+                loop {
+                    let next = at + blank(&text[at..]);
+                    let rest = &text[next..];
+                    if !rest.starts_with("catch") && !rest.starts_with("finally") {
+                        return at;
+                    }
+                    let Some(block) = rest.find('{') else {
+                        return text.len();
+                    };
+                    let block = next + block;
+                    at = block + brackets(&text[block..]).unwrap_or(text.len() - block);
+                }
+            }
+            _ => {
+                let end = at + statement_end(rest);
+                return end + usize::from(text[end..].starts_with(';'));
+            }
+        }
+    }
+}
+
+/// The length of the text up to the `;` that ends the statement.
+fn statement_end(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        at += match bytes[at] {
+            b';' | b'}' => return at,
+            b'/' => blank(&text[at..]).max(1),
+            b'"' | b'\'' => string(&text[at..]).unwrap_or(1),
+            b'(' | b'[' | b'{' => brackets(&text[at..]).unwrap_or(1),
+            _ => 1,
+        };
+    }
+    at
+}
+
+/// The length of the text up to the bracket that closes the block around it.
+fn block_end(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        at += match bytes[at] {
+            b'}' => return at,
+            b'/' => blank(&text[at..]).max(1),
+            b'"' | b'\'' => string(&text[at..]).unwrap_or(1),
+            b'(' | b'[' | b'{' => brackets(&text[at..]).unwrap_or(1),
+            _ => 1,
+        };
+    }
+    at
 }
 
 /// Adds one file-level identity with a line `start<TAB>end<TAB>first<TAB>last<TAB>class` per
@@ -146,23 +725,323 @@ pub(super) fn add_bodies(source: &str, facts: &mut Facts) {
     push(facts, SourceIdentityKind::AnonymousBodies, lines);
 }
 
-/// Names that a declaration of the file makes an array: `int[] a`, `int a[]`, `int... a`.
-fn array_names(source: &str) -> FastSet<&str> {
-    let mut names = FastSet::default();
-    let word_at = |text: &'_ str| text.find(|ch| !is_word(ch)).unwrap_or(text.len());
-    for mark in ["[]", "..."] {
-        for (at, _) in source.match_indices(mark) {
-            let behind = source[at + mark.len()..].trim_start();
-            names.insert(&behind[..word_at(behind)]);
-            let before = source[..at].trim_end();
-            let start = before.rfind(|ch| !is_word(ch)).map_or(0, |at| at + 1);
-            // `int a[] =`, no name behind.
-            if behind.starts_with(['=', ';', ',', ')']) {
-                names.insert(&before[start..]);
+/// A declaration of a name that the file makes an array somewhere.
+struct Declared<'t> {
+    scope: Option<u32>,
+    byte: u32,
+    /// Pairs of brackets, none for a declaration with another type.
+    brackets: usize,
+    /// `Row` of `Row<Cell>[] rows`.
+    element: &'t str,
+}
+
+/// The arrays of a file by name: `int[] a`, `int a[]`, `int... a`. Bindings keep the type of the
+/// element alone.
+struct Arrays<'t>(FastMap<&'t str, Vec<Declared<'t>>>);
+
+impl<'t> Arrays<'t> {
+    fn read(
+        source: &'t str,
+        file_type: FileType,
+        texts: &Texts,
+        spans: &Spans,
+        symbols: &[Symbol],
+        bindings: &[Binding],
+    ) -> Self {
+        let scopes = Scopes::new(spans);
+        let csharp = file_type == FileType::CSharp;
+        let place = |start: usize, name: &str| {
+            let scope = scopes.at(start);
+            // A constant of a class is a symbol itself.
+            match scope.and_then(|scope| symbols.get(scope as usize)) {
+                Some(own) if *own.name == *name => own.parent,
+                _ => scope,
+            }
+        };
+        let mut names: FastMap<&str, Vec<Declared<'_>>> = FastMap::default();
+        // `var rows = new Row[3];`
+        let made = matches!(file_type, FileType::Java | FileType::CSharp);
+        for at in texts.marks(source, "var ").filter(|_| made) {
+            let rest = source[at + 4..].trim_start();
+            let name = &rest[..rest.find(|ch| !is_word(ch)).unwrap_or(rest.len())];
+            let value = rest[name.len()..].trim_start().strip_prefix('=');
+            let Some(value) = value
+                .map(str::trim_start)
+                .filter(|it| it.starts_with("new"))
+            else {
+                continue;
+            };
+            let form = Reader::new(file_type).read(&value[..statement_end(value)]);
+            let brackets = form.matches("[]").count();
+            let element = form.trim_start_matches('=').trim_end_matches("[]");
+            // The element as it stands in the file.
+            let written = value.find(element).map(|at| &value[at..at + element.len()]);
+            if form.starts_with('=') && brackets > 0 && !name.is_empty() {
+                let start = source.len() - rest.len();
+                names.entry(name).or_default().push(Declared {
+                    scope: place(start, name),
+                    byte: u32::try_from(start).unwrap_or(NO_BYTE),
+                    brackets,
+                    element: ["String", "Object", "boolean", "char", "double", "int"]
+                        .into_iter()
+                        .find(|known| *known == element)
+                        .or(written)
+                        .unwrap_or("?"),
+                });
+            }
+        }
+        for mark in ["[]", "..."] {
+            for at in texts.marks(source, mark) {
+                let before = source[..at].trim_end_matches([' ', '?']);
+                if before.ends_with(']') {
+                    // `int[][] a` is read at its first brackets.
+                    continue;
+                }
+                let mut behind = &source[at..];
+                let mut brackets = 0;
+                while let Some(rest) = behind
+                    .strip_prefix("[]")
+                    .or_else(|| behind.strip_prefix("..."))
+                {
+                    brackets += 1;
+                    behind = rest.trim_start_matches([' ', '?']);
+                }
+                behind = behind.trim_start();
+                let mut name = &behind[..behind.find(|ch| !is_word(ch)).unwrap_or(behind.len())];
+                let mut element = last_word(without_types(before));
+                // `int a[] =`, no name behind; `(int[]) a` declares nothing.
+                let head = before[..before.len() - last_word(before).len()].trim_end();
+                if name.is_empty()
+                    && behind.starts_with(['=', ';', ',', ')'])
+                    && head.ends_with(|ch| is_word(ch) || ch == '>')
+                {
+                    (name, element) = (element, last_word(without_types(head)));
+                }
+                if name.is_empty() {
+                    continue;
+                }
+                let start = source.len() - behind.len();
+                names.entry(name).or_default().push(Declared {
+                    scope: place(start, name),
+                    byte: u32::try_from(start).unwrap_or(NO_BYTE),
+                    brackets,
+                    element: match element {
+                        "" => "?",
+                        _ if csharp => csharp_type(element),
+                        _ => element,
+                    },
+                });
+            }
+        }
+        for binding in bindings {
+            if binding.value_byte != NO_BYTE
+                && let Some(declared) = names.get_mut(&*binding.name)
+            {
+                declared.push(Declared {
+                    scope: binding.scope,
+                    byte: binding.value_byte,
+                    brackets: 0,
+                    element: "?",
+                });
+            }
+        }
+        for declared in names.values_mut() {
+            declared.sort_unstable_by_key(|it| (it.scope, it.byte, it.brackets));
+        }
+        Self(names)
+    }
+
+    /// The declaration that a name means at a place, if it makes the name an array: the last one
+    /// before it in the innermost scope that has one.
+    fn at(
+        &self,
+        symbols: &[Symbol],
+        scope: Option<u32>,
+        byte: u32,
+        name: &str,
+    ) -> Option<&Declared<'t>> {
+        let declared = self.0.get(name)?;
+        let mut around = scope;
+        loop {
+            let from = declared.partition_point(|it| it.scope < around);
+            let own = &declared[from..];
+            let own = &own[..own.partition_point(|it| it.scope == around)];
+            let before = own.partition_point(|it| it.byte <= byte);
+            let symbol = around.and_then(|around| symbols.get(around as usize));
+            let found = match before.checked_sub(1) {
+                Some(last) => own.get(last),
+                // A field may stand behind the methods that read it.
+                None => own
+                    .first()
+                    .filter(|_| symbol.is_none_or(|it| it.kind().is_type())),
+            };
+            if let Some(found) = found {
+                return (found.brackets > 0).then_some(found);
+            }
+            around = symbol?.parent;
+        }
+    }
+
+    /// A form with what the file knows of its arrays: `=int[]` for `@counts`, `@rows` for
+    /// `@rows[]`, whose binding has the type of the element, `=int` for `@rows.length`.
+    fn settle(&self, symbols: &[Symbol], scope: Option<u32>, byte: u32, form: &str) -> String {
+        if !form.contains('@') {
+            return form.to_owned();
+        }
+        if let Some((name, form)) = form.split_once(':') {
+            return format!("{name}:{}", self.settle(symbols, scope, byte, form));
+        }
+        if form.contains('|') {
+            let sides = form.split('|');
+            let sides: Vec<String> = sides
+                .map(|side| self.settle(symbols, scope, byte, side))
+                .collect();
+            return if sides.iter().any(|side| side == "?") {
+                "?".to_owned()
+            } else {
+                sides.join("|")
+            };
+        }
+        if let Some(parts) = form.strip_prefix('+') {
+            let parts = parts.split('+');
+            let parts: Vec<String> = parts
+                .map(|part| self.settle(symbols, scope, byte, part))
+                .collect();
+            return format!("+{}", parts.join("+"));
+        }
+        let Some(path) = form.strip_prefix('@') else {
+            return form.to_owned();
+        };
+        // The class of a field tells whether it is an array: `this.rows`, `table.rows[0]`.
+        let (first, behind) = path.split_once('.').unwrap_or((path, ""));
+        let name = first.trim_end_matches("[]");
+        let read = (first.len() - name.len()) / 2;
+        let array = self.at(symbols, scope, byte, name);
+        match array {
+            None if read == 0 => form.to_owned(),
+            Some(array) if array.brackets == read && behind.is_empty() && array.element != "?" => {
+                format!("={}", array.element)
+            }
+            Some(array) if array.brackets == read && behind.is_empty() => format!("@{name}"),
+            Some(array) if array.brackets == read => format!("@{name}.{behind}"),
+            Some(array) if read == 0 && behind.is_empty() => {
+                format!("={}{}", array.element, "[]".repeat(array.brackets))
+            }
+            Some(_) if read == 0 && matches!(behind, "length" | "Length") => "=int".to_owned(),
+            _ => "?".to_owned(),
+        }
+    }
+
+    /// Gives the fields of a file that are arrays their whole type, `type:Row[]`, which other files
+    /// read. C# keeps it anyway.
+    fn type_fields(&self, fields: &mut [Fields]) {
+        for group in fields {
+            for (name, kind) in group.names.iter().zip(&mut group.types) {
+                let declared = name.text().and_then(|name| self.0.get(name));
+                let array = declared.into_iter().flatten().find(|it| {
+                    it.scope == Some(group.owner) && it.brackets > 0 && it.element != "?"
+                });
+                if let Some(array) = array.filter(|_| !kind.starts_with(facts::FULL_TYPE_PREFIX)) {
+                    let pairs = "[]".repeat(array.brackets);
+                    *kind = format!("{}{}{pairs}", facts::FULL_TYPE_PREFIX, array.element);
+                }
             }
         }
     }
-    names
+}
+
+/// `Map` of `final Map<String, Row>`.
+fn without_types(text: &str) -> &str {
+    let mut depth = 0_usize;
+    for (at, ch) in text.char_indices().rev() {
+        match ch {
+            '>' => depth += 1,
+            '<' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return text[..at].trim_end();
+                }
+            }
+            ';' | '{' | '}' => return text,
+            _ if depth == 0 => return text,
+            _ => {}
+        }
+    }
+    text
+}
+
+/// The word that ends the text.
+fn last_word(text: &str) -> &str {
+    let start = text
+        .char_indices()
+        .rev()
+        .take_while(|(_, ch)| is_word(*ch))
+        .last()
+        .map_or(text.len(), |(at, _)| at);
+    &text[start..]
+}
+
+/// The number of type arguments of the call `name<A, B>(...)`.
+fn type_arguments(text: &str, name: &str) -> usize {
+    let Some(inside) = opening(text, name) else {
+        return 0;
+    };
+    let head = text[..text.len() - inside.len() - 1].trim_end();
+    let from = head
+        .match_indices(name)
+        .map(|(at, _)| at + name.len())
+        .find(|&at| angle(head[at..].trim_start()) == Some(head[at..].trim_start().len()));
+    from.map_or(0, |from| {
+        let list = head[from..].trim();
+        items(&list[1..list.len() - 1]).map_or(0, |types| types.len())
+    })
+}
+
+/// The length of the type arguments at the start, `<String, Row[]>`; nothing for a comparison.
+fn angle(text: &str) -> Option<usize> {
+    let mut depth = 0_usize;
+    for (at, ch) in text.char_indices().take(TYPE_ARGUMENTS) {
+        match ch {
+            '<' => depth += 1,
+            '>' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(at + 1);
+                }
+            }
+            '.' | ',' | '?' | '[' | ']' | '(' | ')' | '@' | ' ' | '\n' | '\r' | '\t' => {}
+            // `<T extends A & B>`
+            '&' if !text[at + 1..].starts_with('&') && !text[..at].ends_with('&') => {}
+            _ if is_word(ch) => {}
+            _ => return None,
+        }
+        if depth == 0 {
+            return None;
+        }
+    }
+    None
+}
+
+/// The parts between the commas outside of brackets and strings.
+fn items(text: &str) -> Option<Vec<&str>> {
+    let bytes = text.as_bytes();
+    let (mut parts, mut start, mut at) = (Vec::new(), 0, 0);
+    while at < bytes.len() {
+        at += match bytes[at] {
+            b'"' | b'\'' => string(&text[at..])?,
+            b'(' | b'[' | b'{' => brackets(&text[at..])?,
+            b'<' => angle(&text[at..]).unwrap_or(1),
+            b',' => {
+                parts.push(text[start..at].trim());
+                start = at + 1;
+                1
+            }
+            _ => 1,
+        };
+    }
+    parts.push(text[start..].trim());
+    parts.retain(|part| !part.is_empty());
+    Some(parts)
 }
 
 /// The text behind the `(` of the call `name(...)` or `name<T>(...)`.
@@ -269,7 +1148,7 @@ fn group_end(inside: &str) -> Option<usize> {
 }
 
 /// The forms of the arguments up to the closing parenthesis.
-fn arguments(text: &str, form: fn(&str) -> String) -> Option<Vec<String>> {
+fn arguments(text: &str, reader: Reader) -> Option<Vec<String>> {
     let bytes = text.as_bytes();
     let mut forms = Vec::new();
     let mut start = 0;
@@ -298,11 +1177,11 @@ fn arguments(text: &str, form: fn(&str) -> String) -> Option<Vec<String>> {
                 continue;
             }
             b',' => {
-                forms.push(form(&text[start..at]));
+                forms.push(reader.read(&text[start..at]));
                 start = at + 1;
             }
             b')' => {
-                forms.push(form(&text[start..at]));
+                forms.push(reader.read(&text[start..at]));
                 return Some(forms);
             }
             b';' => return None,
@@ -318,8 +1197,7 @@ fn arguments(text: &str, form: fn(&str) -> String) -> Option<Vec<String>> {
 
 /// Whether the word that ends the text is written like a type.
 fn is_generic(text: &str) -> bool {
-    let start = text.rfind(|ch| !is_word(ch)).map_or(0, |at| at + 1);
-    text[start..].starts_with(char::is_uppercase)
+    last_word(text).starts_with(char::is_uppercase)
 }
 
 /// The length of the round, square or curly brackets at the start.
@@ -355,45 +1233,246 @@ fn brackets(text: &str) -> Option<usize> {
     None
 }
 
-/// Whether `+` joins the text with a string literal: `count + " rows"`.
-fn joins_string(text: &str) -> bool {
+/// The operators of an expression outside of brackets and strings with their places; nothing for
+/// text that was cut. `is`, `as` and `instanceof` count behind an operand, a sign in front of one
+/// is part of it, as is `!` behind one.
+fn operators(text: &str) -> Option<Vec<(usize, &'static str)>> {
+    const SIGNS: [&str; 30] = [
+        "->", "=>", "::", "??", "?.", "&&", "||", "==", "!=", "<=", ">=", "<<", ">>", "++", "--",
+        "+", "-", "*", "/", "%", "&", "|", "^", "<", ">", "?", ":", "=", "!", "~",
+    ];
+    const WORDS: [&str; 5] = ["instanceof", "is", "as", "switch", "with"];
     let bytes = text.as_bytes();
-    let (mut joined, mut literal) = (false, false);
+    let mut found = Vec::new();
+    let mut operand = false;
     let mut at = 0;
     while at < bytes.len() {
+        let rest = &text[at..];
         match bytes[at] {
-            b'"' => literal = true,
-            b'+' => joined = true,
-            b'?' | b'=' | b'<' | b'>' | b'&' | b'|' => return false,
+            b'"' | b'\'' => {
+                at += string(rest)?;
+                operand = true;
+                continue;
+            }
+            b'(' | b'[' | b'{' => {
+                at += brackets(rest)?;
+                operand = true;
+                continue;
+            }
+            b'/' if rest.starts_with("//") => {
+                at += memchr::memchr(b'\n', rest.as_bytes())?;
+                continue;
+            }
+            b'/' if rest.starts_with("/*") => {
+                at += rest.find("*/")? + 2;
+                continue;
+            }
+            // `(a > 1, b)` is a tuple.
+            b',' => return None,
+            // `new Map<String, Row>()`, `rows.<Row>get()`
+            b'<' if text[..at].ends_with('.')
+                || last_word(text[..at].trim_end()).starts_with(char::is_alphabetic) =>
+            {
+                let length = angle(rest).filter(|&length| {
+                    let next = rest[length..].trim_start();
+                    is_generic(text[..at].trim_end())
+                        || text[..at].ends_with('.')
+                        || next.starts_with('(')
+                });
+                if let Some(length) = length {
+                    at += length;
+                    continue;
+                }
+            }
             _ => {}
         }
-        let length = match bytes[at] {
-            b'"' | b'\'' => string(&text[at..]),
-            b'(' | b'[' | b'{' => brackets(&text[at..]),
-            _ => Some(1),
+        let mut length = rest.find(|ch| !is_word(ch)).unwrap_or(rest.len());
+        if length > 0 {
+            // `1.5e-3`
+            let number = rest.starts_with(|ch: char| ch.is_ascii_digit());
+            if number
+                && !rest.starts_with("0x")
+                && !rest.starts_with("0X")
+                && rest[..length].ends_with(['e', 'E'])
+                && rest[length..].starts_with(['+', '-'])
+            {
+                length += 1;
+            }
+            let member = text[..at].trim_end().ends_with('.');
+            let word = WORDS.iter().find(|word| **word == &rest[..length]);
+            match word.filter(|_| operand && !member) {
+                Some(word) => {
+                    found.push((at, *word));
+                    operand = false;
+                }
+                None => operand = !matches!(&rest[..length], "new" | "await" | "not"),
+            }
+            at += length;
+            continue;
+        }
+        let Some(sign) = SIGNS.iter().find(|sign| rest.starts_with(**sign)) else {
+            at += rest.chars().next()?.len_utf8();
+            continue;
         };
-        let Some(length) = length else {
-            return false;
+        let part = match *sign {
+            "++" | "--" => true,
+            "+" | "-" | "~" | "&" | "*" => !operand,
+            "!" => operand,
+            _ => false,
         };
-        at += length;
+        if !part {
+            found.push((at, *sign));
+            operand = false;
+        }
+        at += sign.len();
     }
-    joined && literal
+    Some(found)
 }
 
-/// `row.cells().size()` of `row.cells(a, b).size()`: names and calls joined by dots.
+/// The form that the operators of an argument give it; nothing for one without operators.
+fn operation(text: &str, reader: Reader) -> Option<String> {
+    let unknown = || Some("?".to_owned());
+    let Some(signs) = operators(text) else {
+        return unknown();
+    };
+    let &(first, sign) = signs.first()?;
+    match sign {
+        "->" | "=>" => {
+            return Some(
+                parameters_of(&text[..first])
+                    .map_or("?".to_owned(), |parameters| format!("->{parameters}")),
+            );
+        }
+        "::" => return Some("->".to_owned()),
+        _ => {}
+    }
+    if let Some(question) = signs.iter().position(|(_, sign)| *sign == "?") {
+        let mut open = 0_usize;
+        for &(at, sign) in &signs[question + 1..] {
+            match sign {
+                "?" => open += 1,
+                ":" if open == 0 => {
+                    let left = reader.part(&text[signs[question].0 + 1..at]);
+                    return Some(either(left, reader.part(&text[at + 1..])));
+                }
+                ":" => open -= 1,
+                _ => {}
+            }
+        }
+        return unknown();
+    }
+    if let Some(&(at, _)) = signs.iter().find(|(_, sign)| *sign == "??") {
+        return Some(either(
+            reader.part(&text[..at]),
+            reader.part(&text[at + 2..]),
+        ));
+    }
+    let decides = |sign: &str| {
+        matches!(
+            sign,
+            "&&" | "||" | "==" | "!=" | "<" | ">" | "<=" | ">=" | "!" | "is" | "instanceof"
+        )
+    };
+    if signs.iter().any(|&(_, sign)| decides(sign)) {
+        return Some("=boolean".to_owned());
+    }
+    if let Some(&(at, "as")) = signs.last() {
+        let written = text[at + 2..].trim().trim_end_matches('?');
+        let class = written.split('<').next().unwrap_or_default().trim_end();
+        let plain = class.chars().all(|ch| is_word(ch) || ch == '.');
+        return Some(if plain && !class.is_empty() {
+            format!("={}", class.rsplit('.').next().unwrap_or(class))
+        } else {
+            "?".to_owned()
+        });
+    }
+    let arithmetic = |sign: &str| matches!(sign, "+" | "-" | "*" | "/" | "%");
+    if !signs.iter().all(|&(_, sign)| arithmetic(sign)) {
+        return unknown();
+    }
+    let ends = signs.iter().map(|&(at, _)| at).chain([text.len()]);
+    let mut start = 0;
+    let mut parts: Vec<String> = Vec::with_capacity(signs.len() + 1);
+    for end in ends {
+        let part = reader.part(&text[start..end]);
+        let plain = !part.contains(['|', '+', ':']) && part.starts_with(['=', '@']);
+        parts.push(if plain { part } else { "?".to_owned() });
+        start = end + 1;
+    }
+    // `rows + "x"` is a list in Kotlin and Scala, so only the first operand makes a string there.
+    let joins = signs.iter().any(|(_, sign)| *sign == "+");
+    let everywhere = matches!(reader.file_type, FileType::Java | FileType::CSharp);
+    let is_text = |part: &String| part == "=String";
+    if joins && (everywhere && parts.iter().any(is_text) || parts.first().is_some_and(is_text)) {
+        return Some("=String".to_owned());
+    }
+    let open = parts.iter().any(|part| part == "?");
+    if open && !parts.iter().any(|part| part.starts_with('@')) {
+        return unknown();
+    }
+    Some(format!("+{}", parts.join("+")))
+}
+
+/// The form of one of two values. `c ? 1 : 2` is no constant any more.
+fn either(left: String, right: String) -> String {
+    let value = |form: String| match form.as_str() {
+        "=small" | "=constant" => "=int".to_owned(),
+        _ => form,
+    };
+    let (left, right) = (value(left), value(right));
+    if left == right || right == "?" {
+        right
+    } else if left == "?" || left.contains(':') || right.contains(':') {
+        "?".to_owned()
+    } else {
+        format!("{left}|{right}")
+    }
+}
+
+/// The number of parameters in front of the arrow of a lambda.
+fn parameters_of(head: &str) -> Option<usize> {
+    let head = head.trim();
+    let head = head.strip_prefix("static ").unwrap_or(head).trim_start();
+    let head = head.strip_prefix("async ").unwrap_or(head).trim_start();
+    if head.starts_with('(') && brackets(head) == Some(head.len()) {
+        return items(&head[1..head.len() - 1]).map(|parameters| parameters.len());
+    }
+    (!head.is_empty() && head.chars().all(is_word)).then_some(1)
+}
+
+/// `row.cells().size()` of `row.cells(a, b).size()`, `rows[].size()` of `rows[i].size()`: names,
+/// calls and elements joined by dots.
 fn path(text: &str) -> Option<String> {
     let mut path = String::new();
     let mut rest = text;
     loop {
+        // `rows.<Row>get(1)`
+        if rest.starts_with('<') {
+            rest = rest[angle(rest)?..].trim_start();
+        }
         let end = rest.find(|ch| !is_word(ch)).unwrap_or(rest.len());
         if end == 0 || rest.starts_with(|ch: char| ch.is_ascii_digit()) {
             return None;
         }
         path.push_str(&rest[..end]);
         rest = rest[end..].trim_start();
+        // `rows.Get<Row>(1)`
+        if rest.starts_with('<') {
+            rest = rest[angle(rest)?..].trim_start();
+        }
         if rest.starts_with('(') {
             path.push_str("()");
             rest = rest[brackets(rest)?..].trim_start();
+        }
+        loop {
+            if rest.starts_with('[') {
+                path.push_str("[]");
+                rest = rest[brackets(rest)?..].trim_start();
+            } else if let Some(behind) = rest.strip_prefix('!') {
+                rest = behind.trim_start();
+            } else {
+                break;
+            }
         }
         if rest.is_empty() {
             return Some(path);
@@ -403,8 +1482,30 @@ fn path(text: &str) -> Option<String> {
     }
 }
 
-/// The forms that Kotlin, Scala and Groovy write differently, in the words of [`form`].
+/// The form of the steps behind a value: `@Row.name()` for `=Row` and `.name()`.
+fn steps(value: &str, behind: &str) -> String {
+    let Some(steps) = behind
+        .strip_prefix('.')
+        .and_then(|steps| path(steps.trim_start()))
+    else {
+        return "?".to_owned();
+    };
+    if value.contains(['|', '[', ':']) {
+        return "?".to_owned();
+    }
+    match (value.strip_prefix('='), value.strip_prefix('@')) {
+        (Some(from), _) | (_, Some(from)) => format!("@{from}.{steps}"),
+        _ => "?".to_owned(),
+    }
+}
+
+/// The form of an expression of Kotlin.
 pub(crate) fn kotlin_form(argument: &str) -> String {
+    Reader::new(FileType::Kotlin).read(argument)
+}
+
+/// The forms that Kotlin, Scala and Groovy write differently, in the words of [`form`].
+fn other_form(argument: &str, reader: Reader) -> String {
     let text = argument.trim().trim_end_matches("!!").trim_end();
     let first = &text[..text.find(|ch| !is_word(ch)).unwrap_or(text.len())];
     let rest = text[first.len()..].trim_start();
@@ -414,7 +1515,13 @@ pub(crate) fn kotlin_form(argument: &str) -> String {
         && !first.is_empty()
         && !value.starts_with(['=', '>'])
     {
-        return format!("{first}:{}", kotlin_form(value));
+        let value = reader.part(value);
+        // A name in a value is an assignment.
+        return if value.contains(':') {
+            "?".to_owned()
+        } else {
+            format!("{first}:{value}")
+        };
     }
     if rest.starts_with(':') && !rest.starts_with("::")
         || matches!(
@@ -424,7 +1531,11 @@ pub(crate) fn kotlin_form(argument: &str) -> String {
     {
         return "?".to_owned();
     }
-    if text.starts_with('{') || first == "fun" || text.contains("=>") {
+    // `row => row.id`; neither `a <=> b` nor `rows.map(row => 1)` is a lambda.
+    let lambda = text.contains("=>")
+        && operators(text)
+            .is_some_and(|signs| signs.first().is_some_and(|&(_, sign)| sign == "=>"));
+    if text.starts_with('{') || first == "fun" || lambda {
         return "->".to_owned();
     }
     if let Some((_, written)) = text.rsplit_once(" as ") {
@@ -510,7 +1621,15 @@ pub(crate) fn kotlin_form(argument: &str) -> String {
     if text.ends_with("joinToString()") {
         return known("String");
     }
-    form(text)
+    let found = form(text, reader);
+    // In Groovy `'x'` is a string, `a / b` a decimal number and `a <=> b` no condition.
+    if found.contains("=char")
+        || found.contains('+') && text.contains('/')
+        || found == "=boolean" && text.contains("<=>")
+    {
+        return "?".to_owned();
+    }
+    found
 }
 
 /// The basic types of Kotlin, Scala and Groovy in the words that all languages share here.
@@ -531,36 +1650,43 @@ pub(crate) fn jvm_type(name: &str) -> &str {
 }
 
 /// The forms that C# writes differently, in the words of [`form`].
-fn csharp_form(argument: &str) -> String {
+fn csharp_form(argument: &str, reader: Reader) -> String {
     let text = argument.trim();
     let first = &text[..text.find(|ch| !is_word(ch)).unwrap_or(text.len())];
     let rest = text[first.len()..].trim_start();
     let known = |name: &str| format!("={name}");
-    // `name: value` may stand for any parameter, `out row` passes no value.
-    if rest.starts_with(':') && !rest.starts_with("::")
-        || matches!(first, "out" | "ref" | "in" | "await" | "switch" | "from")
-    {
+    // `name: value` picks a parameter, `out row` passes no value.
+    if !first.is_empty() && rest.starts_with(':') && !rest.starts_with("::") {
+        let value = reader.part(&rest[1..]);
+        return if value.contains(':') {
+            "?".to_owned()
+        } else {
+            format!("{first}:{value}")
+        };
+    }
+    if matches!(first, "out" | "ref" | "in" | "await" | "from") {
         return "?".to_owned();
     }
     if first == "delegate" {
         return "->".to_owned();
     }
-    if let Some(arrow) = text.find("=>") {
-        let head = text[..arrow]
-            .trim()
-            .trim_start_matches("static ")
-            .trim_start_matches("async ")
-            .trim();
-        let list = head.starts_with('(') && brackets(head) == Some(head.len());
-        if list || !head.is_empty() && head.chars().all(is_word) {
-            return "->".to_owned();
-        }
-        return "?".to_owned();
+    // `global::App.Row.One`
+    if first == "global"
+        && let Some(rest) = rest.strip_prefix("::")
+    {
+        return reader.part(rest);
     }
-    if text.contains("??") || text.contains(" is ") || text.contains('!') {
-        return "?".to_owned();
+    if let Some(form) = operation(text, reader) {
+        return match form.strip_prefix('=') {
+            Some(name) if !name.contains('|') => csharp_known(name),
+            _ => form,
+        };
     }
-    if text.starts_with("$\"") || text.starts_with("@\"") || text.starts_with("$@\"") {
+    let text = text.trim_end_matches('!').trim_end();
+    if ["$\"", "@\"", "$@\"", "@$\""]
+        .iter()
+        .any(|mark| text.starts_with(mark))
+    {
         return known("String");
     }
     if first == "nameof" && rest.starts_with('(') && brackets(rest) == Some(rest.len()) {
@@ -569,23 +1695,46 @@ fn csharp_form(argument: &str) -> String {
     if first == "typeof" && rest.starts_with('(') && brackets(rest) == Some(rest.len()) {
         return known("Type");
     }
-    if let Some((_, written)) = text.rsplit_once(" as ") {
-        let name = written.split('<').next().unwrap_or_default().trim();
-        return if name.chars().all(|ch| is_word(ch) || ch == '.') {
-            known(csharp_type(name.rsplit('.').next().unwrap_or(name)))
-        } else {
-            "?".to_owned()
-        };
-    }
     if first == "new" && !rest.starts_with(is_word) {
-        return "?".to_owned();
+        // `new { Name = "a" }` has a type without a name, `new[] { 1, 2 }` that of its elements.
+        if rest.starts_with('{') && brackets(rest) == Some(rest.len()) {
+            return known("new");
+        }
+        let element = rest
+            .strip_prefix("[]")
+            .map(str::trim)
+            .filter(|list| list.starts_with('{') && brackets(list) == Some(list.len()))
+            .and_then(|list| items(&list[1..list.len() - 1]))
+            .map(|list| {
+                list.first()
+                    .map_or("?".to_owned(), |first| reader.part(first))
+            });
+        return element.map_or("?".to_owned(), |element| {
+            match element
+                .strip_prefix('=')
+                .filter(|name| !name.contains(['[', '|']))
+            {
+                Some("small" | "constant") => "=int[]".to_owned(),
+                Some(name) => format!("={name}[]"),
+                None => "=?[]".to_owned(),
+            }
+        });
     }
     if first == "new"
         && let Some(open) = text.find('{')
         && !text[..open].contains('(')
+        && !text[..open].trim_end().ends_with(']')
     {
-        // `new Row { Name = "a" }`
-        return form(&format!("{}()", text[..open].trim_end()));
+        // `new Row { Name = "a" }`, but not `new Row[] { a }`
+        return primary(&format!("{}()", text[..open].trim_end()), reader);
+    }
+    let digits = text.trim_end_matches(['u', 'U', 'l', 'L']);
+    let suffix = &text[digits.len()..];
+    if digits.starts_with(|ch: char| ch.is_ascii_digit())
+        && suffix.len() == 2
+        && suffix.contains(['u', 'U'])
+    {
+        return known("ulong");
     }
     if text.starts_with(|ch: char| ch.is_ascii_digit())
         && text.ends_with(['m', 'M', 'u', 'U'])
@@ -597,11 +1746,12 @@ fn csharp_form(argument: &str) -> String {
             "uint"
         });
     }
-    let form = form(text);
+    let form = primary(text, reader);
     match form.strip_prefix('=') {
         Some("Class") => known("Type"),
-        Some(name) => known(csharp_type(name)),
-        None if form.ends_with("GetType()") => known("Type"),
+        Some(name) => csharp_known(name),
+        None if form.ends_with(".GetType()") || form == "@GetType()" => known("Type"),
+        None if form.ends_with("ToString()") => known("String"),
         None => form,
     }
 }
@@ -612,13 +1762,23 @@ pub(crate) fn csharp_type(name: &str) -> &str {
         "string" => "String",
         "object" | "dynamic" => "Object",
         "bool" => "boolean",
-        "sbyte" => "byte",
         _ => name,
     }
 }
 
-fn form(argument: &str) -> String {
+/// The form of a type of C#: `=Object[]` of `object[]`.
+fn csharp_known(name: &str) -> String {
+    let plain = name.trim_end_matches("[]");
+    format!("={}{}", csharp_type(plain), &name[plain.len()..])
+}
+
+fn form(argument: &str, reader: Reader) -> String {
     let text = argument.trim();
+    operation(text, reader).unwrap_or_else(|| primary(text, reader))
+}
+
+/// The form of an argument without operators.
+fn primary(text: &str, reader: Reader) -> String {
     let known = |name: &str| format!("={name}");
     let unknown = || "?".to_owned();
     let is_path = |text: &str| {
@@ -633,35 +1793,46 @@ fn form(argument: &str) -> String {
         "" => return unknown(),
         _ => {}
     }
-    if joins_string(text) {
-        return known("String");
-    }
     if text.starts_with(['"', '\'']) {
         let Some(end) = string(text) else {
             return unknown();
         };
         let rest = text[end..].trim_start();
-        // `"a" + b` is a string whatever `b` is, `"a".length()` is not.
-        return match (text.starts_with('"'), rest.chars().next()) {
-            (true, None | Some('+')) => known("String"),
-            (false, None) => known("char"),
-            _ => unknown(),
+        // `"a".length()` goes on from the string.
+        let literal = known(if text.starts_with('"') {
+            "String"
+        } else {
+            "char"
+        });
+        return if rest.is_empty() {
+            literal
+        } else {
+            steps(&literal, rest)
         };
     }
-    if text.starts_with(|ch: char| ch.is_ascii_digit())
-        || text
-            .strip_prefix('-')
-            .is_some_and(|rest| rest.starts_with(|ch: char| ch.is_ascii_digit()))
-    {
-        let digits = text.trim_start_matches('-');
-        if !digits
-            .chars()
-            .all(|ch| ch.is_alphanumeric() || matches!(ch, '.' | '_'))
-        {
+    let digits = text.trim_start_matches(['-', '+', '~', ' ']);
+    if digits.starts_with(|ch: char| ch.is_ascii_digit()) {
+        let hex = digits.starts_with("0x") || digits.starts_with("0X");
+        // `2.5e-38`
+        let exponent = |at: usize| !hex && digits[..at].ends_with(['e', 'E']);
+        if !digits.char_indices().all(|(at, ch)| {
+            ch.is_alphanumeric()
+                || matches!(ch, '.' | '_')
+                || matches!(ch, '+' | '-') && exponent(at)
+        }) {
             return unknown();
         }
-        let hex = digits.starts_with("0x") || digits.starts_with("0X");
+        // C# and Kotlin give a constant the type that is asked for, if it fits: `small` always does.
+        let constant = matches!(reader.file_type, FileType::CSharp | FileType::Kotlin);
+        let plain = digits
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'_');
         return known(match digits.chars().next_back() {
+            Some('u' | 'U') if !hex => return unknown(),
+            _ if constant && plain && digits.len() == text.len() && digits.len() < 3 => "small",
+            _ if constant && (plain || hex && !digits.ends_with(['l', 'L', 'u', 'U'])) => {
+                "constant"
+            }
             Some('l' | 'L') => "long",
             Some('f' | 'F') if !hex => "float",
             Some('d' | 'D') if !hex => "double",
@@ -669,13 +1840,13 @@ fn form(argument: &str) -> String {
             _ => "int",
         });
     }
-    if text.contains("->") || text.contains("::") {
-        // `() -> x` and `T::run`, no call that takes them.
-        let head = text.split(['-', ':']).next().unwrap_or_default();
-        let plain = !head.contains('.') && !head.trim_start_matches('(').contains('(');
-        if plain {
-            return "->".to_owned();
-        }
+    if digits.len() < text.len() {
+        // `-count` is a number, `++count` what it was.
+        let value = reader.part(digits);
+        return match value.strip_prefix(['=', '@']) {
+            Some(_) if !value.contains(['|', '+']) => format!("+{value}"),
+            _ => unknown(),
+        };
     }
     if let Some(name) = text.strip_suffix(".class") {
         return if is_path(name.trim_end_matches("[]")) {
@@ -685,7 +1856,17 @@ fn form(argument: &str) -> String {
         };
     }
     if let Some(rest) = text.strip_prefix("new ") {
-        let rest = rest.trim_start();
+        let mut rest = rest.trim_start();
+        // `new @Mark Row()`
+        while let Some(mark) = rest.strip_prefix('@') {
+            let end = mark
+                .find(|ch: char| !(is_word(ch) || ch == '.'))
+                .unwrap_or(mark.len());
+            rest = mark[end..].trim_start();
+            if rest.starts_with('(') {
+                rest = brackets(rest).map_or("", |length| rest[length..].trim_start());
+            }
+        }
         let end = rest
             .find(|ch: char| !(is_word(ch) || ch == '.'))
             .unwrap_or(rest.len());
@@ -695,41 +1876,62 @@ fn form(argument: &str) -> String {
             behind = group(behind).map_or("", |length| behind[length..].trim_start());
         }
         if behind.starts_with('[') {
-            return known(&format!("{name}[]"));
+            // `new int[2][]`, `new int[] { 1 }`; `new int[2, 3]` is no array of arrays.
+            let mut pairs = String::new();
+            while let Some(end) = behind.starts_with('[').then(|| brackets(behind)).flatten() {
+                if behind[..end].contains(',') {
+                    return unknown();
+                }
+                pairs.push_str("[]");
+                behind = behind[end..].trim_start();
+            }
+            let alone = behind.is_empty()
+                || behind.starts_with('{') && brackets(behind) == Some(behind.len());
+            return if alone && !name.is_empty() {
+                known(&format!("{name}{pairs}"))
+            } else {
+                unknown()
+            };
         }
-        // `new A(...)` alone or with a body, no call on it.
-        let closed = brackets(behind).map_or("", |length| behind[length..].trim_start());
-        let alone =
-            closed.is_empty() || closed.starts_with('{') && brackets(closed) == Some(closed.len());
-        // `new Row(1).cells()` goes on from the class.
-        if behind.starts_with('(')
-            && !name.is_empty()
-            && let Some(steps) = closed
-                .strip_prefix('.')
-                .and_then(|rest| path(rest.trim_start()))
-        {
-            return format!("@{name}.{steps}");
+        if !behind.starts_with('(') || name.is_empty() {
+            return unknown();
         }
-        return if behind.starts_with('(') && alone && !name.is_empty() {
+        // `new A(...)` alone or with a body; `new Row(1).cells()` goes on from the class.
+        let mut behind = brackets(behind).map_or("?", |length| behind[length..].trim_start());
+        if behind.starts_with('{') {
+            behind = brackets(behind).map_or("?", |length| behind[length..].trim_start());
+        }
+        return if behind.is_empty() {
             known(name)
         } else {
-            unknown()
+            steps(&known(name), behind)
         };
     }
     if text.starts_with('(')
         && let Some(end) = brackets(text)
-        && !text[end..].trim_start().is_empty()
     {
-        // `(Type) value`; an operator behind the parenthesis makes it an expression.
         let inner = text[1..end - 1].trim();
-        let plain = inner.split('<').next().unwrap_or_default().trim_end();
-        let name = plain.trim_end_matches("[]");
         let value = text[end..].trim_start();
+        // `(row)`, `((Row) value).cells()`
+        if value.is_empty() {
+            return reader.part(inner);
+        }
+        if value.starts_with('.') {
+            return steps(&reader.part(inner), value);
+        }
+        // `(Type) value`, `(Type?)value`
+        let plain = inner.split('<').next().unwrap_or_default().trim_end();
+        let plain = plain.trim_end_matches('?');
+        let name = plain.trim_end_matches("[]");
+        let array = &plain[name.len()..];
+        let name = name.trim_end_matches('?');
         let cast = is_path(name)
-            && value.starts_with(|ch: char| is_word(ch) || matches!(ch, '(' | '"' | '\''))
-            && !value.starts_with("instanceof");
+            && value.starts_with(|ch: char| is_word(ch) || matches!(ch, '(' | '"' | '\'' | '@'));
         return if cast {
-            known(plain.rsplit('.').next().unwrap_or(plain))
+            known(&format!(
+                "{}{array}",
+                name.rsplit('.').next().unwrap_or(name)
+            ))
         } else {
             unknown()
         };
@@ -737,7 +1939,7 @@ fn form(argument: &str) -> String {
     let Some(path) = path(text) else {
         return unknown();
     };
-    if path.ends_with("toString()") || path == "String.valueOf()" || path == "String.format()" {
+    if path.ends_with("toString()") {
         return known("String");
     }
     if path.ends_with("getClass()") {
@@ -762,6 +1964,15 @@ fn form(argument: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::facts::SymKind;
+
+    const LANGUAGES: [FileType; 5] = [
+        FileType::Java,
+        FileType::CSharp,
+        FileType::Kotlin,
+        FileType::Scala,
+        FileType::Groovy,
+    ];
 
     #[test]
     fn csharp_arguments_tell_their_type() {
@@ -772,7 +1983,7 @@ mod tests {
             ),
             (
                 "f(x => x.Go(), async (a, b) => { }, delegate { })",
-                "->,->,->",
+                "->1,->2,->",
             ),
             (
                 "f($\"{a}\", 1.5m, true, (string)a)",
@@ -780,13 +1991,28 @@ mod tests {
             ),
             (
                 "f(new Row { Name = 1 }, new Row<A>(1), new(), new[] { 1 })",
-                "=Row,=Row,?,?",
+                "=Row,=Row,?,=int[]",
             ),
-            ("f(name: 1, out var a, ref b, await c)", "?,?,?,?"),
-            ("f(a as b.Row<C>, a ?? b, !a, a.b)", "=Row,?,?,@a.b"),
+            ("f(name: 1, out var a, ref b, await c)", "name:=small,?,?,?"),
+            (
+                "f(a as b.Row<C>, a ?? b, !a, a.b)",
+                "=Row,@a|@b,=boolean,@a.b",
+            ),
+            (
+                "f(new Row(a => a.b = 1), \"is it? no!\", new { A = 1 }, (Row?)null, b!)",
+                "=Row,=String,=new,=Row,@b",
+            ),
+            (
+                "f((object?[]?)null, a is Row b, a.Get<B>(c), (string s, int i) => 1)",
+                "=Object[],=boolean,@a.Get(),->2",
+            ),
+            (
+                "f(new object[] { a }, new string[2], new bool[1][])",
+                "=Object[],=String[],=boolean[][]",
+            ),
         ] {
             let forms = opening(call, "f")
-                .and_then(|text| arguments(text, csharp_form))
+                .and_then(|text| arguments(text, Reader::new(FileType::CSharp)))
                 .unwrap_or_default();
             assert_eq!(forms.join(","), expected, "{call}");
         }
@@ -801,23 +2027,35 @@ mod tests {
             ),
             (
                 "f(\"a $b\", name = \"x\", rows = listOf(1, 2), { it }, 5)",
-                "=String,name:=String,rows:=List,->,=int",
+                "=String,name:=String,rows:=List,->,=small",
             ),
             ("f(a as Row<B>, a ?: b, a?.c, *d, a!!)", "=Row,?,?,?,@a"),
-            ("f(Row(1), a == b, x = y == z)", "@Row(),?,x:?"),
+            (
+                "f(Row(1), a == b, x = y == z)",
+                "@Row(),=boolean,x:=boolean",
+            ),
             (
                 "f(classOf[Row], x => x + 1, s\"$a\", a = 1)",
-                "=Class,->,=String,a:=int",
+                "=Class,->,=String,a:=small",
+            ),
+            (
+                "f(n + 'x', n + 'xy', c ? 'ab' : 'cd', n + \"x\", n / 2, n - 2, a <=> b)",
+                "?,+@n+=String,=String,+@n+=String,?,+@n+=small,?",
+            ),
+            (
+                "f(\"k => v\", a.map(x => y), (x, y) => z, a >= b)",
+                "?,@a.map(),->,=boolean",
             ),
         ] {
             let forms = opening(call, "f")
-                .and_then(|text| arguments(text, kotlin_form))
+                .and_then(|text| arguments(text, Reader::new(FileType::Kotlin)))
                 .unwrap_or_default();
             assert_eq!(forms.join(","), expected, "{call}");
         }
         let call = "f(a = \"x\", B::class.c(), { d -> e }, listOf<F>(1), g as H?)";
         for end in 0..call.len() {
-            let _ = opening(&call[..end], "f").and_then(|text| arguments(text, kotlin_form));
+            let _ = opening(&call[..end], "f")
+                .and_then(|text| arguments(text, Reader::new(FileType::Kotlin)));
             let _ = kotlin_form(&call[end..]);
         }
     }
@@ -839,17 +2077,33 @@ mod tests {
             ),
             (
                 "f(new Row(1).name(), a.b(c, d).e, x < y, a > b)",
-                "@Row.name(),@a.b().e,?,?",
+                "@Row.name(),@a.b().e,=boolean,=boolean",
             ),
-            ("f((Class<T>) t, (a) + b, (List<A>) null)", "=Class,?,=List"),
+            (
+                "f((Class<T>) t, (a) + b, (List<A>) null)",
+                "=Class,+@a+@b,=List",
+            ),
             (
                 "f(x -> g(x), (a, b) -> a, Row::new, a.map(b -> c))",
-                "->,->,->,@a.map()",
+                "->1,->2,->,@a.map()",
             ),
             (
                 "f(name, this.row, this, \"a\".length())",
-                "@name,@this.row,@this,?",
+                "@name,@this.row,@this,@String.length()",
             ),
+            (
+                "f(a ? null : b.c(), a == null ? \"x\" : \"y\", a < b && c > d, !a)",
+                "null|@b.c(),=String,=boolean,=boolean",
+            ),
+            (
+                "f(2.5E-38f, '\"' + a + '\"', a.b + 6, -a, 1 - 2)",
+                "=float,+=char+@a+=char,+@a.b+=int,+@a,+=int+=int",
+            ),
+            (
+                "f(new Row<A>() { int b; }.kind(), ((a.Row) b).kind(), new @Mark Row())",
+                "@Row.kind(),@Row.kind(),=Row",
+            ),
+            ("f(a[i], a.b[i][j].c(), (a) b)", "@a[],@a.b[][].c(),=a"),
             ("f(a /* , */, // b )\n c)", "?,?"),
             (
                 "f(a + \"x\", g(b).toString(), row.getClass(), Long.MIN_VALUE)",
@@ -858,14 +2112,248 @@ mod tests {
             ("f(\"\"\"\n a, b\n \"\"\")", "=String"),
         ] {
             let forms = opening(call, "f")
-                .and_then(|text| arguments(text, form))
+                .and_then(|text| arguments(text, Reader::new(FileType::Java)))
                 .unwrap_or_default();
             assert_eq!(forms.join(","), expected, "{call}");
         }
         assert_eq!(opening("a.of(x).f <T> (y)", "f"), Some("y)"));
         let call = "f(new A<B>(\"x\", '\\'') { }, (C) d, e -> { g(); })";
         for end in 0..call.len() {
-            let _ = opening(&call[..end], "f").and_then(|text| arguments(text, csharp_form));
+            let _ = opening(&call[..end], "f")
+                .and_then(|text| arguments(text, Reader::new(FileType::CSharp)));
         }
+    }
+
+    #[test]
+    fn a_name_is_an_array_where_its_last_declaration_says_so() {
+        let source = "class A { int[] a; Row[][] b; String c[]; Map<A, B<C>>[] e; void f(List a, Row... d) {} }";
+        let (outer, inner) = (source.len(), source.find("void").unwrap_or_default());
+        let symbol = |parent, kind| Symbol {
+            kind: Some(kind),
+            parent,
+            ..Symbol::default()
+        };
+        let symbols = [
+            symbol(None, SymKind::Class),
+            symbol(Some(0), SymKind::Method),
+        ];
+        let bindings = [Binding {
+            scope: Some(1),
+            name: "a".into(),
+            type_name: "List".into(),
+            line: 1,
+            visibility: None,
+            value_byte: u32::try_from(source.find("List").unwrap_or_default()).unwrap_or(NO_BYTE),
+            declared: true,
+        }];
+        let spans = vec![(0, outer), (inner, outer - 2)];
+        let arrays = Arrays::read(
+            source,
+            FileType::Java,
+            &Texts::read(source),
+            &spans,
+            &symbols,
+            &bindings,
+        );
+        let end = u32::try_from(outer).unwrap_or(NO_BYTE);
+        for (scope, form, expected) in [
+            (0, "@a", "=int[]"),
+            (1, "@a", "@a"),
+            (1, "@a[]", "?"),
+            (0, "@a[]", "=int"),
+            (1, "@b[]", "?"),
+            (1, "@b[][].c()", "@b.c()"),
+            (1, "@c", "=String[]"),
+            (1, "x:@d", "x:=Row[]"),
+            (1, "@d.length", "=int"),
+            (1, "null|@d[]", "null|=Row"),
+            (1, "+@c.length+@g", "+=int+@g"),
+            (1, "@e", "=Map[]"),
+        ] {
+            let settled = arrays.settle(&symbols, Some(scope), end, form);
+            assert_eq!(settled, expected, "{scope} {form}");
+        }
+    }
+
+    #[test]
+    fn handlers_and_tests_declare_names() {
+        for (file_type, code, expected) in [
+            (
+                FileType::Java,
+                "void f() { try { } catch (final a.Row<B> r) { r.go(); } }",
+                Some(("r", "a.Row")),
+            ),
+            (
+                FileType::Java,
+                "void f() { try { } catch (Row | Cell r) { } }",
+                Some(("r", facts::PATTERN_BINDING)),
+            ),
+            (
+                FileType::Java,
+                "void f() { if (a instanceof Row r && r.b()) { } }",
+                Some(("r", "Row")),
+            ),
+            (
+                FileType::Java,
+                "boolean f() { return a instanceof Row && b; }",
+                None,
+            ),
+            (
+                FileType::Java,
+                "void f() { switch (a) { case ROW: b(); } }",
+                None,
+            ),
+            (
+                FileType::CSharp,
+                "int F() => a switch { Row r => r.B, null => 0 };",
+                Some(("r", "Row")),
+            ),
+            (
+                FileType::CSharp,
+                "void F() { if (a is not Row { B: 1 } r) return; }",
+                Some(("r", "Row")),
+            ),
+            (FileType::CSharp, "void F() { G(a, async b => c); }", None),
+            (
+                FileType::CSharp,
+                "bool F() { return a is Row or Cell; }",
+                None,
+            ),
+            (FileType::CSharp, "bool F() => \u{e9} x => 1;", None),
+        ] {
+            let mut facts = Facts::default();
+            add_names(file_type, code, &Texts::read(code), &Vec::new(), &mut facts);
+            let found = facts.bindings.first();
+            let found =
+                found.map(|binding| (binding.name.to_string(), binding.type_name.to_string()));
+            let expected = expected.map(|(name, class)| (name.to_owned(), class.to_owned()));
+            assert_eq!(found, expected, "{code}");
+            for (end, _) in code.char_indices() {
+                for cut in [&code[..end], &code[end..]] {
+                    let texts = Texts::read(cut);
+                    add_names(file_type, cut, &texts, &Vec::new(), &mut Facts::default());
+                }
+            }
+        }
+    }
+
+    /// Letters of several bytes at every place where an operator, a bracket or a cut can stand.
+    #[test]
+    fn any_text_has_a_form() {
+        let code = "é.ü<ß>(new @ö Ä<Ö>[]{'é', \"\\é\"}, (é?[]) ü[é].ö()!, é ? -ü : ö + 1e-é, é is Ä ä => ü, \
+                    é: ö as É, ä /* é */ < ö && !é, @\"é\", $\"é\", é ?? ü, é -> ö, é::ü, <é, é>, … \u{3000}é)";
+        let declared = format!(
+            "catch (final Ä<É> é) {{ {code} }} a instanceof É[] é; case É é: é is É {{ é }} ü"
+        );
+        for source in [code, declared.as_str()] {
+            for (cut, _) in source.char_indices() {
+                for text in [&source[..cut], &source[cut..]] {
+                    for name in ["é", "ü", "ö"] {
+                        let _ = next_call(text, name);
+                        let _ = type_arguments(text, name);
+                        for file_type in LANGUAGES {
+                            let reader = Reader::new(file_type);
+                            let _ = opening(text, name).and_then(|text| arguments(text, reader));
+                        }
+                    }
+                    for file_type in LANGUAGES {
+                        let _ = Reader::new(file_type).read(text);
+                    }
+                    let _ = (
+                        statement(text, 0),
+                        leaves(text),
+                        blank(text),
+                        verbatim(text),
+                    );
+                    let texts = Texts::read(text);
+                    for file_type in [FileType::Java, FileType::CSharp] {
+                        let mut facts = Facts::default();
+                        add_names(file_type, text, &texts, &Vec::new(), &mut facts);
+                        add_conversions(text, &texts, &Vec::new(), &mut facts);
+                        let bindings = &facts.bindings;
+                        let arrays =
+                            Arrays::read(text, file_type, &texts, &Vec::new(), &[], bindings);
+                        let _ = arrays.settle(&[], None, 0, "@é[].ü");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Thousands of brackets, conditions or operands end with nothing known, in short time.
+    #[test]
+    fn deep_arguments_end() {
+        const MANY: usize = 5_000;
+        for file_type in LANGUAGES {
+            let reader = Reader::new(file_type);
+            for text in [
+                format!("{}b{}", "(".repeat(MANY), ")".repeat(MANY)),
+                format!("{}1", "b == 1 ? 1 : ".repeat(MANY)),
+                format!("{}b", "a ?? ".repeat(MANY)),
+                format!("{}b", "a:".repeat(MANY)),
+                format!("{}b", "a = ".repeat(MANY)),
+                format!("{}b", "a < ".repeat(MANY)),
+                format!("{}b", "- ".repeat(MANY)),
+                "global::".repeat(MANY),
+                format!("a{}", "[0]".repeat(MANY)),
+                format!("new int{}", "[1]".repeat(MANY)),
+            ] {
+                let _ = reader.read(&text);
+            }
+        }
+        let nested = "if (a) ".repeat(MANY);
+        assert!(statement(&nested, 0) <= nested.len());
+        let reader = Reader::new(FileType::Java);
+        assert_eq!(reader.read("(((b)))"), "@b");
+        assert_eq!(Reader::new(FileType::CSharp).read("(a > 1, b)"), "?");
+    }
+
+    /// A pattern variable is seen under its test, behind it only where a failed test leaves.
+    #[test]
+    fn a_tested_name_ends_with_its_statement() {
+        for (code, expected) in [
+            ("{ if (o instanceof Row r) { a(r); } b(r); }", "a"),
+            (
+                "{ if (o instanceof Row r && a(r)) b(r); else c(r); d(r); }",
+                "ab",
+            ),
+            ("{ if (!(o instanceof Row r)) return; a(r); }", "a"),
+            (
+                "{ if (!(o instanceof Row r)) { log(); throw x; } a(r); }",
+                "a",
+            ),
+            (
+                "{ if (!(o instanceof Row r)) { a(r); } else { b(r); } c(r); }",
+                "b",
+            ),
+            ("{ while (o instanceof Row r) a(r); b(r); }", "a"),
+            ("{ boolean x = o instanceof Row r && a(r); b(r); }", "a"),
+            ("{ use(o instanceof Row r ? a(r) : 1); b(r); }", "a"),
+        ] {
+            let mut facts = Facts::default();
+            let texts = Texts::read(code);
+            add_names(FileType::Java, code, &texts, &Vec::new(), &mut facts);
+            let seen: String = ["a", "b", "c", "d"]
+                .into_iter()
+                .filter(|name| {
+                    let place = code.find(&format!("{name}(r)")).unwrap_or(code.len());
+                    let place = u32::try_from(place).unwrap_or(NO_BYTE);
+                    let mut ranges = facts.bindings.iter().filter_map(|it| it.visibility.clone());
+                    ranges.any(|range| range.contains(&place))
+                })
+                .collect();
+            assert_eq!(seen, expected, "{code}");
+        }
+    }
+
+    #[test]
+    fn texts_and_comments_declare_nothing() {
+        let code = r#"Log("this is Cell row"); /* a is Cell row */ // a is Cell row
+            Log(@"C:\"); Log(@"a "" is Cell row"); if (a is Row r) { }"#;
+        let mut facts = Facts::default();
+        let texts = Texts::read(code);
+        add_names(FileType::CSharp, code, &texts, &Vec::new(), &mut facts);
+        let names: Vec<&str> = facts.bindings.iter().map(|it| it.name.as_str()).collect();
+        assert_eq!(names, ["r"]);
     }
 }

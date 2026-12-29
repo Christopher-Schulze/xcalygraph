@@ -40,7 +40,9 @@ pub(super) fn is_class_based(file_type: Option<FileType>) -> bool {
 /// Languages where the simple name of a nested type counts inside its enclosing type alone: the
 /// type of a field is looked up in the class that declares it.
 pub(super) fn nests_types(file_type: Option<FileType>) -> bool {
-    super::cfamily::is_cfamily(file_type) || is_class_based(file_type)
+    super::cfamily::is_cfamily(file_type)
+        || is_class_based(file_type)
+        || file_type == Some(FileType::Swift)
 }
 
 /// Class bodies where members need no `this`: JVM, .NET and C++.

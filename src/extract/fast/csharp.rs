@@ -3771,7 +3771,8 @@ impl<'a> Skim<'a> {
             Some(body) => self.text.get(def.start..body).unwrap_or_default(),
             None => engine::first_header(whole),
         };
-        let header = engine::tidy_brackets(&facts::normalize_space(raw));
+        let raw = engine::without_comments(raw);
+        let header = engine::tidy_brackets(&facts::normalize_space(&raw));
         let header = header
             .trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())
             .trim_end_matches(" =");

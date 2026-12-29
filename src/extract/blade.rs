@@ -1238,6 +1238,10 @@ impl<'t> Php<'t> {
                     .bindings
                     .iter()
                     .filter(|it| *it.name == **value && it.scope == scope && it.line <= line)
+                    .filter(|it| {
+                        let range = it.visibility.as_ref();
+                        range.is_none_or(|range| range.contains(&(byte as u32)))
+                    })
                     .max_by_key(|it| it.line)
                     .map(|it| {
                         found_model(&it.type_name)

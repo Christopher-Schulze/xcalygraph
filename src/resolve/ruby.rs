@@ -1,9 +1,11 @@
 //! Ruby: constants by the modules around them, methods of a class or of its objects, arguments.
 
-use super::{Confidence, Ids, Imports, Index, NONE, Outcome, Role, pick_members};
+use super::{
+    Confidence, Ids, Imports, Index, MAX_DISPATCH, NONE, Outcome, Role, pick, pick_members,
+};
 use crate::domain::facts::{self, Binding, Ref, RefKind, SymKind};
 use crate::domain::filetype::FileType;
-use crate::domain::hash::FastMap as HashMap;
+use crate::domain::hash::{FastMap as HashMap, FastSet as HashSet};
 
 /// Classes and modules by their full name, with every part that some file opens.
 #[derive(Default)]
@@ -13,12 +15,163 @@ pub(super) struct RubyClasses<'a> {
     first: HashMap<u32, u32>,
     /// Methods and constants.
     members: HashMap<(u32, &'a str), Ids>,
+    /// Names of attributes, aliases and delegators, which are no symbols.
+    others: HashSet<&'a str>,
+}
+
+/// What stands below a class or a module.
+#[derive(Default)]
+pub(super) struct RubyBelow {
+    classes: HashMap<u32, Ids>,
+    above: HashMap<u32, Ids>,
+    /// The methods that a class below declares again: in the program, and in its tests.
+    methods: HashMap<u32, Ids>,
+    tested: HashMap<u32, Ids>,
+}
+
+impl RubyBelow {
+    /// [`Index::ruby_members`] of a class by its first part, without a name made on the way.
+    fn members(&self, classes: &RubyClasses<'_>, class: u32, name: &str) -> Ids {
+        let mut level: Ids = smallvec::smallvec![class];
+        let mut visited = level.clone();
+        loop {
+            let found: Ids = level
+                .iter()
+                .filter_map(|&class| classes.members.get(&(class, name)))
+                .flatten()
+                .copied()
+                .collect();
+            if !found.is_empty() || level.is_empty() {
+                return found;
+            }
+            let mut above = Ids::new();
+            for class in &level {
+                for &parent in self.above.get(class).into_iter().flatten() {
+                    if !visited.contains(&parent) {
+                        visited.push(parent);
+                        above.push(parent);
+                    }
+                }
+            }
+            level = above;
+        }
+    }
+}
+
+/// More classes below, or more methods of a name, prove nothing.
+const SEVERAL: usize = 64;
+/// A name of more declarations is never looked up as the only one.
+pub(super) const MOST_NAMED: usize = 1024;
+
+/// Methods of one name that the blocks of one test file declare.
+const MOST_ALONE: usize = 256;
+
+/// Folders of programs that nothing loads but a `require` of their files.
+const SCRIPTS: [&str; 12] = [
+    "bench",
+    "benchmark",
+    "benchmarks",
+    "bin",
+    "demo",
+    "demos",
+    "example",
+    "examples",
+    "exe",
+    "samples",
+    "script",
+    "scripts",
+];
+
+/// `bin` of `bin/run.rb`
+fn top_folder(path: &str) -> &str {
+    path.split_once('/').map_or("", |(folder, _)| folder)
+}
+
+/// Methods of every object: on an unknown one they are not the project's.
+const CORE: [&str; 44] = [
+    "abort",
+    "alias_method",
+    "at_exit",
+    "autoload",
+    "binding",
+    "caller",
+    "catch",
+    "class_eval",
+    "dup",
+    "exec",
+    "exit",
+    "fail",
+    "fork",
+    "format",
+    "gets",
+    "hash",
+    "inspect",
+    "instance_eval",
+    "instance_exec",
+    "itself",
+    "method",
+    "methods",
+    "open",
+    "printf",
+    "public_send",
+    "putc",
+    "rand",
+    "refine",
+    "respond_to?",
+    "select",
+    "send",
+    "sleep",
+    "spawn",
+    "sprintf",
+    "srand",
+    "system",
+    "tap",
+    "test",
+    "then",
+    "throw",
+    "to_s",
+    "trap",
+    "using",
+    "warn",
+];
+
+/// `def self.open`
+fn is_class_method(signature: &str) -> bool {
+    signature
+        .strip_prefix("def ")
+        .and_then(|head| head.split(['(', ' ']).next())
+        .is_some_and(|name| name.contains('.'))
+}
+
+/// `YAML` of `def YAML.load_row(a)`
+fn constant_owner(signature: &str) -> Option<&str> {
+    let head = signature.strip_prefix("def ")?.split(['(', ' ']).next()?;
+    let (owner, _) = head.rsplit_once('.')?;
+    owner
+        .starts_with(|ch: char| ch.is_ascii_uppercase())
+        .then_some(owner)
+}
+
+/// A file that a test runner starts, not one that helps the tests.
+fn is_test_file(path: &str) -> bool {
+    path.contains("spec_") || path.ends_with("_spec.rb") || path.ends_with("_test.rb")
 }
 
 impl<'a> Index<'a> {
     fn ruby_classes(&self) -> &RubyClasses<'a> {
         self.ruby.get_or_init(|| {
             let mut classes = RubyClasses::default();
+            for (file, surface) in self.input.surfaces.iter().enumerate() {
+                let Some(surface) = surface
+                    .as_ref()
+                    .filter(|_| self.file_type(file as u32) == Some(FileType::Ruby))
+                else {
+                    continue;
+                };
+                let names = surface.bindings.iter().map(|(name, _)| name.as_str());
+                let others = names.filter_map(|name| name.strip_prefix(facts::RUBY_OTHER_NAME));
+                classes.others.extend(others);
+            }
             let mut members = Vec::new();
             for (id, symbol) in self.symbols.iter().enumerate() {
                 if self.file_type(symbol.file) != Some(FileType::Ruby) {
@@ -88,6 +241,15 @@ impl<'a> Index<'a> {
     /// `Rack::Utils` as Ruby finds it: from the innermost module around the reference outwards.
     /// Every part of a class that several files open counts.
     pub(super) fn ruby_constant(&self, file: u32, scope: Option<u32>, path: &str) -> Option<Ids> {
+        // A class without a name that includes several modules.
+        if path.contains('&') {
+            let parts = path.split('&');
+            let found: Ids = parts
+                .filter_map(|part| self.ruby_constant(file, scope, part))
+                .flatten()
+                .collect();
+            return (!found.is_empty()).then_some(found);
+        }
         let path = path.replace('.', "::");
         let path = path.strip_prefix("::").unwrap_or(&path);
         if !path.starts_with(|ch: char| ch.is_uppercase()) {
@@ -212,21 +374,19 @@ impl<'a> Index<'a> {
         {
             return None;
         }
-        let classes = self.ruby_constant(file, reference.scope, path)?;
-        let mut members: Ids = classes
-            .iter()
-            .flat_map(|&class| self.members(class, &reference.name))
-            .collect();
-        let own = |symbol: u32| {
-            let head = self.symbols[symbol as usize].signature.strip_prefix("def ");
-            head.and_then(|head| head.split(['(', ' ']).next())
-                .is_some_and(|name| name.contains('.'))
+        let Some(classes) = self.ruby_constant(file, reference.scope, path) else {
+            return self.ruby_on_constant(path, reference);
         };
+        let mut members = self.ruby_type_members(&classes, &reference.name);
+        let own = |symbol: u32| is_class_method(&self.symbols[symbol as usize].signature);
         if members.iter().any(|&member| own(member)) {
             members.retain(|&mut member| own(member));
         }
         if members.is_empty() {
-            return Some(Outcome::Unresolved);
+            return Some(
+                self.ruby_on_constant(path, reference)
+                    .unwrap_or(Outcome::Unresolved),
+            );
         }
         Some(pick_members(
             self,
@@ -236,71 +396,426 @@ impl<'a> Index<'a> {
         ))
     }
 
-    /// `save(row)` and `row` as a value: a method of the class around it, else of the file.
+    /// The members of types, of a class that many files open once.
+    fn ruby_type_members(&self, types: &[u32], name: &str) -> Ids {
+        let classes = self.ruby_classes();
+        let (mut found, mut last) = (Ids::new(), None);
+        for class in types {
+            let first = classes.first.get(class);
+            if first != last {
+                found.extend(self.ruby_members(*class, name));
+                last = first;
+            }
+        }
+        found
+    }
+
+    /// `YAML.load_row(1)` with `def YAML.load_row(a)` in any file: the constant names the owner.
+    fn ruby_on_constant(&self, path: &str, reference: &Ref) -> Option<Outcome> {
+        let named = self.by_name.get(reference.name.as_str())?;
+        if named.len() > SEVERAL {
+            return None;
+        }
+        let path = path.strip_prefix("::").unwrap_or(path);
+        let found: Ids = named
+            .iter()
+            .copied()
+            .filter(|&method| {
+                let symbol = &self.symbols[method as usize];
+                symbol.kind.is_callable()
+                    && self.file_type(symbol.file) == Some(FileType::Ruby)
+                    && constant_owner(&symbol.signature) == Some(path)
+            })
+            .collect();
+        (!found.is_empty()).then(|| pick(&found, Confidence::Inferred))
+    }
+
+    fn ruby_below(&self) -> &RubyBelow {
+        self.ruby_below.get_or_init(|| {
+            let classes = self.ruby_classes();
+            let mut below = RubyBelow::default();
+            for parts in classes.parts.values() {
+                let mut parents = Ids::new();
+                for part in parts {
+                    for parent in self.supertypes.get(part).into_iter().flatten() {
+                        if let Some(&parent) = classes.first.get(parent)
+                            && parent != parts[0]
+                        {
+                            parents.push(parent);
+                        }
+                    }
+                }
+                parents.sort_unstable();
+                parents.dedup();
+                for &parent in &parents {
+                    below.classes.entry(parent).or_default().push(parts[0]);
+                }
+                below.above.insert(parts[0], parents);
+            }
+            for (&(class, name), own) in &classes.members {
+                let named = self.by_name.get(name).map_or(0, |named| named.len());
+                if named == own.len() || name == "initialize" {
+                    continue;
+                }
+                let parents = below.above.get(&class).cloned().unwrap_or_default();
+                for parent in parents {
+                    for method in below.members(classes, parent, name) {
+                        for &again in own {
+                            let symbol = &self.symbols[again as usize];
+                            let role = self.input.files[symbol.file as usize].role;
+                            let methods = match role {
+                                Role::Test => &mut below.tested,
+                                _ => &mut below.methods,
+                            };
+                            if symbol.kind.is_callable() {
+                                methods.entry(method).or_default().push(again);
+                            }
+                        }
+                    }
+                }
+            }
+            let methods = below.methods.values_mut().chain(below.tested.values_mut());
+            for found in below.classes.values_mut().chain(methods) {
+                found.sort_unstable();
+                found.dedup();
+            }
+            below
+        })
+    }
+
+    /// A call on the own object: what a class below declares again may run instead.
+    fn ruby_own(&self, file: u32, found: Ids, arity: u8) -> Outcome {
+        let Outcome::Targets(mut targets, confidence) =
+            pick_members(self, found, Confidence::Exact, arity)
+        else {
+            return Outcome::Ambiguous;
+        };
+        let below = self.ruby_below();
+        // What only a test declares again does not run for the program.
+        let in_test = self.input.files[file as usize].role == Role::Test;
+        let again = [Some(&below.methods), in_test.then_some(&below.tested)];
+        let (own, mut at, mut overridden) = (targets.len(), 0, false);
+        while let Some(&(method, _)) = targets.get(at)
+            && targets.len() <= MAX_DISPATCH
+        {
+            let again = again.iter().flatten();
+            for &method in again.filter_map(|again| again.get(&method)).flatten() {
+                overridden = true;
+                if !targets.iter().any(|&(known, _)| known == method) {
+                    targets.push((method, Confidence::Inferred));
+                }
+                if targets.len() > MAX_DISPATCH {
+                    break;
+                }
+            }
+            at += 1;
+        }
+        if targets.len() > MAX_DISPATCH {
+            targets.truncate(own);
+        }
+        if !overridden {
+            return Outcome::Targets(targets, confidence);
+        }
+        for target in &mut targets {
+            target.1 = Confidence::Inferred;
+        }
+        Outcome::Targets(targets, Confidence::Inferred)
+    }
+
+    /// The methods without a class that a name at `byte` can reach: those of the innermost block
+    /// around both, never through a class that a block makes at `made`.
+    fn ruby_visible(&self, file: u32, name: &str, made: u32, byte: u32) -> Ids {
+        let (mut found, mut nearest) = (Ids::new(), 0);
+        let Some(facts) = self.facts(file) else {
+            return found;
+        };
+        for local in self.ruby_alone(file, facts, name) {
+            let start = match self.ruby_def(file, local) {
+                None => 0,
+                Some((block, _))
+                    if byte == facts::NO_BYTE
+                        || block.contains(&byte) && block.start + 1 >= made =>
+                {
+                    block.start + 1
+                }
+                Some(_) => continue,
+            };
+            if start > nearest {
+                found.clear();
+                nearest = start;
+            }
+            if start == nearest {
+                found.push(self.base[file as usize] + local);
+            }
+        }
+        found
+    }
+
+    /// The methods of a file without a class and without a constant in front of their name; none
+    /// if they are too many to tell apart.
+    fn ruby_alone(&self, file: u32, facts: &facts::Facts, name: &str) -> Ids {
+        let found: Ids = self
+            .named_symbols(file, facts, name)
+            .filter(|(_, symbol)| {
+                *symbol.name == *name
+                    && symbol.parent.is_none()
+                    && symbol.kind().is_callable()
+                    && constant_owner(&symbol.signature).is_none()
+            })
+            .map(|(local, _)| local as u32)
+            .take(MOST_ALONE + 1)
+            .collect();
+        if found.len() > MOST_ALONE {
+            return Ids::new();
+        }
+        found
+    }
+
+    /// The block that a method without a class stands in, and the bytes around that block where
+    /// blocks beside it can call it.
+    fn ruby_def(
+        &self,
+        file: u32,
+        local: u32,
+    ) -> Option<(std::ops::Range<u32>, Option<std::ops::Range<u32>>)> {
+        let binding = self
+            .binding(file, Some(local), "def", u32::MAX, facts::NO_BYTE)
+            .filter(|binding| binding.scope == Some(local))?;
+        let beside = binding
+            .type_name
+            .split_once(':')
+            .and_then(|(start, end)| Some(start.parse::<u32>().ok()?..end.parse::<u32>().ok()?));
+        Some((binding.visibility.clone()?, beside))
+    }
+
+    /// `save(row)`, `self.save(row)` and `row` as a value: a method of the class around it, else of
+    /// the file. In a block that runs on another object also one of that object.
     pub(super) fn ruby_bare_call(&self, file: u32, reference: &Ref) -> Option<Outcome> {
-        if reference.qualifier.is_some()
-            || !matches!(reference.kind, RefKind::Call | RefKind::Value)
+        if !matches!(reference.kind, RefKind::Call | RefKind::Value)
             || reference
                 .name
                 .starts_with(|ch: char| ch.is_ascii_uppercase())
         {
             return None;
         }
+        let block = match reference.qualifier.as_deref() {
+            None | Some("self") => None,
+            Some(qualifier) => Some(facts::ruby_block(qualifier)?),
+        };
+        let made = block.map_or(0, |(made, _)| made);
         let name = reference.name.as_str();
-        let around = self.owner_type(file, reference.scope).unwrap_or_default();
-        let mut found: Ids = around
-            .iter()
-            .flat_map(|&class| self.members(class, name))
-            .collect();
-        if found.is_empty() {
-            let facts = self.facts(file)?;
-            found = self
-                .named_symbols(file, facts, name)
-                .filter(|(_, symbol)| {
-                    *symbol.name == *name && symbol.parent.is_none() && symbol.kind().is_callable()
-                })
-                .map(|(local, _)| self.base[file as usize] + local as u32)
+        // A method that the new class of the block declares itself.
+        let inner = match made {
+            0 => Ids::new(),
+            _ => self.ruby_visible(file, name, made, reference.byte),
+        };
+        let class = block.map_or("", |(_, class)| class);
+        let types = (!class.is_empty())
+            .then(|| self.ruby_constant(file, reference.scope, class))
+            .flatten();
+        let found = match (&types, inner.is_empty()) {
+            (_, false) => inner,
+            (Some(types), true) => self.ruby_type_members(types, name),
+            (None, true) => Ids::new(),
+        };
+        if !found.is_empty() {
+            return Some(pick_members(
+                self,
+                found,
+                Confidence::Inferred,
+                reference.arity,
+            ));
+        }
+        if made == 0 {
+            let around = self.owner_type(file, reference.scope).unwrap_or_default();
+            let mut found: Ids = around
+                .iter()
+                .flat_map(|&class| self.members(class, name))
                 .collect();
+            if found.len() > SEVERAL {
+                return Some(Outcome::Ambiguous);
+            }
+            // `def self.open` beside `def open`: a method calls its own kind.
+            if let Some(scope) = reference.scope {
+                let on_class =
+                    |symbol: u32| is_class_method(&self.symbols[symbol as usize].signature);
+                let caller = on_class(self.base[file as usize] + scope);
+                if found.iter().any(|&method| on_class(method) == caller) {
+                    found.retain(|&mut method| on_class(method) == caller);
+                }
+            }
+            if !found.is_empty() {
+                return Some(self.ruby_own(file, found, reference.arity));
+            }
+            let found = self.ruby_visible(file, name, made, reference.byte);
+            if !found.is_empty() {
+                let confidence = match block {
+                    Some(_) => Confidence::Inferred,
+                    None => Confidence::Exact,
+                };
+                return Some(pick_members(self, found, confidence, reference.arity));
+            }
+            if reference.qualifier.is_some()
+                && let Some(mixed) = self.ruby_mixed(file, reference)
+            {
+                return Some(mixed);
+            }
         }
-        if found.is_empty() {
-            return None;
+        block?;
+        if !class.is_empty() && types.is_none() {
+            return Some(Outcome::External);
         }
-        Some(pick_members(
-            self,
-            found,
-            Confidence::Exact,
-            reference.arity,
-        ))
+        Some(self.ruby_named(file, reference))
     }
 
-    /// A bare call that neither the class nor the file answers: a method of the block's object
-    /// (`get "/" do` of an application), never one of another test file.
-    pub(super) fn ruby_guess(&self, file: u32, outcome: Outcome) -> Outcome {
-        let Outcome::Targets(mut targets, _) = outcome else {
-            return outcome;
+    /// The only method of that name which takes the arguments, for a block on an unknown object:
+    /// one of the blocks beside it, else one that Ruby loads for the file.
+    fn ruby_named(&self, file: u32, reference: &Ref) -> Outcome {
+        let name = reference.name.as_str();
+        let Some(facts) = self.facts(file) else {
+            return Outcome::Unresolved;
+        };
+        if CORE.contains(&name) || super::is_common_member(name) {
+            return Outcome::Unresolved;
+        }
+        let beside: Ids = self
+            .ruby_alone(file, facts, name)
+            .into_iter()
+            .filter(|&local| {
+                self.ruby_def(file, local)
+                    .and_then(|(_, beside)| beside)
+                    .is_some_and(|beside| beside.contains(&reference.byte))
+            })
+            .map(|local| self.base[file as usize] + local)
+            .filter(|&method| self.ruby_takes(method, reference.arity))
+            .collect();
+        if !beside.is_empty() {
+            return pick(&beside, Confidence::Inferred);
+        }
+        let named = self
+            .by_name
+            .get(name)
+            .map_or(&[][..], |named| named.as_slice());
+        if named.len() > SEVERAL || self.ruby_classes().others.contains(name) {
+            return Outcome::Unresolved;
+        }
+        let found: Ids = named
+            .iter()
+            .copied()
+            .filter(|&method| {
+                let symbol = &self.symbols[method as usize];
+                symbol.kind.is_callable()
+                    && self.file_type(symbol.file) == Some(FileType::Ruby)
+                    && (symbol.parent != NONE
+                        || symbol.file != file && constant_owner(&symbol.signature).is_none())
+                    && self.ruby_loads(file, symbol.file)
+                    && self.ruby_takes(method, reference.arity)
+            })
+            .collect();
+        pick(&found, Confidence::Inferred)
+    }
+
+    /// Whether Ruby can have both files loaded: a script in `benchmark/` is loaded by nothing in
+    /// `spec/`, a test file by no other file, unless the file requires it.
+    pub(super) fn ruby_loads(&self, file: u32, other: u32) -> bool {
+        let (own, target) = (
+            &self.input.files[file as usize],
+            &self.input.files[other as usize],
+        );
+        let required = || {
+            self.file_imports
+                .get(file as usize)
+                .is_some_and(|imports| imports.files.iter().any(|&(_, known)| known == other))
+        };
+        let folder = top_folder(&target.path);
+        if SCRIPTS.contains(&folder) {
+            return folder == top_folder(&own.path) || required();
+        }
+        let folders = || target.path.split('/').rev().skip(1);
+        // Whatever its name: `lib/shop/order_spec.rb`.
+        let library = folders().any(|folder| matches!(folder, "lib" | "app"))
+            && !folders().any(|folder| matches!(folder, "spec" | "test"));
+        library
+            || target.role != Role::Test
+            || file == other
+            || own.role == Role::Test && !is_test_file(&target.path)
+            || required()
+    }
+
+    /// A module, or a class with classes below it, calls what these have: `ready?` in `module Dsl`
+    /// that `class Api` includes, also from another module that it includes.
+    fn ruby_mixed(&self, file: u32, reference: &Ref) -> Option<Outcome> {
+        let name = reference.name.as_str();
+        self.by_name.get(name)?;
+        let classes = self.ruby_classes();
+        let below = self.ruby_below();
+        let mut open: Ids = self
+            .owner_type(file, reference.scope)?
+            .iter()
+            .filter_map(|class| classes.first.get(class).copied())
+            .collect();
+        let in_test = self.input.files[file as usize].role == Role::Test;
+        let (mut found, mut at) = (Ids::new(), 0);
+        while let Some(class) = open.get(at) {
+            let children = below
+                .classes
+                .get(class)
+                .map_or(&[][..], |found| found.as_slice());
+            if open.len() + children.len() > SEVERAL {
+                return None;
+            }
+            for &class in children {
+                if !open.contains(&class) {
+                    open.push(class);
+                    found.extend(below.members(classes, class, name));
+                }
+            }
+            at += 1;
+        }
+        found.retain(|&mut method| {
+            let symbol = &self.symbols[method as usize];
+            symbol.kind.is_callable()
+                && (in_test || self.input.files[symbol.file as usize].role != Role::Test)
+                && self.ruby_takes(method, reference.arity)
+        });
+        found.sort_unstable();
+        found.dedup();
+        (!found.is_empty() && found.len() <= MAX_DISPATCH).then(|| {
+            let targets = found
+                .iter()
+                .map(|&method| (method, Confidence::Inferred))
+                .collect();
+            Outcome::Targets(targets, Confidence::Inferred)
+        })
+    }
+
+    /// A bare call that neither the class nor the file answers: a method of a class below, never
+    /// one of another test file.
+    pub(super) fn ruby_guess(&self, file: u32, reference: &Ref, outcome: Outcome) -> Outcome {
+        let mut targets = match outcome {
+            Outcome::External => return outcome,
+            Outcome::Targets(targets, _) => targets,
+            Outcome::Ambiguous | Outcome::Unresolved => {
+                return self.ruby_mixed(file, reference).unwrap_or(outcome);
+            }
         };
         targets.retain(|&mut (symbol, _)| {
             self.symbols.get(symbol as usize).is_none_or(|symbol| {
-                symbol.file == file
-                    || self.input.files[symbol.file as usize].role != Role::Test
+                let other = &self.input.files[symbol.file as usize];
+                // `def YAML.load_row` needs its constant.
+                let bare = symbol.parent != NONE || constant_owner(&symbol.signature).is_none();
+                bare && (symbol.file == file
+                    || other.role != Role::Test
                     || !symbol.kind.is_callable()
-                    || symbol.parent == NONE
-                        && !self.input.files[symbol.file as usize]
-                            .path
-                            .contains("spec_")
-                        && !self.input.files[symbol.file as usize]
-                            .path
-                            .ends_with("_spec.rb")
-                        && !self.input.files[symbol.file as usize]
-                            .path
-                            .ends_with("_test.rb")
+                    || symbol.parent == NONE && !is_test_file(&other.path))
             })
         });
         for target in &mut targets {
             target.1 = Confidence::Inferred;
         }
         if targets.is_empty() {
-            Outcome::Unresolved
+            self.ruby_mixed(file, reference)
+                .unwrap_or(Outcome::Unresolved)
         } else {
             Outcome::Targets(targets, Confidence::Inferred)
         }
@@ -338,18 +853,19 @@ impl<'a> Index<'a> {
         let taking: Ids = candidates
             .iter()
             .copied()
-            .filter(|&symbol| {
-                let symbol = &self.symbols[symbol as usize];
-                parameters(&symbol.signature).is_none_or(|(required, total)| {
-                    arity == facts::NO_ARITY || (required..=total).contains(&usize::from(arity))
-                })
-            })
+            .filter(|&symbol| self.ruby_takes(symbol, arity))
             .collect();
         if taking.is_empty() {
             Ids::from_slice(candidates)
         } else {
             taking
         }
+    }
+
+    pub(super) fn ruby_takes(&self, method: u32, arity: u8) -> bool {
+        parameters(&self.symbols[method as usize].signature).is_none_or(|(required, total)| {
+            arity == facts::NO_ARITY || (required..=total).contains(&usize::from(arity))
+        })
     }
 }
 
