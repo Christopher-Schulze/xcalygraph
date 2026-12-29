@@ -15,3 +15,11 @@ ocaml-containers	https://github.com/c-cube/ocaml-containers	89c581be0fbc719d33f6
 serilog	https://github.com/serilog/serilog	f951c20cbccf2154eb09920437bd95e8b37f75c0
 SwiftFormat	https://github.com/nicklockwood/SwiftFormat	907437ed88aae927eb2c29b9aeeeb203b5ae40ef
 zap	https://github.com/zigzap/zap	b12c07dd8cbbbacb2aa52790fb87fb2af185023f
+apex-mocks	https://github.com/apex-enterprise-patterns/fflib-apex-mocks.git	58fb017ef709717d3d57b17dcfbec4f9708f1022
+ejs-sample	https://github.com/scotch-io/node-ejs.git	728258be7d279680e4a57ac58440402bb6df7106
+ansible-role-mysql	https://github.com/geerlingguy/ansible-role-mysql.git	0a0ea6b728120b3ab3918332d9404bb65836834d
+posh-git	https://github.com/dahlbyk/posh-git.git	bbc5ac380018239e0ac70411a59f4e367ca87f2d
+razor-pages	https://github.com/dotnet-presentations/aspnetcore-for-beginners.git	322ba2b2ee07d3b48efe78da94f13090f97cfbc3
+webdemo	https://github.com/robotframework/WebDemo.git	c8d46736c8248c1ebdcd67ac77fcb5bdafdd4851
+solidity-erc721	https://github.com/chiru-labs/ERC721A.git	338e327ae4abb18b3f1a37e364894625a6ea2778
+terraform-null-label	https://github.com/cloudposse/terraform-null-label.git	38364d79c1082de13373666252e1276975919543

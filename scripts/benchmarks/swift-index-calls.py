@@ -1,6 +1,7 @@
 """Calls and overrides of an index store in the form that score-call-oracle.py reads.
 Usage: swift-index-calls.py LIBRARY STORE ROOT CALLS METHODS
-  LIBRARY: libIndexStore.dylib. Only places inside ROOT count.
+  LIBRARY: libIndexStore.dylib. Only places inside ROOT count. A function that calls itself is left
+  out: SilphScope has no relation for recursion on purpose.
 Used by measure-swift-oracle.sh."""
 
 import collections
@@ -50,6 +51,7 @@ symbol_usr = function("symbol_get_usr", Text, handle)
 symbol_name = function("symbol_get_name", Text, handle)
 symbol_kind = function("symbol_get_kind", ctypes.c_int, handle)
 DEFINITION, CALL, IMPLICIT, CHILD, OVERRIDE = 1 << 1, 1 << 5, 1 << 8, 1 << 9, 1 << 11
+CALLER = 1 << 13
 RECORD = 2
 TYPES, EXTENSION = (5, 6, 7, 8), 9
 
@@ -116,7 +118,16 @@ for record, path in records.items():
             relations(one, None, ONE(relation))
         elif roles & CALL:
             text = lines(path)[line.value - 1].encode()[column.value - 1:].decode("utf-8", "replace")
-            called.append((path, line.value, re.match(r"`?(\w*)", text)[1], usr))
+            callers = set()
+
+            def caller(_, other):
+                if relation_roles(other) & CALLER:
+                    callers.add(str(symbol_usr(relation_symbol(other))))
+                return True
+
+            relations(one, None, ONE(caller))
+            if usr not in callers:
+                called.append((path, line.value, re.match(r"`?(\w*)", text)[1], usr))
         return True
 
     occurrences(reader, None, ONE(occurrence))

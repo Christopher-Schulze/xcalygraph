@@ -112,7 +112,10 @@ function row(path, line, file, target, name)
 end
 
 function visit(node, path, lines, m, locals)
-    kind(node) == K"macrocall" && string(name_of(first(children(node)))) == "@deprecate" && return
+    if kind(node) == K"macrocall"
+        name = first(children(node))
+        leaf(name) && lstrip(string(name.val), '@') == "deprecate" && return
+    end
     if kind(node) in (K"function", K"macro") || kind(node) == K"=" && kind(first(children(node))) in (K"call", K"where", K"::")
         inner = Set{Symbol}()
         head = first(children(node))

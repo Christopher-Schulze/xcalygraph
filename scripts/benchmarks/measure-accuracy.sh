@@ -6,7 +6,8 @@
 #   later run reads the edges of the current source and scores them. The main languages compare
 #   calls and types with a compiler index (measure-edge-oracle.sh), which is kept the same way.
 #   Values: scripts/benchmarks/accuracy.tsv. A lower share or a new wrong relation fails the run;
-#   --record writes the measured values instead.
+#   --record updates the table only after comparison. Include counts of unjudged claims and
+#   files read across the corpus (the extracted roles of src/domain/role.rs).
 # Requires: .cache/edge-baseline/roots.tsv, python3, Cargo, and the tools of a reference that is
 #   not kept yet.
 set -euo pipefail
@@ -15,7 +16,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && /bin/pwd -P)"
 readonly REPO_ROOT
 cd "${REPO_ROOT}"
 readonly ROOTS=".cache/edge-baseline/roots.tsv"
-# Projects that played no part in the development of the rules: name, address, commit.
+# Additional projects: name, address and commit.
 readonly UNSEEN="scripts/benchmarks/accuracy-corpora.tsv"
 readonly KEPT=".cache/references"
 readonly TABLE="scripts/benchmarks/accuracy.tsv"
@@ -40,7 +41,7 @@ fortran|fortran|fortran-calls.py|.F90 .f90 .F .f .f03 .f08 .f95|json-fortran fpm
 pascal|pascal|pascal-calls.py|.pas .pp .lpr .dpr .inc|horse HashLib4Pascal
 ocaml|ocaml|ocaml-calls.ml|.ml .mli|ocaml-uri ocaml-containers
 lisp|lisp|lisp-calls.lisp|.lisp .cl .lsp|hunchentoot cl-ppcre
-solidity|solidity|solidity-calls.py|.sol|solmate
+solidity|solidity|solidity-calls.py|.sol|solmate solidity-erc721
 swift|swift|swift-index-calls.py|.swift|swift-argument-parser SwiftFormat
 c|clang||.c .h|lua
 cpp|clang||.cc .cpp .h|leveldb
@@ -50,16 +51,16 @@ rust|edge|||ripgrep
 python|edge|||httpx
 typescript|edge|||hono ky
 javascript|edge|||express axios
-robot|text|robot||robotdemo
-apex|text|apex||apex-recipes
+robot|text|robot||robotdemo webdemo
+apex|text|apex||apex-recipes apex-mocks
 cobol|text|cobol||cobol-programming-course
-razor|text|markup razor||eshoponweb
+razor|text|markup razor||eshoponweb razor-pages
 xaml|text|markup xaml||windows-appsample-customers-orders-database
 blade|text|template blade||laravel.io
-ejs|text|template ejs||express
-jinja|text|template jinja||ansible-role-nginx
-terraform|text|terraform||microservices-demo
-powershell|text|powershell||psslack
+ejs|text|template ejs||express ejs-sample
+jinja|text|template jinja||ansible-role-nginx ansible-role-mysql
+terraform|text|terraform||microservices-demo terraform-null-label
+powershell|text|powershell||psslack posh-git
 '
 
 record=0
@@ -116,7 +117,7 @@ measure() {
 measure_index() {
   local language="$1" corpus="$2"
   mkdir -p "${KEPT}/${language}"
-  SILPHSCOPE_EDGE_DUMPER="${dumper}" measure scripts/benchmarks/measure-edge-oracle.sh "${corpus}"
+  SILPHSCOPE_EDGE_DUMPER="${dumper}" SILPHSCOPE_DUMP_INVENTORY="${inventory}" measure scripts/benchmarks/measure-edge-oracle.sh "${corpus}"
   grep '^incorrect' "${evidence}/${corpus}.verdicts.tsv" > "${KEPT}/${language}/${corpus}.incorrect.tsv" || true
   # A type inside its own declaration and a recursive call are left out on purpose: the list of
   # single places does not have them.
@@ -127,8 +128,8 @@ measure_index() {
     -v missed="$(wc -l < "${KEPT}/${language}/${corpus}.missed.tsv")" '
     $1 != corpus || $3 ~ /^(site|import|member|variant)-/ { next }
     $3 ~ /^recall-/ { found += $6; next }
-    { right[$4] += $6 + $10; wrong[$4] += $7 }
-    END { print language, corpus, found + missed, found + 0, right["exact"] + 0, wrong["exact"] + 0, right["inferred"] + 0, wrong["inferred"] + 0 }
+    { right[$4] += $6 + $10; wrong[$4] += $7; unknown += $8 }
+    END { print language, corpus, found + missed, found + 0, right["exact"] + 0, wrong["exact"] + 0, right["inferred"] + 0, wrong["inferred"] + 0, unknown + 0 }
   ' "${evidence}/summary.tsv" >> "${work}/measured.tsv"
   rm -rf -- "${evidence}"
 }
@@ -138,7 +139,8 @@ measure_text() {
   local language="$1" name="$2" corpus="$3" options=()
   read -ra options <<<"${name#* }"
   [[ "${name}" == *" "* ]] || options=()
-  measure "scripts/benchmarks/measure-${name%% *}-oracle.sh" ${options[@]+"${options[@]}"} "${corpus}"
+  SILPHSCOPE_DUMP_INVENTORY="${inventory}" measure "scripts/benchmarks/measure-${name%% *}-oracle.sh" ${options[@]+"${options[@]}"} "${root}"
+  if [[ "${language}" == terraform ]]; then cp "${evidence}/files.tsv" "${inventory}"; fi
   python3 -I - "${language}" "${corpus}" "${work}/reference.out" >> "${work}/measured.tsv" <<'PYTHON'
 import re
 import sys
@@ -147,6 +149,7 @@ language, corpus, path = sys.argv[1:]
 text = open(path, encoding="utf-8").read()
 right, wrong = {"exact": 0, "inferred": 0}, {"exact": 0, "inferred": 0}
 counts = []
+unknown = 0
 if language == "apex":
     groups = re.findall(r"^\S.*? +(\d+) +(\d+) +(\d+) +\d+ +[\d.]+%$", text, re.M)
     pairs = sum(int(group[0]) for group in groups)
@@ -156,24 +159,31 @@ elif language == "powershell":
     forms, edges = text.split("\nedges ")
     groups = [list(map(int, row)) for row in re.findall(r"^\w+ +\w+ +(\d+) +(\d+) +(\d+) +(\d+)$", forms, re.M)]
     pairs, found = sum(row[0] for row in groups), sum(row[1] + row[2] for row in groups)
-    for label, sure, maybe, override, error in re.findall(r"^\w+ +(exact|inferred) +(\d+) +(\d+) +(\d+) +\d+ +(\d+)$", edges, re.M):
+    for label, sure, maybe, override, unproven, error in re.findall(r"^\w+ +(exact|inferred) +(\d+) +(\d+) +(\d+) +(\d+) +(\d+)$", edges, re.M):
+        unknown += int(unproven)
         counts += [(label, "correct", int(sure) + int(maybe) + int(override)), (label, "wrong", error)]
 else:
     pairs, found = map(int, re.search(r"pairs (\d+), found (\d+)", text).groups())
     counts = re.findall(r"\('(exact|inferred)', '([^']+)'\): (\d+)", text)
+    for omitted in re.findall(r"^  not judged: (.*)$", text, re.M):
+        unknown += sum(map(int, re.findall(r": (\d+)", omitted)))
     for label, line in re.findall(r"^  (exact|inferred): (.*)$", text, re.M):
         counts += [(label, verdict, count) for verdict, count in re.findall(r"([a-zA-Z ]+?) (\d+)(?:,|$)", line)]
 for label, verdict, count in counts:
     if verdict.strip() in ("other relation", "one of several"):
+        unknown += int(count)
         continue
     kind = right if verdict.strip() in ("correct", "override of the target") else wrong
     kind[label] += int(count)
-print(language, corpus, pairs, found, right["exact"], wrong["exact"], right["inferred"], wrong["inferred"], sep="\t")
+print(language, corpus, pairs, found, right["exact"], wrong["exact"], right["inferred"], wrong["inferred"], unknown, sep="\t")
 PYTHON
   mkdir -p "${KEPT}/${language}"
-  local list
+  local list suffix
   for list in "${evidence}"/*missed.tsv "${evidence}"/*incorrect.tsv "${evidence}"/*wrong.tsv; do
-    [[ ! -f "${list}" ]] || cp "${list}" "${KEPT}/${language}/"
+    [[ -f "${list}" ]] || continue
+    suffix="${list%.tsv}"
+    suffix="${suffix##*/}"
+    cp "${list}" "${KEPT}/${language}/${corpus}.${suffix##*.}.tsv"
   done
   rm -rf -- "${evidence}"
 }
@@ -203,10 +213,12 @@ while IFS='|' read -r language measurement helper suffixes corpora; do
   read -ra suffix_list <<<"${suffixes}"
   read -ra corpus_list <<<"${corpora}"
   for corpus in "${corpus_list[@]}"; do
+    inventory="${work}/${language}.${corpus}.files.tsv"
     if [[ "${measurement}" == edge ]]; then
       measure_index "${language}" "${corpus}"
       continue
     elif [[ "${measurement}" == text ]]; then
+      find_corpus "${corpus}"
       measure_text "${language}" "${helper}" "${corpus}"
       continue
     fi
@@ -214,7 +226,7 @@ while IFS='|' read -r language measurement helper suffixes corpora; do
     take_reference "${language}" "${measurement}" "${helper}" "${corpus}"
     cp "${KEPT}/${language}/${corpus}".{calls,methods}.tsv "${work}/"
     [[ ! -f "${KEPT}/${language}/${corpus}.compiled.tsv" ]] || cp "${KEPT}/${language}/${corpus}.compiled.tsv" "${work}/"
-    SILPHSCOPE_DUMP_ROOT="${root}" SILPHSCOPE_DUMP_FILE="${work}/${corpus}.edges.tsv" \
+    SILPHSCOPE_DUMP_INVENTORY="${inventory}" SILPHSCOPE_DUMP_ROOT="${root}" SILPHSCOPE_DUMP_FILE="${work}/${corpus}.edges.tsv" \
       "${dumper}" resolve::tests::precision_tools::dump_edges --ignored --exact >/dev/null
     python3 -I scripts/benchmarks/score-call-oracle.py "${work}" "${corpus}" "${suffix_list[@]}" > "${work}/score"
     cp "${work}/${corpus}.incorrect.tsv" "${work}/${corpus}.missed.tsv" "${KEPT}/${language}/"
@@ -226,11 +238,13 @@ language, corpus, path = sys.argv[1:]
 text = open(path, encoding="utf-8").read()
 pairs, found = re.search(r"pairs (\d+), found (\d+)", text).groups()
 row = [language, corpus, pairs, found]
+unknown = 0
 for label in ("exact", "inferred"):
     line = re.search(rf"  {label}: (.*)", text)[1]
     value = {key: int(count) for key, count in re.findall(r"(\w+) (\d+)(?:,|$)", line)}
     row += [value["correct"] + value["dispatch"], value["overload"] + value["incorrect"]]
-print(*row, sep="\t")
+    unknown += value["unknown"]
+print(*row, unknown, sep="\t")
 PYTHON
   done
 done <<<"${REFERENCES}"
@@ -239,7 +253,7 @@ python3 -I - "${work}/measured.tsv" "${TABLE}" "${record}" <<'PYTHON'
 import pathlib
 import sys
 
-HEAD = "language\tcorpus\tpairs\tfound\texact_right\texact_wrong\tinferred_right\tinferred_wrong"
+HEAD = "language\tcorpus\tpairs\tfound\texact_right\texact_wrong\tinferred_right\tinferred_wrong\tunjudged\tfiles_read"
 measured, table, record = sys.argv[1], pathlib.Path(sys.argv[2]), sys.argv[3] == "1"
 
 
@@ -254,17 +268,30 @@ def share(right, wrong):
 now = read(open(measured, encoding="utf-8").read().split("\n"))
 before = read(table.read_text(encoding="utf-8").split("\n")[1:]) if table.exists() else {}
 worse = []
-print(f"{'language':12}{'corpus':24}{'found %':>8}{'exact %':>9}{'wrong':>6}{'inferred %':>12}{'wrong':>6}")
+print(f"{'language':12}{'corpus':24}{'found %':>8}{'exact %':>9}{'wrong':>6}{'inferred %':>12}{'wrong':>6}{'unjudged':>10}{'files':>8}")
 for key, row in now.items():
-    pairs, found, right, wrong, maybe, astray = row
-    print(f"{key[0]:12}{key[1]:24}{share(found, pairs - found):>8}{share(right, wrong):>9}{wrong:>6}{share(maybe, astray):>12}{astray:>6}")
+    pairs, found, right, wrong, maybe, astray, unknown = row
+    inventory = pathlib.Path(measured).with_name(f"{key[0]}.{key[1]}.files.tsv")
+    with inventory.open(encoding="utf-8") as lines:
+        files = sum(line.rstrip("\n").rsplit("\t", 1)[-1] in {"src", "test", "gen", "manifest", "config", "doc", "asset"} for line in lines)
+    row.append(files)
+    print(f"{key[0]:12}{key[1]:24}{share(found, pairs - found):>8}{share(right, wrong):>9}{wrong:>6}{share(maybe, astray):>12}{astray:>6}{unknown:>10}{files:>8}")
+    if not pairs or not files:
+        sys.exit(f"measure-accuracy.sh: no reference pairs or files for {key}")
     if key in before:
         old = before[key]
-        if found * old[0] < old[1] * pairs or wrong > old[3] or astray > old[5]:
+        # Compare unrounded precision too. Dropping correct claims can leave error counts unchanged.
+        lower_exact = right * old[3] < old[2] * wrong
+        lower_inferred = maybe * old[5] < old[4] * astray
+        if (found * old[0] < old[1] * pairs or wrong > old[3] or astray > old[5]
+                or lower_exact or lower_inferred or (old[2] and not right + wrong)
+                or (old[4] and not maybe + astray)):
             worse.append(f"{key[0]} {key[1]}: before {old}, now {row}")
+if worse:
+    sys.exit("measure-accuracy.sh: lower than recorded\n" + "\n".join(worse))
 if record:
     rows = {**before, **now}
+    if any(len(row) != 8 for row in rows.values()):
+        sys.exit("measure-accuracy.sh: run all languages to populate the new columns")
     table.write_text("\n".join([HEAD, *("\t".join([*key, *map(str, rows[key])]) for key in sorted(rows))]) + "\n", encoding="utf-8")
-elif worse:
-    sys.exit("measure-accuracy.sh: lower than recorded\n" + "\n".join(worse))
 PYTHON

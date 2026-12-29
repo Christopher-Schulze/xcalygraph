@@ -1,12 +1,13 @@
 %% Calls of Erlang sources as the preprocessor and the parser of OTP read them.
-%% Usage: escript erlang-calls.erl ROOT CALLS METHODS
+%% Usage: escript erlang-calls.erl ROOT CALLS METHODS COMPILED
 %%   A call belongs to the function with its module, name and arity; calls with a computed module or
 %%   name are left out. Headers are searched beside the source, in `include` directories and in the
-%%   applications of ERL_LIBS.
+%%   applications of ERL_LIBS. A function that calls itself is left out. COMPILED gets the lines of
+%%   all clauses that the preprocessor kept.
 %% Used by measure-beam-oracle.sh.
 -mode(compile).
 
-main([Given, Calls, Methods]) ->
+main([Given, Calls, Methods, Compiled]) ->
     Root = filename:absname(Given),
     Files = [File || File <- filelib:wildcard(Root ++ "/**/*.erl"),
              string:find(File, "/deps/") =:= nomatch, string:find(File, "/_build/") =:= nomatch],
@@ -24,7 +25,9 @@ main([Given, Calls, Methods]) ->
                          [short(Root, File), Line, short(Root, Target), First, Last, atom_to_list(Name)])
            || {File, Line, {Target, First, Last}, Name} <- Rows, written(Name, Line, maps:get(File, Texts))],
     ok = file:write_file(Calls, unicode:characters_to_binary(Out)),
-    ok = file:write_file(Methods, <<>>).
+    ok = file:write_file(Methods, <<>>),
+    Clauses = lists:usort([{File, line(At)} || {File, Forms} <- Parsed, {function, _, _, _, Heads} <- Forms, {clause, At, _, _, _} <- Heads]),
+    ok = file:write_file(Compiled, unicode:characters_to_binary([io_lib:format("~ts\t~b~n", [short(Root, File), Line]) || {File, Line} <- Clauses])).
 
 lines(File) ->
     {ok, Text} = file:read_file(File),
@@ -69,8 +72,9 @@ calls(File, Forms, Modules) ->
             Self -> maps:values(maps:with([{Name, Arity}], Own));
             _ -> remote(Module, Name, Arity, Modules)
         end end,
-    [{File, Line, Target, Name} || {function, _, _, _, Clauses} <- Forms,
-        {Line, Name, Targets} <- walk(Clauses, Local, Remote, []), Target <- Targets].
+    [{File, Line, Target, Name} || {function, _, Around, Count, Clauses} <- Forms,
+        {Line, Name, Targets} <- walk(Clauses, Local, Remote, []), Target <- Targets,
+        Target =/= maps:get({Around, Count}, Own)].
 
 remote(Module, Name, Arity, Modules) ->
     [Found || {_, Functions} <- maps:get(Module, Modules, []), {Key, Found} <- maps:to_list(Functions), Key =:= {Name, Arity}].

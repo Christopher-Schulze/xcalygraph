@@ -48,7 +48,7 @@ for corpus in "$@"; do
     || echo "measure-ocaml-oracle.sh: some dependencies of ${corpus} are missing, see ${WORK}/${name}.log" >&2
   (cd "${copy}" && opam exec --switch=oracle -- dune build @check --profile release) >> "${WORK}/${name}.log" 2>&1 || true
   opam exec --switch=oracle -- ocaml -I +compiler-libs ocamlcommon.cma scripts/benchmarks/ocaml-calls.ml \
-    "${copy}" "${copy}/_build/default" "${WORK}/${name}.calls.tsv" "${WORK}/${name}.methods.tsv"
+    "${copy}" "${copy}/_build/default" "${WORK}/${name}.calls.tsv" "${WORK}/${name}.methods.tsv" "${WORK}/${name}.compiled.tsv"
   [[ -s "${WORK}/${name}.calls.tsv" ]] || { echo "measure-ocaml-oracle.sh: nothing of ${corpus} builds, see ${WORK}/${name}.log" >&2; exit 1; }
   SILPHSCOPE_DUMP_ROOT="${root}" SILPHSCOPE_DUMP_FILE="${WORK}/${name}.edges.tsv" \
     "${dumper}" resolve::tests::precision_tools::dump_edges --ignored --exact >/dev/null

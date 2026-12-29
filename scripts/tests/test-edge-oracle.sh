@@ -69,6 +69,27 @@ with tempfile.TemporaryDirectory(prefix="edge-oracle-regression.", dir=cache) as
     assert exact[4:] == ["4", "1", "1", "2", "50.0", "0", "50.0"], exact
     assert inferred[4:] == ["2", "0", "0", "2", "-", "0", "-"], inferred
 
+    # The compiler contradicts a target only if it says something about the name on the line.
+    (work / "silent").symlink_to(fixture)
+    silent_edges = work / "silent.edges.tsv"
+    silent_edges.write_text("calls\t1\tsrc/lib.rs\t11\tsrc/lib.rs\t6\tfinish\t11\tentry\tsymbol\n")
+    column = (fixture / "src/lib.rs").read_text().split("\n")[10].index("finish")
+    for silent, wanted in ((False, "incorrect"), (True, "unknown")):
+        changed = json.loads(compiler.read_text())
+        for document in changed["documents"]:
+            if silent and document["relative_path"] == "src/lib.rs":
+                document["occurrences"] = [occurrence for occurrence in document["occurrences"]
+                                           if occurrence["range"][:2] != [10, column]]
+        silent_compiler = work / f"silent-{silent}.json"
+        silent_compiler.write_text(json.dumps(changed))
+        silent_verdicts = work / f"silent-{silent}.verdicts.tsv"
+        subprocess.run(
+            [sys.executable, "-I", "-", "silent", "rust", str(silent_compiler), str(silent_edges), str(silent_verdicts)],
+            input=program, text=True, capture_output=True, env=dict(os.environ, HOME=str(home)), check=True,
+        )
+        assert [row[0] for row in csv.reader(silent_verdicts.open(), delimiter="\t")] == [wanted], \
+            silent_verdicts.read_text()
+
     caller_fixture = repo / "tests/fixtures/oracle/caller-identities"
     caller_index = caller_fixture / "compiler.json"
     for relative, expected_hash in json.loads(caller_index.read_text())["provenance"]["source_sha256"].items():

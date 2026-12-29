@@ -1041,6 +1041,80 @@ The retained timing artifacts and exact source identities are required when comp
 
 `scripts/benchmarks/compare-depth.sh` checks, for each language corpus, which of Graphify's relations between files of the corpus SilphScope also finds. Across the 26 public corpora with at least 50 such calls (pinned in `scripts/benchmarks/corpora.tsv`), the median match is 95 % for calls (lowest 74 %) and 97 % for inheritance and implementation. Spot checks of the misses against the source show they are mostly Graphify errors (library methods bound to same-named local functions), recursion (SilphScope drops self-loops) or generated files left out on purpose.
 
+### Relation accuracy
+
+Measured 2026-12-29 on a development snapshot based on `554f2c4` with extraction 359 and resolution 308. The SHA-256 of `git diff --unified=0 554f2c4 -- src` was `ac95a627ea00684ea6aaabe3d3bed5eaa61d8accfb5a300582434052ddfe90cf`. These results include unpublished source changes. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
+
+Recall counts distinct reference pairs found. Exact and inferred count right/wrong claims, including compiler-confirmed targets whose caller remains unproven in the compiler index comparison. Unjudged counts explicit unknown verdicts outside precision. Files counts extracted files of all roles across the project. Oracle scope differs by language. SQL lacks a pinned run. Bash, Groovy, Kotlin and Scala lack comparable totals.
+
+| Language | Project | Found/total | Exact | Inferred | Unjudged | Files |
+|---|---|---:|---:|---:|---:|---:|
+| apex | apex-mocks † | 4671/4671 | 4629/0 | 10/0 | 0 | 86 |
+| apex | apex-recipes | 2790/2790 | 2243/0 | 153/0 | 5 | 545 |
+| blade | laravel.io | 668/668 | 520/0 | 152/0 | 91 | 563 |
+| c | lua | 1587/1587 | 3331/0 | 40/0 | 9757 | 109 |
+| cobol | cobol-programming-course | 1036/1036 | 984/0 | 2/0 | 0 | 362 |
+| cpp | leveldb | 1140/1157 | 1951/0 | 792/64 | 4965 | 147 |
+| csharp | eshoponweb | 284/287 | 372/0 | 49/0 | 71 | 426 |
+| csharp | mediatr | 410/416 | 610/0 | 93/5 | 542 | 192 |
+| csharp | serilog † | 3180/3346 | 5614/0 | 1371/327 | 1002 | 1052 |
+| dart | http † | 2220/2276 | 3118/0 | 297/0 | 443 | 641 |
+| dart | shelf | 310/324 | 331/0 | 23/0 | 137 | 191 |
+| ejs | ejs-sample † | 8/8 | 8/0 | 0/0 | 0 | 8 |
+| ejs | express | 40/40 | 31/0 | 9/0 | 5 | 187 |
+| elixir | ecto † | 1731/1790 | 2624/0 | 0/0 | 603 | 155 |
+| elixir | plug | 681/691 | 902/0 | 1/0 | 101 | 83 |
+| erlang | cowboy | 1262/1262 | 5150/0 | 0/0 | 614 | 256 |
+| erlang | gun † | 827/827 | 3532/0 | 1/0 | 21 | 102 |
+| fortran | fpm † | 36/36 | 38/0 | 1/0 | 3360 | 409 |
+| fortran | json-fortran | 821/833 | 892/0 | 86/0 | 803 | 109 |
+| go | cobra | 619/619 | 2533/0 | 1/0 | 6 | 63 |
+| go | sqlc | 6035/6035 | 11018/0 | 676/0 | 98 | 852 |
+| java | gson | 2851/2871 | 7606/0 | 426/64 | 510 | 305 |
+| java | guice † | 6641/6919 | 14175/0 | 4274/68 | 2382 | 752 |
+| javascript | axios | 192/201 | 723/0 | 0/0 | 298 | 511 |
+| javascript | express | 63/64 | 92/0 | 1/0 | 528 | 187 |
+| jinja | ansible-role-mysql † | 65/65 | 61/0 | 6/0 | 0 | 37 |
+| jinja | ansible-role-nginx | 54/54 | 23/0 | 32/0 | 0 | 31 |
+| julia | Distances.jl † | 164/165 | 183/0 | 458/0 | 90 | 22 |
+| julia | datastructures.jl | 455/486 | 675/0 | 473/11 | 744 | 123 |
+| lisp | cl-ppcre † | 224/230 | 451/0 | 48/0 | 299 | 30 |
+| lisp | hunchentoot | 323/329 | 443/0 | 54/0 | 316 | 41 |
+| lua | argparse † | 148/173 | 67/0 | 110/8 | 18 | 30 |
+| lua | penlight | 832/1004 | 937/0 | 178/12 | 458 | 198 |
+| objc | afnetworking | 240/241 | 674/0 | 4/0 | 366 | 147 |
+| ocaml | ocaml-containers † | 1448/1452 | 1946/0 | 23/0 | 2397 | 317 |
+| ocaml | ocaml-uri | 335/339 | 334/0 | 0/0 | 90 | 32 |
+| pascal | HashLib4Pascal † | 1302/1307 | 1788/0 | 143/7 | 1090 | 282 |
+| pascal | horse | 96/97 | 149/0 | 2/0 | 5050 | 369 |
+| php | commonmark † | 3096/3127 | 4786/0 | 778/1 | 60 | 1027 |
+| php | laravel.io | 632/641 | 702/0 | 56/0 | 755 | 563 |
+| php | slim | 531/537 | 1239/0 | 303/0 | 116 | 139 |
+| powershell | posh-git † | 273/275 | 432/3 | 44/0 | 78 | 47 |
+| powershell | psslack | 128/128 | 121/0 | 7/0 | 16 | 68 |
+| python | httpx | 917/930 | 2672/0 | 438/0 | 113 | 121 |
+| r | forcats † | 159/159 | 219/0 | 0/0 | 11 | 123 |
+| r | glue | 47/48 | 59/0 | 0/0 | 21 | 77 |
+| razor | eshoponweb | 551/556 | 697/0 | 68/0 | 0 | 426 |
+| razor | razor-pages † | 335/338 | 574/0 | 37/3 | 0 | 351 |
+| robot | robotdemo | 23/23 | 23/0 | 0/0 | 0 | 13 |
+| robot | webdemo † | 21/21 | 21/0 | 0/0 | 0 | 19 |
+| ruby | grape † | 1850/2683 | 1302/0 | 934/24 | 882 | 472 |
+| ruby | rack | 806/962 | 739/0 | 296/8 | 192 | 177 |
+| rust | ripgrep | 3292/3332 | 7479/0 | 2354/2 | 452 | 204 |
+| solidity | solidity-erc721 † | 128/149 | 237/0 | 0/0 | 18 | 76 |
+| solidity | solmate | 92/92 | 149/0 | 0/0 | 1644 | 67 |
+| swift | SwiftFormat † | 3386/3444 | 2354/0 | 2992/187 | 13728 | 702 |
+| swift | swift-argument-parser | 669/714 | 677/0 | 365/31 | 1229 | 255 |
+| terraform | microservices-demo | 40/40 | 40/0 | 1/0 | 0 | 339 |
+| terraform | terraform-null-label † | 944/944 | 857/0 | 0/0 | 0 | 57 |
+| typescript | hono | 1641/1667 | 4885/0 | 217/0 | 549 | 558 |
+| typescript | ky | 198/198 | 516/0 | 0/0 | 1 | 110 |
+| vbnet | compactgui | 338/340 | 380/0 | 40/0 | 266 | 138 |
+| xaml | windows-appsample-customers-orders-database | 245/245 | 369/0 | 17/0 | 0 | 149 |
+| zig | http.zig | 493/503 | 945/0 | 341/0 | 250 | 37 |
+| zig | zap † | 295/303 | 446/0 | 23/0 | 403 | 173 |
+
 ## Performance targets
 
 Acceptance limits, never the goal. Reference: Apple Silicon laptop, warm filesystem cache, corpus of 8,000 tracked files. Each paired measurement records the input identity, baseline, target and regression boundary justified by the guard or measured variation. Compare like operations and counters.
@@ -1198,7 +1272,7 @@ Measurements (seconds to minutes; every run keeps identities and raw observation
 - COBOL oracle: `scripts/benchmarks/measure-cobol-oracle.sh CORPUS_OR_DIRECTORY` reads programs, copybooks, JCL, maps and CICS definitions by their rules, copybooks expanded, and compares the relations of every operand.
 - Template oracle: `scripts/benchmarks/measure-template-oracle.sh blade|ejs|jinja CORPUS_OR_DIRECTORY...` reads the views and the code around them with nikic/php-parser and the rules of Laravel (needs PHP with Composer) the tokenizer of EJS and Babel (needs Bun), or the parser of Jinja, `ast` and PyYAML, and compares the relations.
 - Markup oracle: `scripts/benchmarks/measure-markup-oracle.sh razor|xaml CORPUS_OR_DIRECTORY...` compiles every project with the Razor source generator and Roslyn (needs a .NET SDK) and compares the relations of Razor or XAML files; it also asks `show Type.member` for every property that a file uses (`score-markup-members.py`).
-- Accuracy per language: `scripts/benchmarks/measure-accuracy.sh [--record] [LANGUAGE...]` scores 36 languages and formats on their pinned corpora with the current source, 16 of them also on a project that played no part in the development of the rules (`scripts/benchmarks/accuracy-corpora.tsv`, fetched into `research/corpora/` at its commit). What a compiler or interpreter binds comes once from the `measure-*-oracle.sh` below and stays in `.cache/references/` under a hash of corpus and reference scripts (Go, Rust, Python, TypeScript and JavaScript: the compiler index per revision), next to the missed and the wrong relations of the last run. `scripts/benchmarks/accuracy.tsv` holds the recorded counts; a lower share of found relations or one more wrong relation fails the run.
+- Accuracy per language: `scripts/benchmarks/measure-accuracy.sh [--record] [LANGUAGE...]` scores the current source against the [relation accuracy](#relation-accuracy) baseline in `scripts/benchmarks/accuracy.tsv`. Additional projects are pinned in `scripts/benchmarks/accuracy-corpora.tsv` and fetched into `research/corpora/`. Compiler and interpreter references are cached under `.cache/references/` by revision and reference scripts. Both modes reject lower recall, lower precision within either confidence class, more wrong claims or empty measurements. Only a successful comparison can update the selected rows with `--record`.
 - Javac oracle: `scripts/benchmarks/measure-javac-oracle.sh CORPUS_OR_DIRECTORY` compares emitted `calls` and `tests` edges with the method that javac binds (needs a JDK); it separates wrong overloads from wrong methods, counts overriding methods as dispatch, and leaves out calls whose argument types are not on the class path. Evidence per call under `.cache/javac-oracle/run.*/`.
 - Dart oracle: `scripts/benchmarks/measure-dart-oracle.sh CORPUS_OR_DIRECTORY` resolves a copy of the packages with the Dart analyzer (`dart-calls.dart`, dependencies from `dart pub get`) and scores the calls like the Javac oracle.
 - Zig oracle: `scripts/benchmarks/measure-zig-oracle.sh CORPUS_OR_DIRECTORY` asks the language server zls for the definition of every called name (`zig-calls.py`) and scores like the Javac oracle; zls runs no compile-time code, so this is agreement with it, no compiler proof.

@@ -432,6 +432,20 @@ for source in units:
     dispose_tu(tu)
 dispose_index(index)
 
+source_lines = {}
+
+
+def line_text(path, line):
+    if path not in source_lines:
+        try:
+            source_lines[path] = (Path(root) / path).read_text(errors="replace").splitlines()
+        except OSError:
+            source_lines[path] = []
+    lines = source_lines[path]
+    return lines[line - 1].lstrip() if 1 <= line <= len(lines) else ""
+
+
+accessors = 0  # messages to the accessors of an `@property`
 references = collections.defaultdict(set)  # (source_rel, line) -> set(target_key)
 pairs = set()  # (source_rel, target_key)
 for source_rel, line, target_kind, usr, name, fallback_rel, fallback_line in raw_calls:
@@ -451,6 +465,11 @@ for source_rel, line, target_kind, usr, name, fallback_rel, fallback_line in raw
         target_rel, target_line, target_name = fallback_rel, fallback_line, name
     else:
         continue
+    if target_kind.startswith("ObjC") and line_text(target_rel, target_line).startswith("@property"):
+        # `[row setName:x]` without a written method: a property is no symbol of the graph,
+        # `show Row.name` lists its writes and reads.
+        accessors += 1
+        continue
     target_key = (target_rel, target_line, target_name)
     references[(source_rel, line)].add(target_key)
     pairs.add((source_rel, target_key))
@@ -461,19 +480,8 @@ def same_target(left, right):
     return left[0] == right[0] and left[2] == right[2] and abs(left[1] - right[1]) <= 1
 
 
-source_lines = {}
-
-
 def is_macro_target(target_path, target_line):
-    if target_path not in source_lines:
-        try:
-            source_lines[target_path] = (Path(root) / target_path).read_text(errors="replace").splitlines()
-        except OSError:
-            source_lines[target_path] = []
-    lines = source_lines[target_path]
-    if not 1 <= target_line <= len(lines):
-        return False
-    return lines[target_line - 1].lstrip().startswith("#")
+    return line_text(target_path, target_line).startswith("#")
 
 
 # SilphScope edges (10 columns: kind confidence source line target target_line name
@@ -594,7 +602,7 @@ with open(work / f"{corpus}.recall.tsv", "w", encoding="utf-8") as recall_file:
                       f"{len(missed_rows)}\t{recall}\n")
 print(f"{corpus}: units parsed {parsed}/{len(units)}, skipped {len(skipped)}; "
       f"clang call pairs {total_pairs}, found {found_pairs} ({recall}%), missed {len(missed_rows)}; "
-      f"incorrect edges {len(incorrect_rows)}", file=sys.stderr)
+      f"incorrect edges {len(incorrect_rows)}, property accessors left out {accessors}", file=sys.stderr)
 for conf in ("exact", "inferred"):
     correct = counts[("calls", conf, "correct")]
     incorrect = counts[("calls", conf, "incorrect")]

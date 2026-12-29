@@ -70,12 +70,14 @@ for path, text in texts.items():
             "line": line, "character": len(plain[starts[line]:call.start()].encode("utf-16-le")) // 2}})
         for place in found if isinstance(found, list) else [found] if found else []:
             target = pathlib.Path(re.sub("^file://", "", place.get("uri") or place["targetUri"]))
-            at = (place.get("range") or place["targetSelectionRange"])["start"]["line"]
+            start = (place.get("range") or place["targetSelectionRange"])["start"]
+            at = start["line"]
             if target not in texts:
                 continue
             declared = texts[target].split("\n")[at]
             written = re.search(r"\bfn\s+([A-Za-z_]\w*)", declared)
-            if written:
+            # A parameter on the line of its function is no function.
+            if written and len(declared[:written.start(1)].encode("utf-16-le")) // 2 == start["character"]:
                 rows.add(f"call\t{path.relative_to(root)}\t{line + 1}\t{target.relative_to(root)}\t{at + 1}\t{at + 1}\t{written[1]}\n")
 server.kill()
 pathlib.Path(sys.argv[2]).write_text("".join(sorted(rows)), encoding="utf-8")

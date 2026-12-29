@@ -2,7 +2,8 @@
 Usage: score-call-oracle.py WORK CORPUS SUFFIX...
   Reads CORPUS.calls.tsv, CORPUS.methods.tsv and CORPUS.edges.tsv in WORK; SUFFIX names the source
   files that count. A target that CORPUS.compiled.tsv, if there is one, does not name belongs to
-  another variant of the build and stays unknown. Writes CORPUS.incorrect.tsv and
+  another variant of the build and stays unknown, as does a call of the form `skipped`, which has no
+  target. Writes CORPUS.incorrect.tsv and
   CORPUS.missed.tsv, the summary to stdout.
 Used by measure-accuracy.sh and the measure-*-oracle.sh of single languages."""
 
@@ -21,9 +22,13 @@ def rows(kind):
 
 # (file, line, name) of a call -> targets (file, first line, last line).
 calls = collections.defaultdict(set)
+skipped = set()
 for form, source, line, target, first, last, name in rows("calls"):
     # `this(...)` and `super(...)` are the relation of a class to itself and its parent.
     if form == "chain":
+        continue
+    if form == "skipped":
+        skipped.add((source, int(line), name))
         continue
     calls[(source, int(line), name)].add((target, int(first), int(last)))
 overridden = collections.defaultdict(set)
@@ -56,6 +61,8 @@ for edge in rows("edges"):
         counts[label, "unknown"] += 1
     elif any(names(place, target, target_line) for place in stated):
         counts[label, "correct"] += 1
+    elif (source, line, name) in skipped:
+        counts[label, "unknown"] += 1
     else:
         # A method that overrides the stated one may run.
         dispatch = any(

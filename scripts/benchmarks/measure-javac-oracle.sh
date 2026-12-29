@@ -101,6 +101,11 @@ public class Oracle {
             calls.println(kind + "\t" + file + "\t" + unit.getLineMap().getLineNumber(position) + "\t" + place + "\t" + name);
           }
 
+          // A call whose target stays open: no claim about that name on that line is wrong.
+          void skip(long position, String name) {
+            if (position >= 0) calls.println("skipped\t" + file + "\t" + unit.getLineMap().getLineNumber(position) + "\t\t\t\t" + name);
+          }
+
           // An argument of a type that is not on the class path makes the choice of javac a guess.
           private boolean guessed(List<? extends ExpressionTree> arguments) {
             for (ExpressionTree argument : arguments) {
@@ -128,13 +133,17 @@ public class Oracle {
             ExpressionTree select = node.getMethodSelect();
             String text = select instanceof MemberSelectTree member ? member.getIdentifier().toString() : select.toString();
             long end = positions.getEndPosition(unit, select);
-            if (!guessed(node.getArguments()) && !guessed(trees.getElement(getCurrentPath()))) call(trees.getElement(getCurrentPath()), end - text.length(), text.equals("super") || text.equals("this") ? "chain" : "call");
+            if (guessed(node.getArguments()) || guessed(trees.getElement(getCurrentPath()))) skip(end - text.length(), text);
+            else call(trees.getElement(getCurrentPath()), end - text.length(), text.equals("super") || text.equals("this") ? "chain" : "call");
             return super.visitMethodInvocation(node, unused);
           }
 
           @Override public Void visitNewClass(NewClassTree node, Void unused) {
-            if (node.getClassBody() == null && !guessed(node.getArguments()) && !guessed(trees.getElement(getCurrentPath()))) {
-              call(trees.getElement(getCurrentPath()), positions.getStartPosition(unit, node.getIdentifier()), "new");
+            if (node.getClassBody() == null) {
+              Element made = trees.getElement(getCurrentPath());
+              long position = positions.getStartPosition(unit, node.getIdentifier());
+              if (!guessed(node.getArguments()) && !guessed(made)) call(made, position, "new");
+              else if (made != null) skip(position, made.getEnclosingElement().getSimpleName().toString());
             }
             return super.visitNewClass(node, unused);
           }
@@ -144,19 +153,47 @@ public class Oracle {
             return super.visitMemberReference(node, unused);
           }
 
+          // `class Row extends Base implements Shut`: a method of Base can implement one of Shut.
+          @Override public Void visitClass(ClassTree node, Void unused) {
+            if (trees.getElement(getCurrentPath()) instanceof TypeElement owner && !owner.getKind().isInterface()) {
+              List<ExecutableElement> members = ElementFilter.methodsIn(elements.getAllMembers(owner));
+              Set<TypeElement> above = above(owner);
+              for (ExecutableElement method : members) {
+                if (method.getEnclosingElement() == owner || method.getEnclosingElement().getKind().isInterface() || place(method) == null) continue;
+                StringJoiner over = new StringJoiner(";");
+                for (TypeElement type : above) {
+                  if (!type.getKind().isInterface()) continue;
+                  for (ExecutableElement other : ElementFilter.methodsIn(type.getEnclosedElements())) {
+                    if (other.getSimpleName().equals(method.getSimpleName()) && elements.overrides(method, other, owner) && place(other) != null) {
+                      over.add(place(other).replace('\t', ':'));
+                    }
+                  }
+                }
+                if (over.length() > 0) methods.println(place(method) + "\t" + method.getSimpleName() + "\t" + over);
+              }
+            }
+            return super.visitClass(node, unused);
+          }
+
+          private Set<TypeElement> above(TypeElement owner) {
+            Deque<TypeElement> open = new ArrayDeque<>(List.of(owner));
+            Set<TypeElement> seen = new LinkedHashSet<>();
+            while (!open.isEmpty()) {
+              TypeElement type = open.pop();
+              if (!seen.add(type)) continue;
+              types.directSupertypes(type.asType()).forEach(up -> {
+                if (types.asElement(up) instanceof TypeElement next) open.push(next);
+              });
+            }
+            seen.remove(owner);
+            return seen;
+          }
+
           @Override public Void visitMethod(MethodTree node, Void unused) {
             if (trees.getElement(getCurrentPath()) instanceof ExecutableElement method
                 && method.getEnclosingElement() instanceof TypeElement owner && place(method) != null) {
               StringJoiner over = new StringJoiner(";");
-              Deque<TypeElement> open = new ArrayDeque<>(List.of(owner));
-              Set<TypeElement> seen = new HashSet<>();
-              while (!open.isEmpty()) {
-                TypeElement type = open.pop();
-                if (!seen.add(type)) continue;
-                types.directSupertypes(type.asType()).forEach(up -> {
-                  if (types.asElement(up) instanceof TypeElement next) open.push(next);
-                });
-                if (type == owner) continue;
+              for (TypeElement type : above(owner)) {
                 for (ExecutableElement other : ElementFilter.methodsIn(type.getEnclosedElements())) {
                   if (elements.overrides(method, other, owner) && place(other) != null) {
                     over.add(place(other).replace('\t', ':'));

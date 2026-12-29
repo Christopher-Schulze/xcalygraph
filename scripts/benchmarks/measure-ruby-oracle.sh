@@ -4,8 +4,8 @@
 #   CORPUS: a name in .cache/edge-baseline/roots.tsv (rack), or a directory. The project gets its
 #   gems with bundler, then its Minitest or RSpec files run with a tracer (`ruby-calls.rb`). Only
 #   lines that run are judged; the others count as unknown.
-#   Output: .cache/ruby-oracle/run.*/ with calls.tsv, methods.tsv, edges.tsv, incorrect.tsv and
-#   missed.tsv per corpus; the summary goes to stdout.
+#   Output: .cache/ruby-oracle/run.*/ with calls.tsv, methods.tsv, compiled.tsv, edges.tsv,
+#   incorrect.tsv and missed.tsv per corpus; the summary goes to stdout.
 # Requires: Ruby 3.2 or newer (RUBY_BIN names its directory), network access for gems, python3 and
 #   Cargo for the edge dumper.
 set -euo pipefail
@@ -52,6 +52,7 @@ for corpus in "$@"; do
   [[ -d "${WORK}/${name}/spec" && ${#tests[@]} -eq 0 ]] && runner=(rspec --exclude-pattern 'spec/integration/**/*_spec.rb')
   # Failing tests do not matter, their calls are real.
   (cd "${WORK}/${name}" && CALL_ROOT="${WORK}/${name}" CALLS="${WORK}/${name}.calls.tsv" METHODS="${WORK}/${name}.methods.tsv" \
+    COMPILED="${WORK}/${name}.compiled.tsv" \
     RUBYOPT="-r${REPO_ROOT}/scripts/benchmarks/ruby-calls.rb" bundle exec "${runner[@]}") >> "${WORK}/${name}.log" 2>&1 || true
   [[ -s "${WORK}/${name}.calls.tsv" ]] || { echo "measure-ruby-oracle.sh: no calls in ${corpus}, see ${WORK}/${name}.log" >&2; exit 1; }
   SILPHSCOPE_DUMP_ROOT="${root}" SILPHSCOPE_DUMP_FILE="${WORK}/${name}.edges.tsv" \

@@ -4,8 +4,8 @@
 #   CORPUS: a name in .cache/edge-baseline/roots.tsv (cowboy, plug), or a directory. With a mix.exs
 #   the project is compiled with its tests and a tracer; without one every `.erl` file is read with
 #   the preprocessor and parser of OTP, the dependencies of `rebar.config` are fetched for headers.
-#   Output: .cache/beam-oracle/run.*/ with calls.tsv, methods.tsv, edges.tsv, incorrect.tsv and
-#   missed.tsv per corpus; the summary goes to stdout.
+#   Output: .cache/beam-oracle/run.*/ with calls.tsv, methods.tsv, compiled.tsv, edges.tsv,
+#   incorrect.tsv and missed.tsv per corpus; the summary goes to stdout.
 # Requires: Elixir with mix, network access for dependencies, python3 and Cargo for the edge dumper.
 set -euo pipefail
 
@@ -43,7 +43,7 @@ for corpus in "$@"; do
     (cd "${WORK}/${name}" && mix local.hex --force && mix local.rebar --force && mix deps.get && mix deps.compile) > "${WORK}/${name}.log" 2>&1 ||
       { echo "measure-beam-oracle.sh: no dependencies for ${corpus}, see ${WORK}/${name}.log" >&2; exit 1; }
     # Failing tests do not matter, their files are compiled.
-    (cd "${WORK}/${name}" && CALL_ROOT="${WORK}/${name}" CALLS="${WORK}/${name}.calls.tsv" METHODS="${WORK}/${name}.methods.tsv" \
+    (cd "${WORK}/${name}" && CALL_ROOT="${WORK}/${name}" CALLS="${WORK}/${name}.calls.tsv" METHODS="${WORK}/${name}.methods.tsv" COMPILED="${WORK}/${name}.compiled.tsv" \
       elixir -r "${REPO_ROOT}/scripts/benchmarks/elixir-calls.exs" -S mix test --force) >> "${WORK}/${name}.log" 2>&1 || true
   else
     mkdir -p "${WORK}/${name}.libs"
@@ -55,7 +55,7 @@ for corpus in "$@"; do
             echo "${name}: no ${dependency}"
         done
     fi
-    ERL_LIBS="${WORK}/${name}.libs" escript scripts/benchmarks/erlang-calls.erl "${WORK}/${name}" "${WORK}/${name}.calls.tsv" "${WORK}/${name}.methods.tsv"
+    ERL_LIBS="${WORK}/${name}.libs" escript scripts/benchmarks/erlang-calls.erl "${WORK}/${name}" "${WORK}/${name}.calls.tsv" "${WORK}/${name}.methods.tsv" "${WORK}/${name}.compiled.tsv"
   fi
   [[ -s "${WORK}/${name}.calls.tsv" ]] || { echo "measure-beam-oracle.sh: no calls in ${corpus}, see ${WORK}/${name}.log" >&2; exit 1; }
   SILPHSCOPE_DUMP_ROOT="${root}" SILPHSCOPE_DUMP_FILE="${WORK}/${name}.edges.tsv" \

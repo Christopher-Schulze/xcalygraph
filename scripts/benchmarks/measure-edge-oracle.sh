@@ -352,6 +352,8 @@ reference_owners = collections.defaultdict(list)
 # value and a type of one name) gives one occurrence per declaration at the same position.
 merged_names = collections.defaultdict(set)
 reference_positions = collections.defaultdict(list)
+# Every place that the compiler says anything about, names of other packages and locals included.
+named_columns = collections.defaultdict(list)
 for document in index["documents"]:
     path = document["relative_path"]
     scopes = []
@@ -382,7 +384,8 @@ for document in index["documents"]:
                          key=lambda o: points(o.get("range"), o.get("TypedRange"))[0])
     for occurrence in occurrences:
         symbol = occurrence["symbol"]
-        point = points(occurrence.get("range"), occurrence.get("TypedRange"))[0]
+        point, behind = points(occurrence.get("range"), occurrence.get("TypedRange"))
+        named_columns[(path, point[0] + 1)].append((point[1], behind[1] if behind[0] == point[0] else sys.maxsize))
         active = [scope for scope in active if point < scope[1]]
         while position < len(scopes) and scopes[position][0] <= point:
             scope = scopes[position]
@@ -433,6 +436,24 @@ def trait_method_dispatch(expected, oracle):
         if any(f"][{match.group(2)}]{method}()." in implementation for implementation in oracle):
             return True
     return False
+
+@functools.cache
+def source_lines(path):
+    root = os.path.realpath(edges_path.replace(".edges.tsv", ""))
+    try:
+        return open(os.path.join(root, path), encoding="utf-8").read().split("\n")
+    except FileNotFoundError:
+        return []
+
+def is_silent(path, line, name):
+    # The name stands on the line and the compiler says nothing about it: code that this build
+    # leaves out (`#[cfg(..)]`), an argument of a macro, a package that was not found.
+    lines = source_lines(path)
+    if line > len(lines):
+        return False
+    columns = [match.start() for match in re.finditer(rf"(?<!\w){re.escape(name)}(?!\w)", lines[line - 1])]
+    return bool(columns) and not any(start <= column < end for column in columns
+                                     for start, end in named_columns.get((path, line), ()))
 
 def macro_owner(path, line, expected):
     owners = [owner for values, owner in reference_owners.get((path, line), ())
@@ -571,6 +592,8 @@ with open(verdicts_path, "w") as verdicts:
         elif name in names and any(symbol.endswith(name + ".") and not symbol.endswith(")." )
                                    for symbol in oracle):
             # Field shorthand (`Struct { name }`): the compiler reports only the field.
+            verdict = "unknown"
+        elif kind not in ("inherits", "implements") and is_silent(source, int(line), name):
             verdict = "unknown"
         else:
             verdict = "incorrect"
