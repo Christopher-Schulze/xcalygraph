@@ -269,14 +269,14 @@ mod yaml;
 mod zig_values;
 
 use crate::domain::corpus::FileRecord;
-use crate::domain::facts::{Coverage, Facts, Symbol};
+use crate::domain::facts::{Coverage, Facts, SourceIdentityKind, Symbol};
 use crate::domain::filetype::{Class, FileType};
 use crate::domain::role::{self, Role};
 
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 372;
+const EXTRACTION_VERSION: u32 = 373;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -294,7 +294,33 @@ pub fn extract(record: &FileRecord, content: &[u8]) -> Facts {
     let mut facts = extract_inner(record, content, false).facts;
     let cut = cut_parent_cycles(&mut facts.symbols);
     debug_assert!(!cut, "a symbol of {} is around itself", record.path);
+    sort_bindings(&mut facts);
     facts
+}
+
+/// The passes over the words of a file add their bindings behind the others; the resolver looks a
+/// line up in halves. An identity that names a binding by its place moves with it.
+fn sort_bindings(facts: &mut Facts) {
+    if facts.bindings.is_sorted_by_key(|binding| binding.line) {
+        return;
+    }
+    let mut order: Vec<u32> = (0..facts.bindings.len() as u32).collect();
+    order.sort_by_key(|&at| facts.bindings[at as usize].line);
+    let mut places = vec![0; order.len()];
+    for (place, &at) in (0..).zip(&order) {
+        places[at as usize] = place;
+    }
+    for identity in facts.source_identities.iter_mut().flatten() {
+        if identity.kind == SourceIdentityKind::PythonContextBindingCall
+            && let Some(&place) = places.get(identity.index as usize)
+        {
+            identity.index = place;
+        }
+    }
+    if let Some(identities) = &mut facts.source_identities {
+        identities.sort_by_key(|identity| (identity.kind, identity.index));
+    }
+    facts.bindings.sort_by_key(|binding| binding.line);
 }
 
 /// Every pass over the graph walks from a symbol to the outermost one around it. A reader that
@@ -1274,6 +1300,43 @@ mod tests {
     }
 
     #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn bindings_are_sorted_with_what_names_them() {
+        use crate::domain::facts::{Binding, SourceIdentity};
+        let binding = |name: &str, line| Binding {
+            scope: None,
+            name: name.into(),
+            type_name: "Row".into(),
+            line,
+            visibility: None,
+            value_byte: 0,
+            declared: true,
+        };
+        let mut facts = Facts {
+            bindings: vec![
+                binding("late", 9),
+                binding("first", 2),
+                binding("second", 2),
+            ],
+            source_identities: Some(
+                vec![SourceIdentity {
+                    kind: SourceIdentityKind::PythonContextBindingCall,
+                    index: 0,
+                    identity: "late".to_owned(),
+                }]
+                .into(),
+            ),
+            ..Facts::default()
+        };
+        sort_bindings(&mut facts);
+        let names: Vec<&str> = facts.bindings.iter().map(|it| it.name.as_ref()).collect();
+        assert_eq!(names, ["first", "second", "late"]);
+        assert_eq!(
+            facts.source_identity(SourceIdentityKind::PythonContextBindingCall, 2),
+            Some("late")
+        );
+    }
+
     #[test]
     fn a_symbol_is_never_around_itself() {
         let chain = |parents: &[Option<u32>]| -> (bool, Vec<Option<u32>>) {

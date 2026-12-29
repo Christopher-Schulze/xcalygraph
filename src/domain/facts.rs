@@ -1666,7 +1666,8 @@ pub fn clip(text: &str, max: usize) -> String {
 }
 
 /// A receiver that is too long: `new Builder().add(new Row() { ... }).build()` keeps its steps
-/// and loses what stands inside of brackets, which no receiver needs.
+/// and loses what stands inside of brackets, which no receiver needs. What is left leads on only as
+/// a whole, so a chain of names and calls may be [`CHAIN_FACTOR`] times as long.
 pub fn clip_receiver(text: &str, max: usize) -> String {
     if text.len() <= max || text.chars().nth(max).is_none() {
         return clip_space(text, max);
@@ -1710,8 +1711,26 @@ pub fn clip_receiver(text: &str, max: usize) -> String {
             _ => {}
         }
     }
-    clip_space(if open.is_empty() { &short } else { text }, max)
+    if !open.is_empty() {
+        return clip_space(text, max);
+    }
+    // Fluent calls stand on lines of their own.
+    let mut chain = String::with_capacity(short.len());
+    for word in short.split_whitespace() {
+        let joined = chain.is_empty() || word.starts_with(['.', '?', '!']) || chain.ends_with('.');
+        if !joined {
+            chain.push(' ');
+        }
+        chain.push_str(word);
+    }
+    let step = |byte: u8| part(byte) || matches!(byte, b'(' | b')' | b'[' | b']' | b'?' | b'!');
+    let made = chain.strip_prefix("new ").unwrap_or(&chain);
+    let whole = made.bytes().all(step) && !made.contains("??");
+    clip_space(&chain, if whole { max * CHAIN_FACTOR } else { max })
 }
+
+/// How many times the limit a chain without arguments may take.
+const CHAIN_FACTOR: usize = 4;
 
 /// [`normalize_space`] then [`clip`], with one string unless the text is too long.
 pub fn clip_space(text: &str, max: usize) -> String {
@@ -1784,6 +1803,25 @@ pub fn first_sentence(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_chain_keeps_its_steps() {
+        let lines = "new LoggerConfiguration()\n        .MinimumLevel.Verbose()\n        .Enrich.WithProperty(\"Logger\", \"logger1\")\n        .WriteTo";
+        assert_eq!(
+            clip_receiver(lines, 80),
+            "new LoggerConfiguration().MinimumLevel.Verbose().Enrich.WithProperty().WriteTo"
+        );
+        let long = format!("rows{}", "\n  .filter { it.isReady }".repeat(12));
+        assert_eq!(
+            clip_receiver(&long, 80),
+            format!("rows{}", ".filter".repeat(12))
+        );
+        // No chain: an expression is cut as before.
+        let sum = format!("({} + 1)", "a".repeat(100));
+        assert_eq!(clip_receiver(&sum, 80).chars().count(), 2);
+        let words = format!("a ?? {}", "b".repeat(100));
+        assert_eq!(clip_receiver(&words, 80).chars().count(), 80);
+    }
 
     #[test]
     fn field_tokens_distinguish_separators_empty_and_surrogates() {

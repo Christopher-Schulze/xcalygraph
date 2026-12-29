@@ -37,6 +37,8 @@ struct Flow {
     receivers: HashMap<u32, Option<String>>,
     /// Where the forms of the arguments of a call stand in the text that holds all.
     forms: Option<HashMap<u32, (usize, usize)>>,
+    /// The places of the calls of a name, in the order of the source.
+    named: HashMap<&'static str, Vec<u32>>,
     /// The classes above a value.
     above: HashMap<String, Rc<[String]>>,
     /// Local names with the arguments of their types, by their place.
@@ -408,7 +410,7 @@ pub(super) fn start() {
     FLOW.with_borrow_mut(|flow| *flow = Flow::default());
 }
 
-/// Puts the calls of a file in the order of the source and leaves every other reference in its
+/// Puts the calls of a file in the order of the source, notes where each name is called and leaves every other reference in its
 /// place: the types in the head of a method keep their order.
 pub(super) fn order_calls(references: &mut [Ref]) {
     let is_call = |reference: &Ref| reference.kind == facts::RefKind::Call;
@@ -418,6 +420,11 @@ pub(super) fn order_calls(references: &mut [Ref]) {
         .cloned()
         .collect();
     calls.sort_by_key(|call| call.byte);
+    let mut named: HashMap<&'static str, Vec<u32>> = HashMap::default();
+    for call in &calls {
+        named.entry(call.name.as_str()).or_default().push(call.byte);
+    }
+    FLOW.with_borrow_mut(|flow| flow.named = named);
     let places = references.iter_mut().filter(|it| is_call(it));
     for (place, call) in places.zip(calls) {
         *place = call;
@@ -501,6 +508,22 @@ impl Index<'_> {
         range
             .and_then(|(from, to)| text.get(from..to))
             .unwrap_or_default()
+    }
+
+    /// The call `name()` inside of the brackets of the call at `outer`: a method can give back what
+    /// it takes. Nothing where the arguments hold two such calls.
+    fn inner_call(&self, file: u32, outer: u32, name: &str) -> Option<u32> {
+        let called = format!("{name}()");
+        let given = self.flow_forms(file, outer).split(',');
+        if given.filter(|form| form.contains(&called)).count() != 1 {
+            return None;
+        }
+        FLOW.with_borrow(|flow| {
+            let places = flow.named.get(name)?;
+            places
+                .get(places.partition_point(|&at| at <= outer))
+                .copied()
+        })
     }
 
     /// The value in front of a call.
@@ -961,7 +984,7 @@ impl Index<'_> {
             }
             return self.flow_type((file, reference.scope), written, &Vec::new(), 0);
         }
-        self.flow_path(file, imports, reference, form.strip_prefix('@')?)
+        self.flow_steps(file, imports, reference, form.strip_prefix('@')?, true)
     }
 
     /// The value of `store.rows[].name()`.
@@ -972,7 +995,33 @@ impl Index<'_> {
         reference: &Ref,
         path: &str,
     ) -> Option<String> {
+        self.flow_steps(file, imports, reference, path, false)
+    }
+
+    /// The value of a path in front of a call, or of an `argument` of it.
+    fn flow_steps(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        path: &str,
+        argument: bool,
+    ) -> Option<String> {
         let _guard = super::DepthGuard::enter()?;
+        // The arguments of a call in the path stand behind it.
+        let called = |name: &str| {
+            let byte = argument
+                .then(|| self.inner_call(file, reference.byte, name))
+                .flatten();
+            byte.map(|byte| Ref {
+                byte,
+                ..reference.clone()
+            })
+        };
+        let forms = |call: &Option<Ref>| {
+            call.as_ref()
+                .map_or("", |call| self.flow_forms(file, call.byte))
+        };
         // `new Rows<String>() {}` of Java
         if let Some(made) = path.strip_prefix("new ")
             && let Some(open) = made.find('(')
@@ -1002,7 +1051,14 @@ impl Index<'_> {
                 .and_then(|value| self.flow_invoked(&value));
             match held {
                 Some(value) => value,
-                None => self.flow_bare(place, head.name)?,
+                None => {
+                    let call = called(head.name);
+                    let place = (file, imports, call.as_ref().unwrap_or(reference));
+                    // Overloads can differ by the arguments and agree without them.
+                    self.flow_bare(place, head.name, forms(&call))
+                        .or_else(|| self.flow_kept(place, head.name, forms(&call)))
+                        .or_else(|| self.flow_bare(place, head.name, ""))?
+                }
             }
         } else if let Some(binding) = self.binding(
             file,
@@ -1025,7 +1081,7 @@ impl Index<'_> {
                 None if self.file_type(file) == Some(FileType::Dart)
                     && let Some(value) = self
                         .flow_global(place, head.name)
-                        .or_else(|| self.flow_bare(place, head.name)) =>
+                        .or_else(|| self.flow_bare(place, head.name, "")) =>
                 {
                     value
                 }
@@ -1044,7 +1100,11 @@ impl Index<'_> {
                     _ => element(&value)?,
                 }
             } else if step.call {
-                self.flow_call(place, &value, step.name, "")?
+                let call = called(step.name);
+                let place = (file, imports, call.as_ref().unwrap_or(reference));
+                self.flow_call(place, &value, step.name, forms(&call))
+                    .or_else(|| self.flow_kept(place, step.name, forms(&call)))
+                    .or_else(|| self.flow_call(place, &value, step.name, ""))?
             } else {
                 // A getter of Dart is read like a field.
                 self.flow_field(&value, step.name).or_else(|| {
@@ -1054,6 +1114,20 @@ impl Index<'_> {
             };
         }
         Some(value)
+    }
+
+    /// What a check of the platform or of Guava gives back: its first argument.
+    fn flow_kept(&self, place: (u32, &Imports, &Ref), name: &str, forms: &str) -> Option<String> {
+        const CHECKS: [&str; 4] = [
+            "requireNonNull",
+            "requireNonNullElse",
+            "checkNotNull",
+            "verifyNotNull",
+        ];
+        let (file, imports, reference) = place;
+        CHECKS
+            .contains(&name)
+            .then(|| self.flow_form(file, imports, reference, forms.split(',').next()?))?
     }
 
     /// A class as a value of itself: `Box<T>` inside of `class Box<T>`.
@@ -1067,7 +1141,7 @@ impl Index<'_> {
     }
 
     /// What `load()` gives, a method of the class around it or of one of its own above.
-    fn flow_bare(&self, place: (u32, &Imports, &Ref), name: &str) -> Option<String> {
+    fn flow_bare(&self, place: (u32, &Imports, &Ref), name: &str, forms: &str) -> Option<String> {
         let (file, imports, reference) = place;
         // `Row()` behind `new`
         if name.starts_with(char::is_uppercase)
@@ -1088,10 +1162,10 @@ impl Index<'_> {
             .chain(own)
             .find_map(|own| self.flow_members(&own, name));
         if let Some((holder, methods)) = found {
-            return self.flow_shared(place, &methods, Some(&holder), "");
+            return self.flow_shared(place, &methods, Some(&holder), forms);
         }
         match imports.names.get(name) {
-            Some(Target::Symbols(methods)) => self.flow_shared(place, methods, None, ""),
+            Some(Target::Symbols(methods)) => self.flow_shared(place, methods, None, forms),
             // A function of the library or of an imported one.
             _ if self.file_type(file) == Some(FileType::Dart) => {
                 let (line, byte) = (reference.line, reference.byte);
@@ -1100,7 +1174,7 @@ impl Index<'_> {
                     return None;
                 };
                 let functions: Vec<u32> = targets.iter().map(|&(target, _)| target).collect();
-                self.flow_shared(place, &functions, None, "")
+                self.flow_shared(place, &functions, None, forms)
             }
             _ => None,
         }
@@ -1518,7 +1592,7 @@ impl Index<'_> {
         reference: &Ref,
         path: &str,
     ) -> Option<(&'static str, u32)> {
-        let value = self.flow_path(file, imports, reference, path)?;
+        let value = self.flow_steps(file, imports, reference, path, true)?;
         let arrays = &value[value.trim_end_matches("[]").len()..];
         let (head, _) = parts(&value[..value.len() - arrays.len()]);
         let (name, class) = match head.strip_prefix('#') {

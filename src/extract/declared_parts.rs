@@ -101,6 +101,63 @@ pub(super) fn add(words: &Words<'_>, spans: &Spans, facts: &mut Facts) -> Vec<Pa
     parts
 }
 
+/// `Row first = null, last;`: the readers of Java and C# type the last name of a declaration; the
+/// others have the same type.
+pub(super) fn type_all_names(words: &Words<'_>, spans: &Spans, facts: &mut Facts) {
+    if !matches!(words.file_type, FileType::Java | FileType::CSharp) {
+        return;
+    }
+    let scopes = Scopes::new(spans);
+    let mut index = 1;
+    while index < words.tokens.len() {
+        let Some((names, end)) = words.several_names(index) else {
+            index += 1;
+            continue;
+        };
+        index = end;
+        let Some((last, others)) = names.split_last() else {
+            continue;
+        };
+        let lines = words.tokens[names[0]].line..=words.tokens[*last].line;
+        let scope = scopes.at(words.tokens[*last].start as usize);
+        let bound = facts.bindings.iter().position(|binding| {
+            binding.scope == scope
+                && *binding.name == *words.at(*last)
+                && lines.contains(&binding.line)
+        });
+        if let Some(bound) = bound {
+            for &name in others {
+                let named = facts::Binding {
+                    name: words.at(name).into(),
+                    ..facts.bindings[bound].clone()
+                };
+                if !facts.bindings.contains(&named) {
+                    facts.bindings.push(named);
+                }
+            }
+        }
+        let field = |name: &facts::FieldName, at: usize| {
+            *name == facts::FieldName::Text(words.at(at).to_owned())
+        };
+        let held = facts.fields.iter_mut().find(|fields| {
+            Some(fields.owner) == scope && fields.names.iter().any(|name| field(name, *last))
+        });
+        if let Some(fields) = held
+            && let Some(place) = fields.names.iter().position(|name| field(name, *last))
+            && let Some(written) = fields.types.get(place).cloned()
+        {
+            for &name in others.iter().rev() {
+                if !fields.names.iter().any(|known| field(known, name)) {
+                    fields
+                        .names
+                        .insert(place, facts::FieldName::Text(words.at(name).to_owned()));
+                    fields.types.insert(place, written.clone());
+                }
+            }
+        }
+    }
+}
+
 /// Gives every name of a declaration its own symbol with its own value.
 fn split(
     text: &str,
@@ -185,6 +242,43 @@ impl<'s> Words<'s> {
                 "," | "." | "?" | "[" | "]" | "&" | "*" | ":" => {}
                 _ if self.tokens[next].kind == Tok::Word => {}
                 _ => return None,
+            }
+        }
+        None
+    }
+
+    /// The names of `Row first = null, last;` whose first one stands at `index`, and the place of
+    /// the `;`. Nothing for a declaration of one name.
+    fn several_names(&self, index: usize) -> Option<(Vec<usize>, usize)> {
+        let is_name = |at: usize| {
+            self.tokens
+                .get(at)
+                .is_some_and(|token| token.kind == Tok::Word)
+                && (matches!(self.at(at + 1), "," | ";") || self.assigns(at + 1))
+        };
+        let typed = self.tokens[index - 1].kind == Tok::Word
+            && !matches!(
+                self.at(index - 1),
+                "return" | "throw" | "else" | "case" | "goto" | "yield"
+            )
+            || matches!(self.at(index - 1), ">" | "]" | "?");
+        if !typed || !is_name(index) {
+            return None;
+        }
+        let mut names = vec![index];
+        let mut depth = 0_usize;
+        for at in index + 1..self.tokens.len() {
+            match self.at(at) {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => depth = depth.checked_sub(1)?,
+                "," if depth == 0 => {
+                    if !is_name(at + 1) {
+                        return None;
+                    }
+                    names.push(at + 1);
+                }
+                ";" if depth == 0 => return (names.len() > 1).then_some((names, at)),
+                _ => {}
             }
         }
         None

@@ -111,6 +111,7 @@ pub(super) fn add(file_type: FileType, source: &[u8], spans: &Spans, facts: &mut
         bound: Vec::new(),
     };
     words.bound = words.patterns();
+    declared_parts::type_all_names(&words, spans, facts);
     let parts = declared_parts::add(&words, spans, facts);
     let found = reads(&words, spans, facts);
     found.apply(facts);

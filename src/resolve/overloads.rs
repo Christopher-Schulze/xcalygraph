@@ -1106,7 +1106,10 @@ impl Index<'_> {
             {
                 return first.unwrap_or(Argument::Unknown);
             }
-            return arithmetic(self.file_type(file), first.into_iter().chain(parts));
+            let is_enum =
+                |class: u32| class != NONE && self.symbols[class as usize].kind == SymKind::Enum;
+            let parts = first.into_iter().chain(parts);
+            return arithmetic(self.file_type(file), is_enum, parts);
         }
         if let Some(name) = form.strip_prefix('=') {
             // `=Class<Row>`
@@ -2594,6 +2597,7 @@ fn either<'t>(left: Argument<'t>, right: Argument<'t>) -> Argument<'t> {
 /// operand has the operator: `rows + "x"` is a list, `letter + 1` a letter in Kotlin.
 fn arithmetic<'t>(
     language: Option<FileType>,
+    is_enum: impl Fn(u32) -> bool,
     parts: impl Iterator<Item = Argument<'t>>,
 ) -> Argument<'t> {
     let everywhere = matches!(language, Some(FileType::Java | FileType::CSharp));
@@ -2625,6 +2629,14 @@ fn arithmetic<'t>(
         } else {
             Argument::Unknown
         };
+    }
+    // `level + 1` is a level.
+    if let Some(&Argument::Type(name, class)) = parts
+        .iter()
+        .find(|part| matches!(part, Argument::Type(_, class) if csharp && is_enum(*class)))
+        && parts.iter().filter(|part| !is(part, "int")).count() == 1
+    {
+        return Argument::Type(name, class);
     }
     let number = parts.iter().try_fold("int", |known, part| match part {
         Argument::Type(name, _) => wider(known, name),

@@ -1072,7 +1072,7 @@ The retained timing artifacts and exact source identities are required when comp
 
 ### Relation accuracy
 
-Measured 2026-12-29 with extraction 366 and resolution 312. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
+Measured 2026-12-29 with extraction 373 and resolution 316. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
 
 Recall counts distinct reference pairs found. Exact and inferred count right/wrong claims, including compiler-confirmed targets whose caller remains unproven in the compiler index comparison. Unjudged counts explicit unknown verdicts outside precision. Files counts extracted files of all roles across the project. Oracle scope differs by language. SQL lacks a pinned run. Bash, Groovy, Kotlin and Scala lack comparable totals.
 
@@ -1086,7 +1086,7 @@ Recall counts distinct reference pairs found. Exact and inferred count right/wro
 | cpp | leveldb | 1140/1157 | 1953/0 | 789/12 | 4941 | 147 |
 | csharp | eshoponweb | 285/286 | 373/0 | 49/0 | 71 | 426 |
 | csharp | mediatr | 413/416 | 613/0 | 87/2 | 456 | 192 |
-| csharp | serilog † | 3288/3338 | 5924/0 | 1111/54 | 967 | 1052 |
+| csharp | serilog † | 3289/3338 | 5958/0 | 1131/50 | 967 | 1052 |
 | dart | http † | 2257/2276 | 3123/0 | 340/0 | 442 | 641 |
 | dart | shelf | 315/324 | 333/0 | 27/0 | 142 | 191 |
 | ejs | ejs-sample † | 8/8 | 8/0 | 0/0 | 0 | 8 |
@@ -1099,8 +1099,8 @@ Recall counts distinct reference pairs found. Exact and inferred count right/wro
 | fortran | json-fortran | 821/833 | 892/0 | 86/0 | 803 | 109 |
 | go | cobra | 619/619 | 2533/0 | 1/0 | 6 | 63 |
 | go | sqlc | 6035/6035 | 11018/0 | 676/0 | 98 | 852 |
-| java | gson | 2857/2862 | 7828/0 | 211/30 | 510 | 305 |
-| java | guice † | 6876/6896 | 14655/0 | 4274/17 | 2398 | 752 |
+| java | gson | 2857/2862 | 7833/0 | 206/21 | 510 | 305 |
+| java | guice † | 6878/6896 | 14665/0 | 4272/17 | 2394 | 752 |
 | javascript | axios | 192/201 | 723/0 | 0/0 | 298 | 511 |
 | javascript | express | 63/64 | 92/0 | 1/0 | 528 | 187 |
 | jinja | ansible-role-mysql † | 65/65 | 61/0 | 6/0 | 0 | 37 |
@@ -1128,7 +1128,7 @@ Recall counts distinct reference pairs found. Exact and inferred count right/wro
 | razor | razor-pages † | 335/338 | 574/0 | 37/3 | 0 | 351 |
 | robot | robotdemo | 23/23 | 23/0 | 0/0 | 0 | 13 |
 | robot | webdemo † | 21/21 | 21/0 | 0/0 | 0 | 19 |
-| ruby | grape † | 2226/2568 | 1274/0 | 1346/15 | 1032 | 472 |
+| ruby | grape † | 2233/2568 | 1274/0 | 1354/15 | 1037 | 472 |
 | ruby | rack | 824/955 | 734/0 | 310/4 | 218 | 177 |
 | rust | ripgrep | 3292/3332 | 7479/0 | 2354/2 | 452 | 204 |
 | solidity | solidity-erc721 † | 149/149 | 237/0 | 0/0 | 18 | 76 |
@@ -1142,7 +1142,7 @@ Recall counts distinct reference pairs found. Exact and inferred count right/wro
 | vbnet | compactgui | 338/339 | 380/0 | 40/0 | 266 | 138 |
 | xaml | windows-appsample-customers-orders-database | 245/245 | 369/0 | 17/0 | 0 | 149 |
 | zig | http.zig | 493/503 | 945/0 | 341/0 | 250 | 37 |
-| zig | zap † | 295/303 | 446/0 | 23/0 | 403 | 173 |
+| zig | zap † | 295/303 | 447/0 | 22/0 | 404 | 173 |
 
 ## Performance targets
 
