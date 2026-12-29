@@ -30,3 +30,11 @@ class Use {
             /* the row */ row);
     }
 }
+
+class Push {
+    static void Add(params Row[] rows) { Add(rows.AsSpan()); }
+    static void Add(params ReadOnlySpan<Row> rows) {}
+    static void Name(string key, object value) {}
+    static void Name<T>(string key, Func<T, bool> test) {}
+    static void Of<T>() { Name("a", typeof(T).FullName!); }
+}

@@ -1030,9 +1030,20 @@ impl<'t> Words<'t> {
                     &mut facts.fields[last]
                 }
             };
-            if !group.names.iter().any(|known| known.text() == Some(name)) {
-                group.names.push(FieldName::Text(name.to_owned()));
-                group.types.push(written);
+            let known = group
+                .names
+                .iter()
+                .position(|known| known.text() == Some(name));
+            match known {
+                // The readers keep `ArraySlice` of `ArraySlice<Row>`.
+                Some(at) if written.starts_with(facts::FULL_TYPE_PREFIX) => {
+                    group.types[at] = written;
+                }
+                Some(_) => {}
+                None => {
+                    group.names.push(FieldName::Text(name.to_owned()));
+                    group.types.push(written);
+                }
             }
         }
     }
@@ -1062,7 +1073,12 @@ impl<'t> Words<'t> {
             let end = self.behind_types(start + 1)?;
             let item = self.spelled(start + 2, end - 1)?;
             let plain = self.at(end) != "." && !item.contains('\n');
-            return plain.then(|| format!("{}[{item}]", facts::FULL_TYPE_PREFIX));
+            // A slice and a set are no `[Row]`: overloads tell them apart.
+            let written = match self.at(start) {
+                kind @ ("ArraySlice" | "Set") => format!("{kind}<{item}>"),
+                _ => format!("[{item}]"),
+            };
+            return plain.then(|| format!("{}{written}", facts::FULL_TYPE_PREFIX));
         }
         if self.at(start) != "[" {
             return None;
@@ -1517,7 +1533,7 @@ impl<'t> Words<'t> {
             while matches!(self.at(index), "?" | "!") && self.joined(index - 1) {
                 index += 1;
             }
-            // `rows[1].name`; a part `rows[1...].first` has the same elements.
+            // `rows[1].name`; `rows[1...].first` of a part, which `prefix` gives as well.
             if self.at(index) == "["
                 && self.joined(index - 1)
                 && let Some(behind) = self.behind(index)
@@ -1525,9 +1541,8 @@ impl<'t> Words<'t> {
                 && self.is_word(behind + 1)
             {
                 let range = self.operator_form(index + 1, behind - 1).flatten();
-                if !range.is_some_and(|form| form.ends_with("Range")) {
-                    path.push_str("[]");
-                }
+                let part = range.is_some_and(|form| form.ends_with("Range"));
+                path.push_str(if part { ".prefix()" } else { "[]" });
                 index = behind;
             }
             if self.at(index) != "." || !self.is_word(index + 1) {
@@ -1569,10 +1584,16 @@ impl<'t> Words<'t> {
             && let Some(behind) = self.behind(end).filter(|&behind| ends(behind))
         {
             let range = self.operator_form(end + 1, behind - 1).flatten();
-            // A part of a list is one with the same elements.
-            let part = range.is_some_and(|form| form.ends_with("Range"));
-            let item = if part { "" } else { "[]" };
-            return Some((format!("{}{path}{item}", facts::TYPEOF_PREFIX), false));
+            // A part of a list is an `ArraySlice`, as `prefix` gives one.
+            if range.is_some_and(|form| form.ends_with("Range")) {
+                return Some((format!("{}{path}.prefix()", facts::TYPEOF_PREFIX), false));
+            }
+            return Some((format!("{}{path}[]", facts::TYPEOF_PREFIX), false));
+        }
+        // `let all = rows + [last]` is a list like the first one.
+        if self.at(end) == "+" && self.at(end + 1) == "[" && self.behind(end + 1).is_some_and(ends)
+        {
+            return Some((format!("{}{path}", facts::TYPEOF_PREFIX), false));
         }
         // `let row = first`, no `let row = row`
         if ends(end)
@@ -2012,7 +2033,7 @@ mod tests {
             ),
             (
                 "let a = [b(1)] + c\nlet d = e ? [f] : []\nlet g = h + [i]",
-                &["a Array", "d Array"],
+                &["a Array", "d Array", "g typeof:h"],
             ),
             ("for a in b.c(1).d() { }", &["a typeof:b.c().d().first"]),
             ("let a = b.c + 1", &[]),
@@ -2028,7 +2049,7 @@ mod tests {
             ),
             (
                 "var rows: Set<Row>\nx.rows.first(where: { $0.b })",
-                &["rows type:[Row]", "$0 Row"],
+                &["rows type:Set<Row>", "$0 Row"],
             ),
             (
                 "var rows: [String: Row]\nfor a in rows { }",

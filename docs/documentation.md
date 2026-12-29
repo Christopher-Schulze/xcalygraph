@@ -1073,7 +1073,7 @@ The retained timing artifacts and exact source identities are required when comp
 
 ### Relation accuracy
 
-Measured 2026-12-29 with extraction 379 and resolution 320. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
+Measured 2026-12-29 with extraction 380 and resolution 321. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
 
 Recall counts distinct reference pairs found. Exact and inferred count right/wrong claims, including compiler-confirmed targets whose caller remains unproven in the compiler index comparison. Unjudged counts explicit unknown verdicts outside precision. Files counts extracted files of all roles across the project. Oracle scope differs by language. SQL lacks a pinned run. Bash, Groovy, Kotlin and Scala lack comparable totals.
 
@@ -1087,7 +1087,7 @@ Recall counts distinct reference pairs found. Exact and inferred count right/wro
 | cpp | leveldb | 1140/1157 | 1953/0 | 789/12 | 4941 | 147 |
 | csharp | eshoponweb | 285/286 | 373/0 | 49/0 | 71 | 426 |
 | csharp | mediatr | 413/416 | 613/0 | 87/2 | 456 | 192 |
-| csharp | serilog † | 3297/3338 | 5973/0 | 1136/43 | 976 | 1052 |
+| csharp | serilog † | 3297/3338 | 5974/0 | 1135/42 | 976 | 1052 |
 | dart | http † | 2258/2276 | 3123/0 | 341/0 | 442 | 641 |
 | dart | shelf | 315/324 | 333/0 | 27/0 | 142 | 191 |
 | ejs | ejs-sample † | 8/8 | 8/0 | 0/0 | 0 | 8 |
@@ -1134,8 +1134,8 @@ Recall counts distinct reference pairs found. Exact and inferred count right/wro
 | rust | ripgrep | 3292/3332 | 7479/0 | 2354/2 | 452 | 204 |
 | solidity | solidity-erc721 † | 149/149 | 237/0 | 0/0 | 18 | 76 |
 | solidity | solmate | 92/92 | 149/0 | 0/0 | 1644 | 67 |
-| swift | SwiftFormat † | 3412/3444 | 2388/0 | 3005/34 | 13711 | 702 |
-| swift | swift-argument-parser | 691/711 | 700/0 | 382/28 | 1228 | 255 |
+| swift | SwiftFormat † | 3414/3444 | 2388/0 | 3008/31 | 13712 | 702 |
+| swift | swift-argument-parser | 691/711 | 700/0 | 382/19 | 1228 | 255 |
 | terraform | microservices-demo | 40/40 | 40/0 | 1/0 | 0 | 339 |
 | terraform | terraform-null-label † | 944/944 | 857/0 | 0/0 | 0 | 57 |
 | typescript | hono | 1641/1667 | 4885/0 | 217/0 | 549 | 558 |

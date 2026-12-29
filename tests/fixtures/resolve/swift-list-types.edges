@@ -1,5 +1,15 @@
 Grid -calls-> Cell @12
 Grid -uses-> Cell @12
+Queue -uses-> Queue.Item @70
+Queue.add -uses-> Queue.Item @75
+Queue.add -uses-> Queue.Item @76
+Queue.add -uses?-> Queue.Item @97
+Queue.behind -calls?-> Queue.drop @86
+Queue.drop -uses-> Queue.Place @73
+Queue.first -calls?-> Queue.drop @81
+Queue.last -calls?-> Queue.drop @102
+Queue.last -uses?-> Queue.Item @99
+Queue.more -uses-> Queue.Item @90
 Store -uses-> Cell @49
 Store -uses-> Row @48
 Store.at -uses-> Row @52
@@ -17,3 +27,4 @@ bySlice -calls?-> Row.open @22
 bySlice -uses-> Row @20
 throughIndex -calls?-> Row.open @62
 throughIndex -uses-> Store @60
+ambiguous Row.swift 3

@@ -130,6 +130,7 @@ fn shared_member(value: &str, name: &str, call: bool) -> Option<String> {
     if let Some(of) = value.strip_suffix("[]") {
         return match (name, call) {
             ("clone", true) => Some(value.to_owned()),
+            ("AsSpan", true) => Some(format!("Span<{of}>")),
             _ => list_member(value, of, name),
         };
     }

@@ -1945,6 +1945,16 @@ fn csharp_form(argument: &str, reader: Reader) -> String {
     if first == "typeof" && rest.starts_with('(') && brackets(rest) == Some(rest.len()) {
         return known("Type");
     }
+    // `typeof(Row).FullName!`
+    if first == "typeof"
+        && let Some(end) = brackets(rest)
+        && matches!(
+            rest[end..].trim_end_matches('!'),
+            ".AssemblyQualifiedName" | ".FullName" | ".Name" | ".Namespace"
+        )
+    {
+        return known("String");
+    }
     if first == "new" && !rest.starts_with(is_word) {
         // `new { Name = "a" }` has a type without a name, `new[] { 1, 2 }` that of its elements.
         if rest.starts_with('{') && brackets(rest) == Some(rest.len()) {

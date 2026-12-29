@@ -7,7 +7,7 @@ cobol	cobol-programming-course	1036	1036	984	0	2	0	0	362
 cpp	leveldb	1157	1140	1953	0	789	12	4941	147
 csharp	eshoponweb	286	285	373	0	49	0	71	426
 csharp	mediatr	416	413	613	0	87	2	456	192
-csharp	serilog	3338	3297	5973	0	1136	43	976	1052
+csharp	serilog	3338	3297	5974	0	1135	42	976	1052
 dart	http	2276	2258	3123	0	341	0	442	641
 dart	shelf	324	315	333	0	27	0	142	191
 ejs	ejs-sample	8	8	8	0	0	0	0	8
@@ -54,8 +54,8 @@ ruby	rack	955	824	734	0	310	4	219	177
 rust	ripgrep	3332	3292	7479	0	2354	2	452	204
 solidity	solidity-erc721	149	149	237	0	0	0	18	76
 solidity	solmate	92	92	149	0	0	0	1644	67
-swift	SwiftFormat	3444	3412	2388	0	3005	34	13711	702
-swift	swift-argument-parser	711	691	700	0	382	28	1228	255
+swift	SwiftFormat	3444	3414	2388	0	3008	31	13712	702
+swift	swift-argument-parser	711	691	700	0	382	19	1228	255
 terraform	microservices-demo	40	40	40	0	1	0	0	339
 terraform	terraform-null-label	944	944	857	0	0	0	0	57
 typescript	hono	1667	1641	4885	0	217	0	549	558
