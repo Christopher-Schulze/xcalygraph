@@ -15,6 +15,8 @@ use crate::extract::call_arguments::{
 enum Argument<'t> {
     Unknown,
     Null,
+    /// `[first, second]` of C#.
+    Items,
     /// A lambda, with the number of its parameters, or a method reference.
     Function(Option<usize>),
     /// The name of a type, and the class of the project behind it where one is known. `#5` is a
@@ -682,7 +684,7 @@ impl Index<'_> {
                 Argument::Type(name, _) => {
                     left.0 > right.0 || single && !array && (java || *name != "Object")
                 }
-                Argument::Function(_) if csharp => left.0 > right.0,
+                Argument::Function(_) | Argument::Items if csharp => left.0 > right.0,
                 // `Source` and `lib.Source` have one short name.
                 Argument::Function(_) | Argument::Null => {
                     !equal
@@ -705,7 +707,7 @@ impl Index<'_> {
                         && alone(ours)
                         && right.1.trim_end_matches("...").trim_end_matches('?') == "Object"
                 }
-                Argument::Unknown | Argument::Nullable(..) => false,
+                Argument::Unknown | Argument::Items | Argument::Nullable(..) => false,
             };
             // Of an unknown argument nothing is learned unless both take the same type, nor of a
             // known one where only the type arguments differ.
@@ -982,11 +984,21 @@ impl Index<'_> {
         }
         if let Some(parts) = form.strip_prefix('+') {
             let parts = parts.split('+');
-            let parts = parts.map(|part| self.argument(file, imports, reference, part));
-            return arithmetic(self.file_type(file), parts);
+            let mut parts = parts.map(|part| self.argument(file, imports, reference, part));
+            let first = parts.next();
+            // `Level.Low + 1` is a level.
+            if let Some(Argument::Type(_, class)) = first
+                && class != NONE
+                && self.symbols[class as usize].kind == SymKind::Enum
+                && self.file_type(file) == Some(FileType::CSharp)
+            {
+                return first.unwrap_or(Argument::Unknown);
+            }
+            return arithmetic(self.file_type(file), first.into_iter().chain(parts));
         }
         if let Some(name) = form.strip_prefix('=') {
-            return Argument::Type(name, NONE);
+            // `=Class<Row>`
+            return Argument::Type(name.split('<').next().unwrap_or(name), NONE);
         }
         if let Some(parameters) = form.strip_prefix("->") {
             return Argument::Function(parameters.parse().ok());
@@ -995,14 +1007,28 @@ impl Index<'_> {
             Some(form) if form.starts_with('@') => (form, true),
             _ => (form, false),
         };
+        let csharp = self.file_type(file) == Some(FileType::CSharp);
         let Some(path) = form.strip_prefix('@') else {
-            return if form == "null" {
-                Argument::Null
-            } else {
-                Argument::Unknown
+            return match form {
+                "null" => Argument::Null,
+                "[]" => Argument::Items,
+                _ => Argument::Unknown,
             };
         };
-        self.path_value(file, imports, reference, path, marked)
+        let value = self.path_value(file, imports, reference, path, marked);
+        if value == Argument::Unknown
+            && self.has_flow(file)
+            && let Some((name, class)) = self.flow_argument(file, imports, reference, path)
+        {
+            return Argument::Type(shared_name(csharp, name), class);
+        }
+        if value == Argument::Unknown
+            && csharp
+            && self.flow_names_method(file, imports, reference, path)
+        {
+            return Argument::Function(None);
+        }
+        value
     }
 
     /// The value of `store.rows()[0].name`; a `marked` one can be nothing.
@@ -1207,38 +1233,6 @@ impl Index<'_> {
         match self.resolve_type(file, imports, scope, name) {
             Some((types, _)) if types.len() == 1 => types[0],
             _ => NONE,
-        }
-    }
-
-    /// The only class of C# without type parameters that a file can mean by a name, where `found`
-    /// is none or has some: `Token` beside `Token<T>` of another namespace.
-    pub(super) fn plain_class(
-        &self,
-        file: u32,
-        imports: &Imports,
-        found: u32,
-        name: &str,
-    ) -> Option<u32> {
-        let generic = |class: u32| {
-            let symbol = &self.symbols[class as usize];
-            !csharp_variables(&symbol.signature, &symbol.name).is_empty()
-        };
-        if found != NONE && !generic(found) || !self.types_by_name.contains_key(name) {
-            return None;
-        }
-        let spaces = std::iter::once(self.module_of(file)).chain(imports.globs.iter().copied());
-        let mut plain = Ids::new();
-        for &class in spaces
-            .filter_map(|space| self.types.get(&(space, name)))
-            .flatten()
-        {
-            if !generic(class) && !plain.contains(&class) {
-                plain.push(class);
-            }
-        }
-        match plain.as_slice() {
-            &[class] => Some(class),
-            _ => None,
         }
     }
 
@@ -1541,6 +1535,9 @@ impl Index<'_> {
                     }
                     // Each further argument is an element, a single one may be the array.
                     _ if last.ends_with("...") => {
+                        if *argument == Argument::Items {
+                            return Some((ABOVE, last));
+                        }
                         let element = last.trim_end_matches("...");
                         if element == "?" {
                             let list = types.get(at).copied().unwrap_or_default();
@@ -1750,6 +1747,13 @@ impl Index<'_> {
                 };
             }
             Argument::Null => return (!is_primitive(parameter)).then_some(POSSIBLE),
+            Argument::Items => {
+                let single = open
+                    || is_primitive(parameter)
+                    || matches!(parameter, "String" | "Object")
+                    || delegate(parameter).is_some();
+                return (!single).then_some(POSSIBLE);
+            }
             Argument::Function(count) => {
                 let takes = csharp
                     .then(|| {
@@ -2179,7 +2183,11 @@ impl Index<'_> {
 }
 
 /// The parameters of a method as they are written; `None` for a signature that was cut.
-fn parameter_list<'t>(signature: &'t str, name: &str, colon: bool) -> Option<Vec<&'t str>> {
+pub(super) fn parameter_list<'t>(
+    signature: &'t str,
+    name: &str,
+    colon: bool,
+) -> Option<Vec<&'t str>> {
     let open = signature
         .match_indices(name)
         .map(|(at, _)| at + name.len())
@@ -2195,7 +2203,7 @@ fn parameter_list<'t>(signature: &'t str, name: &str, colon: bool) -> Option<Vec
 }
 
 /// `Map<String, Row>` of `final Map<String, Row> rows` and `rows: Map<String, Row> = null`.
-fn written_type(parameter: &str, colon: bool) -> &str {
+pub(super) fn written_type(parameter: &str, colon: bool) -> &str {
     let text = parameter.split(" = ").next().unwrap_or(parameter).trim();
     if colon {
         return text
@@ -2224,13 +2232,20 @@ fn type_words(written: &str) -> impl Iterator<Item = &str> {
 
 /// The number of type arguments of a C# call and the forms behind it: `<2>=String`.
 fn counted(forms: &str) -> (usize, &str) {
-    match forms
-        .strip_prefix('<')
-        .and_then(|rest| rest.split_once('>'))
-    {
-        Some((types, forms)) => (types.parse().unwrap_or(0), forms),
+    match stated_types(forms) {
+        Some((types, forms)) => {
+            let count = types.split(' ').next().unwrap_or(types);
+            (count.parse().unwrap_or(0), forms)
+        }
         None => (0, forms),
     }
+}
+
+/// `2 Row Map<Key,Cell>` and the forms behind it of `<2 Row Map<Key,Cell>>=String`.
+pub(super) fn stated_types(forms: &str) -> Option<(&str, &str)> {
+    forms.starts_with('<').then_some(())?;
+    let close = super::chains::closing(forms.as_bytes(), 0, b'<', b'>')?;
+    Some((&forms[1..close], &forms[close + 1..]))
 }
 
 /// Whether a type is written with its package: `jakarta.inject.Provider`, not `Map.Entry`.
@@ -2246,7 +2261,7 @@ fn before_type<'t>(signature: &'t str, name: &str) -> &'t str {
 }
 
 /// The modifiers and the result in front of the name of a method.
-fn before_name<'t>(signature: &'t str, name: &str) -> &'t str {
+pub(super) fn before_name<'t>(signature: &'t str, name: &str) -> &'t str {
     signature
         .match_indices(name)
         .find(|&(at, _)| {
@@ -2625,6 +2640,11 @@ fn delegate(parameter: &str) -> Option<usize> {
     }
 }
 
+/// The words for a type that Java and C# share here.
+fn shared_name(csharp: bool, name: &str) -> &str {
+    if csharp { csharp_type(name) } else { name }
+}
+
 /// The parameter a form is for and the form itself: `name:=String`.
 fn named(form: &str) -> (Option<&str>, &str) {
     match form.split_once(':') {
@@ -2747,7 +2767,7 @@ fn is_variable(name: &str) -> bool {
 }
 
 /// The last part of a qualified name.
-fn simple(name: &str) -> &str {
+pub(super) fn simple(name: &str) -> &str {
     name.rsplit('.').next().unwrap_or(name)
 }
 
@@ -2867,7 +2887,7 @@ fn simple_type(text: &str) -> &str {
 }
 
 /// The type parameters that a method declares: `<T, E extends Row> T of(...)`.
-fn type_variables(signature: &str) -> Vec<&str> {
+pub(super) fn type_variables(signature: &str) -> Vec<&str> {
     let Some(open) = signature.find('<') else {
         return Vec::new();
     };
@@ -3007,7 +3027,7 @@ fn csharp_names<'t>(signature: &'t str, name: &str) -> Option<Vec<&'t str>> {
 }
 
 /// The type parameters behind a name: `Send<TRow>(TRow row)`, `class Row<T>`.
-fn csharp_variables<'t>(signature: &'t str, name: &str) -> Vec<&'t str> {
+pub(super) fn csharp_variables<'t>(signature: &'t str, name: &str) -> Vec<&'t str> {
     signature
         .match_indices(name)
         .find_map(|(at, _)| signature[at + name.len()..].strip_prefix('<'))

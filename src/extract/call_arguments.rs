@@ -67,7 +67,7 @@ impl Reader {
 /// of an arithmetic operator. `=#5` is a number of C# or Kotlin with its value, `@n?` a variable
 /// of C# that is declared as `int? n`, `@n??` one that `??` follows. `name:` in front of a form is
 /// the parameter that a named argument picks, `<2>` in front of all forms counts the type
-/// arguments of a C# call.
+/// arguments of a C# call, `<1 Row>` names them. `=Class<Row>` is `Row.class`.
 pub(super) fn add(
     file_type: FileType,
     source: &str,
@@ -114,9 +114,9 @@ pub(super) fn add(
         }
         let types = rest
             .filter(|_| csharp)
-            .map_or(0, |rest| type_arguments(rest, &reference.name));
+            .map_or_else(String::new, |rest| type_arguments(rest, &reference.name));
         if reference.arity == 0 {
-            if types > 0 {
+            if !types.is_empty() {
                 lines.push_str(&format!("{}\t<{types}>\n", reference.byte));
             }
             continue;
@@ -136,13 +136,13 @@ pub(super) fn add(
             *form = arrays.settle(&facts.symbols, reference.scope, reference.byte, form);
         }
         if forms.len() != usize::from(reference.arity)
-            || types == 0 && forms.iter().all(|form| form == "?")
+            || types.is_empty() && forms.iter().all(|form| form == "?")
         {
             continue;
         }
         lines.push_str(&reference.byte.to_string());
         lines.push('\t');
-        if types > 0 {
+        if !types.is_empty() {
             lines.push_str(&format!("<{types}>"));
         }
         lines.push_str(&forms.join(","));
@@ -185,7 +185,7 @@ impl Texts {
     }
 
     /// The text or comment around a place.
-    fn around(&self, at: usize) -> Option<&std::ops::Range<usize>> {
+    pub(super) fn around(&self, at: usize) -> Option<&std::ops::Range<usize>> {
         let before = self.0.partition_point(|text| text.start <= at);
         let text = self.0.get(before.checked_sub(1)?)?;
         text.contains(&at).then_some(text)
@@ -238,7 +238,7 @@ fn push(facts: &mut Facts, kind: SourceIdentityKind, lines: String) {
     }
 }
 
-fn push_all(facts: &mut Facts, added: Vec<SourceIdentity>) {
+pub(super) fn push_all(facts: &mut Facts, added: Vec<SourceIdentity>) {
     let mut identities = facts
         .source_identities
         .take()
@@ -1123,19 +1123,38 @@ fn last_word(text: &str) -> &str {
 }
 
 /// The number of type arguments of the call `name<A, B>(...)`.
-fn type_arguments(text: &str, name: &str) -> usize {
+fn type_arguments(text: &str, name: &str) -> String {
     let Some(inside) = opening(text, name) else {
-        return 0;
+        return String::new();
     };
     let head = text[..text.len() - inside.len() - 1].trim_end();
     let from = head
         .match_indices(name)
         .map(|(at, _)| at + name.len())
         .find(|&at| angle(head[at..].trim_start()) == Some(head[at..].trim_start().len()));
-    from.map_or(0, |from| {
-        let list = head[from..].trim();
-        items(&list[1..list.len() - 1]).map_or(0, |types| types.len())
-    })
+    let list = from.map(|from| head[from..].trim());
+    let Some(types) = list.and_then(|list| items(&list[1..list.len() - 1])) else {
+        return String::new();
+    };
+    // `<2 Row Map<Key,Cell>>`, without the names where one is more than that.
+    let types: Vec<String> = types
+        .iter()
+        .map(|name| name.chars().filter(|ch| !ch.is_whitespace()).collect())
+        .collect();
+    let plain = |name: &String| {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|ch| is_word(ch) || matches!(ch, '.' | '<' | '>' | ',' | '[' | ']'))
+    };
+    let mut written = types.len().to_string();
+    if types.iter().all(plain) {
+        for name in types {
+            written.push(' ');
+            written.push_str(&name);
+        }
+    }
+    written
 }
 
 /// The length of the type arguments at the start, `<String, Row[]>`; nothing for a comparison.
@@ -2067,7 +2086,7 @@ fn primary(text: &str, reader: Reader) -> String {
     }
     if let Some(name) = text.strip_suffix(".class") {
         return if is_path(name.trim_end_matches("[]")) {
-            known("Class")
+            known(&format!("Class<{name}>"))
         } else {
             unknown()
         };
@@ -2123,6 +2142,13 @@ fn primary(text: &str, reader: Reader) -> String {
         } else {
             steps(&known(name), behind)
         };
+    }
+    // `[first, second]` of C# becomes whatever list is asked for.
+    if reader.file_type == FileType::CSharp
+        && text.starts_with('[')
+        && brackets(text) == Some(text.len())
+    {
+        return "[]".to_owned();
     }
     if text.starts_with('(')
         && let Some(end) = brackets(text)
@@ -2290,7 +2316,7 @@ mod tests {
             ),
             (
                 "f(String.class, int[].class, null, true)",
-                "=Class,=Class,null,=boolean",
+                "=Class<String>,=Class<int[]>,null,=boolean",
             ),
             (
                 "f(new Row(1, 2), new Map<String, Row>() { int a; }, new int[] {1, 2})",

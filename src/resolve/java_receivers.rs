@@ -106,6 +106,17 @@ impl Index<'_> {
         bodies
     }
 
+    /// The classes behind `new` whose bodies are around a place, the innermost first.
+    pub(super) fn body_classes(&self, file: u32, byte: u32) -> Vec<&str> {
+        let bodies = self.anonymous_bodies(file);
+        let before = bodies.partition_point(|body| body.bytes.start <= byte);
+        std::iter::successors(before.checked_sub(1), |&at| bodies[at].around)
+            .map(|at| &bodies[at])
+            .filter(|body| body.bytes.contains(&byte))
+            .map(|body| body.class)
+            .collect()
+    }
+
     /// `bind(A.class)` inside `new Module() { void configure() { bind(A.class); } }`: the innermost
     /// body with a method of the name counts, its own before those of the class behind `new`.
     pub(super) fn anonymous_member(

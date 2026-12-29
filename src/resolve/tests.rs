@@ -4310,6 +4310,28 @@ fn a_standalone_owner_mention_is_evidence_for_its_member() -> Result<(), Box<dyn
 }
 
 #[test]
+fn a_mention_of_a_class_is_not_its_constructor() -> Result<(), Box<dyn std::error::Error>> {
+    let text = "# API\n\nUse `Pipeline` for all.\n";
+    for (path, api) in [
+        (
+            "lib/a.dart",
+            "class Pipeline {\n  const Pipeline();\n  void run() {}\n}\n",
+        ),
+        (
+            "A.java",
+            "public class Pipeline {\n  public Pipeline() {}\n  void run() {}\n}\n",
+        ),
+    ] {
+        assert_eq!(
+            mention_targets(&[(path, api), ("guide.md", text)])?,
+            ["Pipeline"],
+            "{path}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn css_selectors_resolve_class_attributes_and_stylesheet_imports() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("css-selectors")?;
     root.write(

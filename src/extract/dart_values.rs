@@ -60,6 +60,7 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
         tokens,
     });
     words.combinators(facts);
+    words.named_constructors(facts);
     words.aliased_types(facts);
     words.local_functions(spans, facts);
     let scopes = Scopes::new(spans);
@@ -528,6 +529,44 @@ impl<'t> Words<'t> {
             if !group.names.iter().any(|known| known.text() == Some(name)) {
                 group.names.push(FieldName::Text(name.to_owned()));
                 group.types.push(written);
+            }
+        }
+    }
+
+    /// `const Row.named(1)` and `new Row<int>.named(1)` run the constructor `named`, like the same
+    /// call without the word.
+    fn named_constructors(&self, facts: &mut Facts) {
+        let mut named: FastMap<u32, usize> = FastMap::default();
+        for at in 0..self.tokens.len() {
+            let class = at + 1;
+            let upper = |ch: char| ch.is_uppercase() || ch == '_' || ch == '$';
+            if !matches!(self.at(at), "const" | "new")
+                || !self.is_word(class)
+                || !self.at(class).starts_with(upper)
+            {
+                continue;
+            }
+            let end = match self.at(class + 1) {
+                "<" => self.behind_types(class + 1),
+                _ => Some(class + 1),
+            };
+            let Some(dot) = end.filter(|&dot| self.at(dot) == ".") else {
+                continue;
+            };
+            if self.is_word(dot + 1) && self.at(dot + 1) != "new" && self.at(dot + 2) == "(" {
+                named.insert(self.tokens[class].start, dot + 1);
+            }
+        }
+        for reference in &mut facts.refs {
+            if reference.kind == RefKind::Call
+                && reference.qualifier.is_none()
+                && let Some(&name) = named.get(&reference.byte)
+            {
+                let token = self.tokens[name];
+                reference.qualifier = Some(reference.name);
+                reference.name = self.at(name).into();
+                reference.byte = token.start;
+                reference.line = token.line;
             }
         }
     }

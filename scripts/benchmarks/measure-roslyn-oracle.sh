@@ -222,6 +222,8 @@ void Call(SemanticModel model, SyntaxNode node, SyntaxToken? name, IEnumerable<S
 void Declare(IMethodSymbol method) {
   var over = new HashSet<string>();
   for (var above = method.OverriddenMethod; above is not null; above = above.OverriddenMethod) over.UnionWith(Places(above.OriginalDefinition));
+  // Two variants of a class, each behind its own `#if`, both have the member.
+  foreach (var member in method.ExplicitInterfaceImplementations) over.UnionWith(Places(member.OriginalDefinition));
   foreach (var contract in method.ContainingType?.AllInterfaces ?? [])
     foreach (var member in contract.GetMembers().OfType<IMethodSymbol>())
       if (SymbolEqualityComparer.Default.Equals(method.ContainingType!.FindImplementationForInterfaceMember(member), method))

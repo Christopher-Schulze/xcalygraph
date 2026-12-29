@@ -723,6 +723,24 @@ fn dump_edges() -> Result<(), Box<dyn std::error::Error>> {
         }
         inventory.flush()?;
     }
+    if let Some(path) = std::env::var_os("SILPHSCOPE_DUMP_BODIES") {
+        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        let mut bodies = io::BufWriter::new(file);
+        for symbol in &graph.symbols {
+            let kind = match symbol.kind {
+                kind if kind.is_callable() => "function",
+                kind if kind.is_type() => "type",
+                _ => continue,
+            };
+            let path = &graph.files[symbol.file as usize].path;
+            writeln!(
+                bodies,
+                "{path}\t{}\t{}\t{kind}",
+                symbol.line, symbol.end_line
+            )?;
+        }
+        bodies.flush()?;
+    }
     write_edges(&graph, &graph.edges, &PathBuf::from(file))?;
     Ok(())
 }

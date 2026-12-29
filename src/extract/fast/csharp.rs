@@ -3856,13 +3856,21 @@ impl<'a> Skim<'a> {
             .filter(|symbol| symbol.kind == Some(SymKind::Fn))
             .map(|symbol| symbol.name.as_ref())
             .collect();
+        // `String()` calls a method of the class, `String` stays the type of the platform.
+        let methods: HashSet<&str> = symbols
+            .iter()
+            .filter(|symbol| symbol.kind == Some(SymKind::Method))
+            .map(|symbol| symbol.name.as_ref())
+            .collect();
         let mut refs: Vec<Ref> = self
             .fold()
             .into_iter()
             .filter(|raw| {
                 let builtin = raw.qualifier.is_none() && (self.hooks.builtin)(&raw.name);
                 !declared_at.contains(&raw.byte)
-                    && (!builtin || functions.contains(raw.name.as_str()))
+                    && (!builtin
+                        || functions.contains(raw.name.as_str())
+                        || raw.kind == RefKind::Call && methods.contains(raw.name.as_str()))
             })
             .map(|raw| Ref {
                 kind: raw.kind,

@@ -22,6 +22,8 @@
 ; Abstract members and constructors without body.
 (declaration (function_signature name: (identifier) @name)) @definition.method
 (declaration (constructor_signature name: (identifier) @name)) @definition.method
+(declaration (constant_constructor_signature name: (identifier) @name)) @definition.method
+(declaration (redirecting_factory_constructor_signature name: (identifier) @name)) @definition.method
 (method_declaration signature: (method_signature (setter_signature name: (identifier) @name))) @definition.method
 (method_declaration signature: (method_signature (constructor_signature name: (identifier) @name))) @definition.method
 (method_declaration signature: (method_signature (factory_constructor_signature name: (identifier) @name))) @definition.method

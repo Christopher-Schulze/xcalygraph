@@ -243,6 +243,8 @@ mod units;
 ))]
 mod value_reads;
 pub mod word;
+#[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+mod written_types;
 #[cfg(feature = "lang-csharp")]
 pub mod xaml;
 mod yaml;
@@ -257,7 +259,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 360;
+const EXTRACTION_VERSION: u32 = 361;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -738,6 +740,8 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         let texts = call_arguments::Texts::read(&text);
         if matches!(file_type, FileType::Java | FileType::CSharp) {
             call_arguments::add_names(file_type, &text, &texts, &spans, &mut facts);
+            #[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+            written_types::add(&text, &texts, &spans, &mut facts);
         }
         call_arguments::add(file_type, &text, &texts, &spans, &mut facts);
         call_arguments::add_parameters(&text, &spans, &mut facts);
@@ -746,6 +750,10 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         }
         if matches!(file_type, FileType::Java | FileType::Groovy) {
             call_arguments::add_bodies(&text, &mut facts);
+        }
+        #[cfg(feature = "lang-java")]
+        if file_type == FileType::Java {
+            written_types::add_lambdas(&text, &texts, &spans, &mut facts);
         }
     }
     #[cfg(feature = "lang-pascal")]

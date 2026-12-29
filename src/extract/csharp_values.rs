@@ -94,6 +94,37 @@ pub(super) fn add(path: &str, source: &str, spans: &Spans, facts: &mut Facts) {
                     call.argument += 1;
                 }
             }
+            // `var (row, count) = Load();`, `foreach (var (name, row) in rows)`
+            "var" if words.at(at + 1) == "(" => {
+                let Some(end) = words.behind(at + 1) else {
+                    continue;
+                };
+                let whole = match words.at(end) {
+                    "=" => words
+                        .value(end + 1, &elements)
+                        .filter(|(value, declared)| !declared && value.contains(['(', '.']))
+                        .map(|(value, _)| value),
+                    "in" => words
+                        .path(end + 1)
+                        .map(|path| format!("{path}.{}", facts::STEP_ITEM)),
+                    _ => None,
+                };
+                let Some(whole) = whole else {
+                    continue;
+                };
+                let whole = whole.trim_start_matches(facts::TYPEOF_PREFIX);
+                // `(a, (b, c))` is left out.
+                for (part, name) in (at + 2..end).step_by(2).enumerate() {
+                    if !words.is_word(name) || !matches!(words.at(name + 1), "," | ")") {
+                        break;
+                    }
+                    if words.at(name) != "_" {
+                        let (prefix, step) = (facts::TYPEOF_PREFIX, facts::STEP_PART);
+                        let type_name = format!("{prefix}{whole}.{step}{part}");
+                        found.push(words.binding(&scopes, name, type_name, false, None));
+                    }
+                }
+            }
             "var" if words.at(at + 2) == "=" => {
                 if let Some((type_name, declared)) = words.value(at + 3, &elements) {
                     found.push(words.binding(&scopes, at + 1, type_name, declared, None));
@@ -102,9 +133,10 @@ pub(super) fn add(path: &str, source: &str, spans: &Spans, facts: &mut Facts) {
             "var" if words.at(at + 2) == "in" => {
                 let known = words.collection(at + 3).and_then(|name| elements.get(name));
                 let element = match known {
-                    Some(element) => element.map(type_name),
-                    // `foreach (var row in Model.Rows)`: the declaration of `Rows` tells.
-                    None => words
+                    Some(Some(element)) => Some(type_name(element)),
+                    // `foreach (var row in Model.Rows)`: the declaration of `Rows` tells, and the
+                    // arguments of a dictionary.
+                    _ => words
                         .path(at + 3)
                         .map(|path| format!("{}{path}.{}", facts::TYPEOF_PREFIX, facts::STEP_ITEM)),
                 };
@@ -503,7 +535,7 @@ impl<'t> Words<'t> {
                 &self.text[self.tokens[start].end as usize..self.tokens[end - 1].start as usize];
             let value = self.is_word(end) || self.at(end) == "(";
             return (value && !matches!(self.at(end), "as" | "is" | "switch") && is_type(written))
-                .then(|| (type_name(written), true));
+                .then(|| (cast_type(written), true));
         }
         if !self.is_word(start) {
             return None;
@@ -552,12 +584,30 @@ impl<'t> Words<'t> {
             }
             path.insert_str(0, "new ");
         }
-        match self.at(index) {
+        // `using (var row = Open())`
+        let used = (4..=6).any(|steps| {
+            start
+                .checked_sub(steps)
+                .is_some_and(|at| self.at(at) == "(" && at > 0 && self.at(at - 1) == "using")
+        });
+        let end = match self.at(index) {
+            ")" if used => ";",
+            end => end,
+        };
+        match end {
+            "[" if self.behind(index).is_some_and(|end| self.at(end) == "as") => {
+                // `all[key] as Row<Cell>`
+                let start = self.behind(index)?;
+                let end = (start..self.tokens.len()).find(|&at| self.at(at) == ";")?;
+                let written =
+                    &self.text[self.tokens[start].end as usize..self.tokens[end].start as usize];
+                is_type(written).then(|| (cast_type(written), true))
+            }
             "as" => {
                 let end = (index + 1..self.tokens.len()).find(|&at| self.at(at) == ";")?;
                 let written =
                     &self.text[self.tokens[index].end as usize..self.tokens[end].start as usize];
-                is_type(written).then(|| (type_name(written), true))
+                is_type(written).then(|| (cast_type(written), true))
             }
             ";" if stated.is_some() => stated.map(|name| (type_name(name), false)),
             // `Model.Rows[i]`
@@ -654,17 +704,18 @@ impl<'t> Words<'t> {
                     .rev()
                     .find(|&open| self.at(open) == "<" && self.behind_types(open) == Some(index))
                     .filter(|&open| open > 0 && self.is_word(open - 1))
-                    .and_then(|open| self.single(open, index)),
+                    // `Dictionary<string, Row> rows` beside a `List<Cell> rows` tells nothing.
+                    .map(|open| self.single(open, index)),
                 "]" if index >= 3 && self.at(index - 2) == "[" && self.is_word(index - 3) => {
-                    Some(self.at(index - 3))
+                    Some(Some(self.at(index - 3)))
                 }
                 _ => None,
             };
             if let Some(element) = element {
                 elements
                     .entry(self.at(index))
-                    .and_modify(|known| *known = known.filter(|known| *known == element))
-                    .or_insert(Some(element));
+                    .and_modify(|known| *known = known.filter(|known| Some(*known) == element))
+                    .or_insert(element);
             }
         }
         elements
@@ -697,8 +748,10 @@ impl<'t> Words<'t> {
                 break;
             };
             if self.at(before) != "." {
-                if self.at(before) == "new" {
-                    return None;
+                // `new Row(cell => cell.Go())`, `new Rows().Each(row => row.Go())`
+                if self.at(before) == "new" && parts.len() > 1 {
+                    let first = parts.pop()?;
+                    parts.push(format!("new {first}"));
                 }
                 break;
             }
@@ -798,6 +851,16 @@ fn add_field(facts: &mut Facts, owner: u32, name: String, type_name: String) {
 }
 
 /// `Row`, `a.Row<Cell>?`, `Row[]`, nothing with an operator or a call.
+/// The type of a cast, with its arguments where it has some: `Handler<Row>` is no `Handler`.
+fn cast_type(written: &str) -> String {
+    let written = written.trim().trim_end_matches('?');
+    if written.ends_with('>') {
+        format!("{}{written}", facts::FULL_TYPE_PREFIX)
+    } else {
+        type_name(written)
+    }
+}
+
 fn is_type(text: &str) -> bool {
     let text = text.trim();
     text.starts_with(|ch: char| ch.is_alphabetic() || ch == '_')
@@ -858,7 +921,10 @@ mod tests {
         let chain = facts::CHAIN_QUALIFIER_PREFIX;
         for (code, expected) in [
             ("var a = (Row)b;", Some(("a", "Row".to_owned()))),
-            ("var a = b.c as Row<Cell>;", Some(("a", "Row".to_owned()))),
+            (
+                "var a = b.c as Row<Cell>;",
+                Some(("a", "type:Row<Cell>".to_owned())),
+            ),
             (
                 "var a = p.GetRequiredService<IStore>();",
                 Some(("a", "IStore".to_owned())),
@@ -894,7 +960,7 @@ mod tests {
             ),
             (
                 "List<Row> rows; List<Cell> rows; foreach (var a in rows) {}",
-                Some(("a", facts::PATTERN_BINDING.to_owned())),
+                Some(("a", "typeof:rows.#item".to_owned())),
             ),
             (
                 "foreach (var a in x.Rows.Where(b => b.c)!.ToList()) {}",

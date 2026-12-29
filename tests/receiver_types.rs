@@ -719,6 +719,253 @@ fn csharp_calls_leave_out_what_the_language_forbids() -> TestResult {
     Ok(())
 }
 
+/// Java: the arguments of a type lead through lists, maps, chains, lambdas and `Class<T>` to the
+/// method that runs; a list without arguments leads nowhere.
+#[test]
+fn java_type_arguments_lead_to_methods() -> TestResult {
+    let root = support::exclusive_dir("receiver-java-generics")?;
+    write(
+        &root,
+        &[
+            (
+                "Row.java",
+                "package j;\nimport java.util.*;\nclass Row { void go() {} List<Cell> cells() { return null; } Map<String, Cell> named; Box<Cell> box() { return null; } }\nclass Cell { void go() {} Row up() { return null; } }\nclass Other { void go() {} Other up() { return null; } }\nclass Base<T> { T first; T one() { return null; } }\nclass Box<E> extends Base<E> { void each(Visitor<E> visitor) {} E take(Class<? extends E> kind) { return null; } }\ninterface Visitor<V> { void visit(int place, V value); default void end() {} }\ninterface Maker { <T> T make(Class<T> kind); <T> Box<T> boxed(Class<T> kind); static <A> A same(A value) { return value; } }\n",
+            ),
+            (
+                "Use.java",
+                "package j;\nimport java.util.*;\nclass Use {\n  Map<String, List<Row>> all;\n  void index(List<Row> rows) { rows.get(0).go(); }\n  void nested() { all.get(\"a\").get(0).go(); }\n  void entry() { for (Map.Entry<String, List<Row>> e : all.entrySet()) e.getValue().get(1).go(); }\n  void field(Row row) { row.named.get(\"a\").go(); }\n  void chain(Row row) { row.cells().get(0).up().go(); }\n  void lambda(List<Row> rows) { rows.forEach(r -> r.go()); }\n  void stream(List<Row> rows) { rows.stream().filter(r -> r != null).findFirst().get().go(); }\n  void inner(List<Row> rows) { rows.forEach(r -> r.cells().forEach(c -> { c.go(); })); }\n  void kind(Maker maker) { maker.make(Cell.class).go(); }\n  void boxed(Maker maker) { maker.boxed(Row.class).one().go(); }\n  void above(Row row) { row.box().one().go(); row.box().first.go(); }\n  void visits(Row row) { row.box().each((at, c) -> c.go()); }\n  void plain(List rows, List<?> some) { rows.get(0).go(); some.get(0).go(); }\n  void typed(Row[] rows) { rows[0].cells().get(0).go(); }\n  void given(List<Cell> cells) { Maker.same(cells.get(0)).go(); }\n}\n",
+            ),
+        ],
+    )?;
+    let (row, cell) = ("go Row.java:3?", "go Row.java:4?");
+    for (caller, expected) in [
+        ("index", &[row][..]),
+        ("nested", &[row]),
+        ("entry", &[row]),
+        ("field", &[cell]),
+        ("chain", &[row]),
+        ("lambda", &[row]),
+        ("stream", &[row]),
+        ("inner", &[cell]),
+        ("kind", &[cell]),
+        ("boxed", &[row]),
+        ("above", &[cell]),
+        ("visits", &[cell]),
+        ("plain", &[]),
+        ("typed", &[cell]),
+        ("given", &[cell]),
+    ] {
+        let mut found = targets(&root, &format!("Use.{caller}"))?;
+        found.retain(|target| target.starts_with("go "));
+        found.dedup();
+        assert_eq!(found, expected, "{caller}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// C#: the same through LINQ, dictionaries, delegates and `Get<Row>()`.
+#[test]
+fn csharp_type_arguments_lead_to_methods() -> TestResult {
+    let root = support::exclusive_dir("receiver-csharp-generics")?;
+    write(
+        &root,
+        &[
+            (
+                "Row.cs",
+                "using System;\nusing System.Collections.Generic;\nnamespace C;\npublic class Row { public void Go() {} public IReadOnlyList<Cell> Cells { get; } public Dictionary<string, Cell> Named; }\npublic class Cell { public void Go() {} public Row Up() { return null; } }\npublic class Other { public void Go() {} public Other Up() { return null; } }\npublic class Base<T> { public T First; public T One() { return default; } }\npublic class Box<E> : Base<E> { public void Each(Action<int, E> visit) {} public void Pick(Chooser<E> choose) {} }\npublic delegate bool Chooser<V>(V value, int place);\npublic static class Adds { public static void All<T>(this IEnumerable<T> list, Action<T> run) {} public static T Only<T>(this Box<T> box) { return default; } }\n",
+            ),
+            (
+                "Use.cs",
+                "using System;\nusing System.Collections.Generic;\nusing System.Linq;\nnamespace C;\npublic class Use {\n  Dictionary<string, List<Row>> all;\n  void Index(List<Row> rows) { rows[0].Go(); }\n  void Nested() { all[\"a\"].First().Go(); }\n  void Pair() { foreach (var e in all) { e.Value[1].Go(); } }\n  void Field(Row row) { row.Named[\"a\"].Go(); }\n  void Chain(Row row) { row.Cells.First().Up().Go(); }\n  void Lambda(List<Row> rows) { rows.ForEach(r => r.Go()); }\n  void Linq(List<Row> rows) { rows.Where(r => r != null).SelectMany(r => r.Cells).Any(); rows.OrderBy(r => 1).First().Go(); }\n  void Inner(List<Row> rows) { rows.ForEach(r => r.Cells.ToList().ForEach(c => { c.Go(); })); }\n  void Own(List<Row> rows) { rows.All(r => r.Go()); }\n  void Above(Box<Cell> box) { box.One().Go(); box.First.Go(); }\n  void Visits(Box<Cell> box) { box.Each((at, c) => c.Go()); }\n  void Picks(Box<Cell> box) { box.Pick((c, at) => { c.Go(); return true; }); }\n  void Extended(Box<Cell> box) { box.Only().Go(); }\n  void Kinds(List<object> all) { all.OfType<Cell>().First().Go(); }\n  void Plain(List<object> rows) { rows[0].Go(); }\n  void Local(Row row) { var cell = row.Cells.Last(); cell.Go(); }\n}\n",
+            ),
+        ],
+    )?;
+    let (row, cell) = ("Go Row.cs:4?", "Go Row.cs:5?");
+    for (caller, expected) in [
+        ("Index", &[row][..]),
+        ("Nested", &[row]),
+        ("Pair", &[row]),
+        ("Field", &[cell]),
+        ("Chain", &[row]),
+        ("Lambda", &[row]),
+        ("Linq", &[row]),
+        ("Inner", &[cell]),
+        ("Own", &[row]),
+        ("Above", &[cell]),
+        ("Visits", &[cell]),
+        ("Picks", &[cell]),
+        ("Extended", &[cell]),
+        ("Kinds", &[cell]),
+        ("Plain", &[]),
+        ("Local", &[cell]),
+    ] {
+        let mut found = targets(&root, &format!("Use.{caller}"))?;
+        found.retain(|target| target.starts_with("Go "));
+        found.dedup();
+        assert_eq!(found, expected, "{caller}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Java: `Outer.this`, a class body behind `new` and the methods that an anonymous class inherits.
+#[test]
+fn java_classes_around_and_behind_new() -> TestResult {
+    let root = support::exclusive_dir("receiver-java-around")?;
+    write(
+        &root,
+        &[
+            (
+                "Row.java",
+                "package j;\nclass Row { void go() {} }\nclass Other { void go() {} }\nclass Lit<T> { void kind() {} }\nclass Lot<T> { void kind() {} }\ninterface Source<T> { T get(); }\nclass Binder { void to(Source<?> p) {}\n void to(Class<?> c) {}\n void to(String s) {} }\nabstract class Module { <T> Source<T> source(Class<T> c) { return null; } abstract void configure(); Binder bind() { return null; } }\n",
+            ),
+            (
+                "Use.java",
+                "package j;\nimport java.util.List;\nabstract class Use<K> {\n  Object map = new Object() { void run(K key) { Use.this.create(key).go(); } };\n  Row create(K key) { return null; }\n  void lit() { new Lit<List<String>>() {}.kind(); }\n  Module module() { return new Module() { void configure() { bind().to(source(String.class)); } }; }\n}\n",
+            ),
+        ],
+    )?;
+    for (caller, method, expected) in [
+        ("Use.run", "go", &["go Row.java:2?"][..]),
+        ("Use.lit", "kind", &["kind Row.java:4?"]),
+        ("Use.module.configure", "to", &["to Row.java:7"]),
+    ] {
+        let mut found = targets(&root, caller)?;
+        found.retain(|target| target.starts_with(&format!("{method} ")));
+        assert_eq!(found, expected, "{caller}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// C#: tuples, qualified types, `using`, delegates that are called, extensions by the type of the
+/// receiver, `[a, b]`, a method as an argument and a method with the name of a platform type.
+#[test]
+fn csharp_values_of_every_form_lead_to_methods() -> TestResult {
+    let root = support::exclusive_dir("receiver-csharp-forms")?;
+    write(
+        &root,
+        &[
+            (
+                "Row.cs",
+                "namespace A.B;\npublic class Row { public void Go() {} public Row Same() { return this; } }\n",
+            ),
+            (
+                "Other.cs",
+                "namespace D;\npublic class Row { public void Go() {} public Row Same() { return this; } }\n",
+            ),
+            (
+                "Use.cs",
+                "using System;\nusing System.Collections.Generic;\nnamespace C;\npublic delegate A.B.Row Parse(string text);\npublic class Use {\n  private global::A.B.Row one_;\n  Dictionary<string, A.B.Row> all;\n  Use(Func<A.B.Row, int> take) {}\n  Use() {}\n  (global::A.B.Row, Use) Two() { return (null, null); }\n  A.B.Row Get() { return null; }\n  void Field() { one_.Go(); }\n  void Parts() { var (a, b) = Two(); a.Go(); }\n  void Item() { Two().Item1.Go(); }\n  void Pairs() { foreach (var (name, row) in all) { row.Go(); } }\n  void Block() { using (var a = Get()) { a.Go(); } }\n  void Called(Parse parse, Func<int, A.B.Row> make) { parse(\"a\").Go(); make(1).Go(); }\n  void Made() { new Use(row => { row.Go(); return 1; }); }\n}\n",
+            ),
+            (
+                "Take.cs",
+                "using System;\nusing System.Collections.Generic;\nnamespace C;\npublic static class LogAdds { public static ILoggingBuilder AddIt(this ILoggingBuilder to, bool own = false) { return to; } }\npublic static class StoreAdds { public static IServiceCollection AddIt(this IServiceCollection to, bool own = false) { return to; } }\npublic class Take {\n  static void List(string a, params object[] rest) {}\n  static void List<T>(string a, T one) {}\n  static void Each(System.IO.TextWriter to) {}\n  static void Each(Action<string> to) {}\n  static string String() { return \"\"; }\n  void Items(int x) { List(\"a\", [x, x]); }\n  void One(int x) { List(\"a\", x); }\n  void Group() { var list = new List<string>(); Each(list.Add); }\n  void Own() { String(); }\n  void Services() { new ServiceCollection().AddLogging(to => { to.AddIt(); }); }\n  void Store() { var to = new ServiceCollection(); to.AddIt(); }\n}\n",
+            ),
+        ],
+    )?;
+    let row = "Go Row.cs:2";
+    let guess = "Go Row.cs:2?";
+    for (caller, method, expected) in [
+        ("Use.Field", "Go", &[row][..]),
+        ("Use.Parts", "Go", &[guess]),
+        ("Use.Item", "Go", &[guess]),
+        ("Use.Pairs", "Go", &[guess]),
+        ("Use.Block", "Go", &[guess]),
+        ("Use.Called", "Go", &[guess]),
+        ("Use.Made", "Go", &[guess]),
+        ("Take.Items", "List", &["List Take.cs:7"]),
+        ("Take.One", "List", &["List Take.cs:8"]),
+        ("Take.Group", "Each", &["Each Take.cs:10"]),
+        ("Take.Own", "String", &["String Take.cs:11"]),
+        ("Take.Services", "AddIt", &["AddIt Take.cs:4"]),
+        ("Take.Store", "AddIt", &["AddIt Take.cs:5"]),
+    ] {
+        let mut found = targets(&root, caller)?;
+        found.retain(|target| target.starts_with(&format!("{method} ")));
+        found.dedup();
+        assert_eq!(found, expected, "{caller}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// C#: `Wrap<Out>` and `Wrap` are two classes; the written type arguments choose one, a bare name
+/// that the source does not explain names both, inferred.
+#[test]
+fn csharp_classes_differ_by_their_type_parameters() -> TestResult {
+    let root = support::exclusive_dir("receiver-csharp-arity")?;
+    write(
+        &root,
+        &[(
+            "Use.cs",
+            "using System;\nusing System.Collections.Generic;\nnamespace C;\npublic class In {}\npublic class Out {}\npublic interface IHandler<TIn, TOut> { TOut Handle(TIn a); }\npublic interface IHandler<TIn> { void Handle(TIn a); }\npublic abstract class Base { public abstract void Run(object a); }\npublic abstract class Wrap<T> : Base { public abstract T Handle(In a, int b); }\npublic abstract class Wrap : Base { public abstract void Handle(In a, int b); }\npublic class Use {\n  Dictionary<Type, Base> all;\n  void Two(IServiceProvider p) { p.GetRequiredService<IHandler<In, Out>>().Handle((In) null); }\n  void One(IServiceProvider p) { p.GetRequiredService<IHandler<In>>().Handle((In) null); }\n  void Cast() { var h = (Wrap<Out>)all[typeof(In)]; h.Handle(null, 1); }\n  void As() { var h = all[typeof(In)] as Wrap<Out>; h.Handle(null, 1); }\n  void Plain() { var h = (Wrap)all[typeof(In)]; h.Handle(null, 1); }\n}\n",
+        )],
+    )?;
+    for (caller, expected) in [
+        ("Two", "Handle Use.cs:6?"),
+        ("One", "Handle Use.cs:7?"),
+        ("Cast", "Handle Use.cs:9"),
+        ("As", "Handle Use.cs:9"),
+        ("Plain", "Handle Use.cs:10?"),
+    ] {
+        let mut found = targets(&root, &format!("Use.{caller}"))?;
+        found.retain(|target| target.starts_with("Handle "));
+        assert_eq!(found, [expected], "{caller}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Dart: constant constructors, those that hand on to another class, and `const Row.named(1)`.
+#[test]
+fn dart_constructors_of_every_form_are_called() -> TestResult {
+    let root = support::exclusive_dir("receiver-dart-constructors")?;
+    write(
+        &root,
+        &[(
+            "lib/row.dart",
+            "class Row {\n  final int id;\n  const Row(this.id);\n  const Row._(this.id);\n  const Row.named(this.id) : assert(id > 0);\n  factory Row.other(int id) = Sub.made;\n}\nclass Sub extends Row {\n  const Sub.made(int id) : super(id);\n}\nconst first = Row._(1);\nvoid plain() => Row.named(1);\nvoid constant() => const Row.named(1);\nvoid created() => new Row._(1);\nvoid handed() => Row.other(1);\nvoid bare() => const Row(1);\n",
+        )],
+    )?;
+    for (caller, expected) in [
+        ("first", "_ lib/row.dart:4"),
+        ("plain", "named lib/row.dart:5"),
+        ("constant", "named lib/row.dart:5"),
+        ("created", "_ lib/row.dart:4"),
+        ("handed", "other lib/row.dart:6"),
+        ("bare", "Row lib/row.dart:1"),
+    ] {
+        assert_eq!(targets(&root, caller)?, [expected], "{caller}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Solidity: `Denied.selector` names the error or event, also one of an interface above.
+#[test]
+fn solidity_selectors_name_errors_and_events() -> TestResult {
+    let root = support::exclusive_dir("receiver-solidity-selectors")?;
+    write(
+        &root,
+        &[(
+            "Vault.sol",
+            "interface IVault {\n  error Denied();\n  event Told(uint256 a);\n}\ncontract Vault is IVault {\n  function open() external { halt(Denied.selector); }\n  function tell() external returns (bytes32) { return Told.selector; }\n  function halt(bytes4 a) internal {}\n}\n",
+        )],
+    )?;
+    for (caller, expected) in [
+        ("Vault.open", "Denied Vault.sol:2"),
+        ("Vault.tell", "Told Vault.sol:3"),
+    ] {
+        let found = targets(&root, caller)?;
+        let named = |target: &String| target.trim_end_matches('?') == expected;
+        assert!(found.iter().any(named), "{caller}: {found:?}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 /// Java: what a factory of the platform makes is no class of the project, and of several classes
 /// with the name of an argument one has to fit.
 #[test]

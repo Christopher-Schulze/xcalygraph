@@ -30,6 +30,8 @@
 ; Every read name of an expression: `total += n`, `balances[msg.sender]`, `rows.length`.
 ((expression . (identifier) @name .) @reference.value (#not-eq? @name "_"))
 ((member_expression object: (identifier) @name) @reference.value (#match? @name "^[a-z_$]"))
+; `revert(Denied.selector)` names an error, an event or an interface.
+((member_expression object: (identifier) @name property: (identifier) @_member) @reference.type (#eq? @_member "selector") (#match? @name "^[A-Z]"))
 (parameter name: (identifier) @local)
 (variable_declaration name: (identifier) @local)
 

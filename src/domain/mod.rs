@@ -16,4 +16,5 @@ pub mod python_values;
 pub mod role;
 pub mod rust_text;
 pub mod search;
+pub mod type_text;
 pub mod typescript_text;

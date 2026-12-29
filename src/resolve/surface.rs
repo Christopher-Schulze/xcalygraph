@@ -278,6 +278,7 @@ pub fn surface_hash(facts: &crate::domain::facts::Facts, file_type: Option<FileT
                     | SourceIdentityKind::CallArguments
                     | SourceIdentityKind::AnonymousBodies
                     | SourceIdentityKind::CallChains
+                    | SourceIdentityKind::WrittenLocals
             ) && !identity
                 .identity
                 .starts_with(crate::domain::facts::BLOCK_LOCAL)

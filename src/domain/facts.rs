@@ -626,6 +626,9 @@ pub const JSDOC_TYPE_PREFIX: &str = "jsdoc:";
 /// Chain steps that are no member access: an item of a loop, an indexed element, the value inside
 /// `Some` or `Ok`, the parameter N of a closure passed to the call before it, the tuple part N.
 pub const STEP_ITEM: &str = "#item";
+/// Step of a path of C#: a part of a tuple, `#part1` for the second.
+#[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+pub const STEP_PART: &str = "#part";
 pub const STEP_INDEX: &str = "#index";
 pub const STEP_INNER: &str = "#some";
 pub const STEP_CLOSURE_PARAMETER: &str = "#arg";
@@ -870,6 +873,11 @@ pub enum SourceIdentityKind {
     /// and that its members can come from, `c` the object that a call of it gives back, `g` the object
     /// that a function of this name gives back.
     LuaTables,
+    /// File-level lines `class, name, type` of fields of Java and C# whose type has arguments
+    /// (`src/extract/written_types.rs`).
+    WrittenFields,
+    /// File-level lines `byte, name, type` of such local names, which no other file sees.
+    WrittenLocals,
     /// The header of a method of Java, C#, Kotlin, Scala or Groovy whose signature had to be
     /// shortened (`src/extract/call_arguments.rs`), by the index of its symbol.
     Parameters,
@@ -961,6 +969,8 @@ impl SourceIdentityKind {
             value if value == Self::CallChains as u8 => Some(Self::CallChains),
             value if value == Self::LuaMembers as u8 => Some(Self::LuaMembers),
             value if value == Self::LuaTables as u8 => Some(Self::LuaTables),
+            value if value == Self::WrittenFields as u8 => Some(Self::WrittenFields),
+            value if value == Self::WrittenLocals as u8 => Some(Self::WrittenLocals),
             value if value == Self::Parameters as u8 => Some(Self::Parameters),
             value if value == Self::Conversions as u8 => Some(Self::Conversions),
             value if value == Self::PowerShellDeclarations as u8 => {

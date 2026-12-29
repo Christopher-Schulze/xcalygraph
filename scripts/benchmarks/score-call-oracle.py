@@ -3,7 +3,9 @@ Usage: score-call-oracle.py WORK CORPUS SUFFIX...
   Reads CORPUS.calls.tsv, CORPUS.methods.tsv and CORPUS.edges.tsv in WORK; SUFFIX names the source
   files that count. A target that CORPUS.compiled.tsv, if there is one, does not name belongs to
   another variant of the build and stays unknown, as does a call of the form `skipped`, which has no
-  target. Writes CORPUS.incorrect.tsv and
+  target. A recursive call and one that makes the type around it are no relations of the graph on
+  purpose: CORPUS.bodies.tsv, if there is one, names the first line, the last line and the kind of
+  every function and type. Writes CORPUS.incorrect.tsv and
   CORPUS.missed.tsv, the summary to stdout.
 Used by measure-accuracy.sh and the measure-*-oracle.sh of single languages."""
 
@@ -73,6 +75,24 @@ for edge in rows("edges"):
         counts[label, "dispatch" if dispatch else "overload" if overload else "incorrect"] += 1
         if not dispatch:
             incorrect.append(("overload" if overload else "wrong", label, source, line, name, f"{target}:{target_line}", sorted(stated)[0]))
+bodies = collections.defaultdict(list)
+if os.path.exists(f"{work}/{corpus}.bodies.tsv"):
+    for path, first, last, kind in rows("bodies"):
+        bodies[path].append((int(first), int(last), kind))
+
+
+def recursive(source, line, places):
+    around = [body for body in bodies[source] if body[0] <= line <= body[1]]
+    own = [first for first, _, kind in around if kind == "type"]
+    own += [first for first, _, kind in around if kind == "function"][-1:]
+    return any(names(place, source, first) for place in places for first in own)
+
+
+for place, targets in list(calls.items()):
+    source, line, name = place
+    found = any(names(target, *it) for target in targets for it in reached[(source, name)])
+    if not found and recursive(source, line, targets):
+        del calls[place]
 # A partial class has several declarations: any of them counts.
 pairs = {(source, name, tuple(sorted(places))) for (source, _, name), places in calls.items()}
 missed = sorted((source, name, places) for source, name, places in pairs

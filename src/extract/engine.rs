@@ -3749,6 +3749,12 @@ fn assemble(assembly: Assembly) -> Parsed {
     // A builtin name the file defines as a function names that definition: a Python module
     // shadowing `open`, Julia `Base.length(q::Queue)` extending `length` for its type.
     let elixir = path.ends_with(".ex") || path.ends_with(".exs");
+    // `String()` of C# calls a method of the class, `String` stays the type of the platform.
+    let own_methods: crate::domain::hash::FastSet<&str> = symbols
+        .iter()
+        .filter(|symbol| path.ends_with(".cs") && symbol.kind == Some(SymKind::Method))
+        .map(|symbol| symbol.name.as_ref())
+        .collect();
     let local_functions: crate::domain::hash::FastSet<(&str, bool)> = symbols
         .iter()
         .filter(|symbol| {
@@ -3885,7 +3891,8 @@ fn assemble(assembly: Assembly) -> Parsed {
             let rebound = kind == RefKind::Type && rebound_types.contains(raw.name.as_str());
             #[cfg(not(feature = "lang-rust"))]
             let rebound = false;
-            if builtin && !local_function && !julia_builtin && !rebound {
+            let own_method = kind == RefKind::Call && own_methods.contains(raw.name.as_str());
+            if builtin && !local_function && !julia_builtin && !rebound && !own_method {
                 return None;
             }
             let arguments = if julia_builtin {

@@ -14,6 +14,8 @@ pub mod derive;
 mod dotnet;
 mod dotnet_projects;
 mod ejs;
+#[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+mod flow;
 #[cfg(feature = "lang-fortran")]
 mod fortran;
 #[cfg(any(feature = "lang-c", feature = "lang-cpp", feature = "lang-objc"))]
@@ -110,7 +112,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 309;
+pub const RESOLVE_VERSION: u32 = 310;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -238,6 +240,9 @@ struct Index<'a> {
     lua_members: std::sync::OnceLock<HashMap<(u32, &'a str), Vec<LuaMember<'a>>>>,
     /// What the Lua files say about their tables.
     lua_tables: std::sync::OnceLock<LuaTables<'a>>,
+    /// Fields of Java and C# whose type has arguments, as they are written.
+    #[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+    written_fields: std::sync::OnceLock<HashMap<(u32, &'a str), &'a str>>,
     by_cics: std::sync::OnceLock<HashMap<String, Ids>>,
     powershell: std::sync::OnceLock<powershell::PowerShell<'a>>,
 
@@ -996,6 +1001,8 @@ impl<'a> Index<'a> {
             lua_methods: std::sync::OnceLock::new(),
             lua_members: std::sync::OnceLock::new(),
             lua_tables: std::sync::OnceLock::new(),
+            #[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+            written_fields: std::sync::OnceLock::new(),
             by_cics: std::sync::OnceLock::new(),
             powershell: std::sync::OnceLock::new(),
 
@@ -2209,8 +2216,11 @@ impl<'a> Index<'a> {
             return self.declared_members(type_symbol, name);
         }
         if jvm::is_dotnet(self.file_type(symbol.file)) {
-            // Partial types: every part of the same name and nesting contributes members.
+            // Partial types: every part of the same name and nesting contributes members, but
+            // `Handler<A>` is no part of `Handler<A, B>`.
             let module = self.module_of(symbol.file);
+            let count = |class: u32| self.type_parameter_count(class);
+            let own = count(type_symbol);
             let parts = self
                 .types
                 .get(&(module, symbol.name.as_str()))
@@ -2224,6 +2234,7 @@ impl<'a> Index<'a> {
                             && self
                                 .dotnet_projects
                                 .same(symbol.file, self.symbols[part as usize].file)
+                            && count(part) == own
                 })
                 .flat_map(|&part| self.declared_members(part, name))
                 .collect();
@@ -2339,12 +2350,23 @@ impl<'a> Index<'a> {
             let whole = self.file_imports.get(file as usize);
             whole.is_some_and(|whole| std::ptr::eq(whole, imports))
         });
+        let resolved = || {
+            let (types, confidence) = self.resolve_type_name(file, imports, scope, name)?;
+            // `Handler` can be `Handler<A>` or `Handler<A, B>`.
+            let open = types.len() > 1
+                && jvm::is_dotnet(self.file_type(file))
+                && self.of_several_counts(&types);
+            let confidence = if open {
+                Confidence::Inferred
+            } else {
+                confidence
+            };
+            Some((types, confidence))
+        };
         if !own || !RESOLVING.get() {
-            return self.resolve_type_name(file, imports, scope, name);
+            return resolved();
         }
-        known::text_remembered(&NAMED_TYPES, (file, scope.unwrap_or(NONE)), name, || {
-            self.resolve_type_name(file, imports, scope, name)
-        })
+        known::text_remembered(&NAMED_TYPES, (file, scope.unwrap_or(NONE)), name, resolved)
     }
 
     fn resolve_type_name(
@@ -2357,6 +2379,8 @@ impl<'a> Index<'a> {
         if let Some(documented) = name.strip_prefix(facts::JSDOC_TYPE_PREFIX) {
             return self.documented_type(file, imports, scope, documented);
         }
+        // `global::Shop.Row` of C#
+        let name = name.strip_prefix("global::").unwrap_or(name);
         // A type kept with its arguments is found by its own name.
         let container = name
             .strip_prefix(facts::FULL_TYPE_PREFIX)
@@ -2367,6 +2391,7 @@ impl<'a> Index<'a> {
         {
             return (!types.is_empty()).then_some((types, Confidence::Exact));
         }
+        let written = name;
         let name = container.as_deref().unwrap_or(name);
         if self.file_type(file) == Some(FileType::Ruby)
             && let Some(found) = self.ruby_constant(file, scope, name)
@@ -2401,6 +2426,14 @@ impl<'a> Index<'a> {
                 }
                 if types.len() > 1 && jvm::is_dotnet(self.file_type(file)) {
                     self.retain_seen(file, &mut types);
+                    // The type arguments that a type is written with choose `Handler<A, B>`.
+                    if container.is_some() {
+                        let count = crate::domain::type_text::parts(written).1.len();
+                        let fits = |class: &u32| self.type_parameter_count(*class) == count;
+                        if types.iter().any(fits) {
+                            types.retain(|class| fits(class));
+                        }
+                    }
                 }
                 (types, confidence)
             })
@@ -3455,6 +3488,10 @@ impl<'a> Index<'a> {
             .any(|import| is_stylesheet(&import.spec));
         // Method chains of other languages are followed by the same rules.
         rust_values::start_file();
+        #[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+        flow::start();
+        #[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+        let has_flow = self.has_flow(file);
         if file_type == Some(FileType::Rust) {
             rust::start_file();
         }
@@ -3481,6 +3518,11 @@ impl<'a> Index<'a> {
                     reference.name = name;
                 }
             }
+        }
+        // A call comes before the ones on its result and in its lambda.
+        #[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+        if has_flow {
+            flow::order_calls(&mut references);
         }
         let linked_chains = (file_type == Some(FileType::Rust))
             .then(|| self.linked_rust_chains(file, imports, &references));
@@ -4160,6 +4202,23 @@ impl<'a> Index<'a> {
             {
                 outcome = member;
             }
+            // `injector.getInstance(Row.class).go()`, `rows.get(0).go()`, `rows.forEach(row -> row.go())`
+            #[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+            if has_flow
+                && reference.kind == RefKind::Call
+                && reference.qualifier.is_some()
+                && !matches!(outcome, Outcome::Targets(_, Confidence::Exact))
+            {
+                let before = call_chains.get(&reference.byte).copied();
+                let receiver = self.flow_receiver(file, imports, reference, before);
+                let found = receiver.and_then(|receiver| {
+                    self.flow_targets(reference, &receiver)
+                        .or_else(|| self.flow_extension(&receiver, &outcome))
+                });
+                if let Some(found) = found {
+                    outcome = found;
+                }
+            }
             if jvm::is_dotnet(file_type) {
                 outcome = self.seen_targets(file, outcome);
             }
@@ -4216,6 +4275,11 @@ impl<'a> Index<'a> {
                 {
                     outcome = chosen;
                 }
+            }
+            #[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+            if has_flow && reference.kind == RefKind::Call && reference.byte != facts::NO_BYTE {
+                let before = call_chains.get(&reference.byte).copied();
+                flow::keep_call(reference, before, &outcome);
             }
             if !call_chains.is_empty()
                 && reference.kind == RefKind::Call
@@ -5352,6 +5416,9 @@ impl<'a> Index<'a> {
                 _ => {}
             }
         }
+        // `Row` in a text means the class, not its constructor.
+        let named = candidates.clone();
+        candidates.retain(|symbol| !named.contains(&self.symbols[*symbol as usize].parent));
         // A text that names what is declared here and written there means one thing.
         if let Some(written) = prefer_definitions(self, &candidates) {
             candidates = written;
@@ -5873,11 +5940,13 @@ impl<'a> Index<'a> {
                 let matching: Ids = types
                     .into_iter()
                     .filter(|&candidate| {
-                        let symbol = &self.symbols[candidate as usize];
-                        type_parameter_count(&symbol.signature, &symbol.name)
-                            == usize::from(reference.arity)
+                        self.type_parameter_count(candidate) == usize::from(reference.arity)
                     })
                     .collect();
+                // Without the open count, which the reference states.
+                let confidence = self
+                    .resolve_type_name(file, Some(imports), reference.scope, &name)
+                    .map_or(confidence, |(_, stated)| stated);
                 match matching.as_slice() {
                     [only] => {
                         Outcome::Targets(smallvec::smallvec![(*only, confidence)], confidence)
@@ -7768,6 +7837,7 @@ impl<'a> Index<'a> {
         qualifier: &str,
     ) -> Outcome {
         let name = reference.name.as_str();
+        let qualifier = qualifier.strip_prefix("global::").unwrap_or(qualifier);
         if reference.kind == RefKind::Value
             && cfamily::is_cfamily(self.file_type(file))
             && qualifier.ends_with(|ch: char| ch.is_alphanumeric() || ch == '_')
@@ -8623,11 +8693,11 @@ impl<'a> Index<'a> {
             .surface(declared.file)
             .and_then(|surface| surface.source_identity(SourceIdentityKind::Parameters, index))
             .unwrap_or(&declared.signature);
+        #[cfg(feature = "lang-csharp")]
         if self.file_type(declared.file) == Some(FileType::CSharp) {
-            crate::extract::call_arguments::behind_attributes(header)
-        } else {
-            header
+            return crate::extract::call_arguments::behind_attributes(header);
         }
+        header
     }
 
     /// Whether the parameters of a method take this many arguments, as far as it shows them.

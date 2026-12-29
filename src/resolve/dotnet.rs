@@ -43,7 +43,7 @@ fn generic_result(receiver: &str) -> Option<&str> {
 }
 
 /// `Store` of `static void Save(this a.Store<T> store)`.
-fn extended_type(signature: &str) -> Option<&str> {
+pub(super) fn extended_type(signature: &str) -> Option<&str> {
     let (_, rest) = signature.split_once("(this ")?;
     // `(this Store, int = …)` of a shortened signature has no names.
     rest.split([' ', '<', '?', ',', ')'])
@@ -84,29 +84,48 @@ fn lambda_type<'t>(
     (parameter < count).then(|| types[parameter].split('<').next())?
 }
 
-/// How many type parameters a declaration has: 2 for `class Map<K, V>`.
-fn type_parameters(signature: &str, name: &str) -> usize {
-    let stated = signature
-        .match_indices(name)
-        .find_map(|(at, _)| signature[at + name.len()..].strip_prefix('<'));
-    let Some(list) = stated else { return 0 };
-    let mut depth = 1_usize;
-    let mut count = 1;
-    for ch in list.chars() {
-        match ch {
-            '<' | '[' => depth += 1,
-            '>' | ']' => depth -= 1,
-            ',' if depth == 1 => count += 1,
-            _ => {}
+impl Index<'_> {
+    pub(super) fn type_parameter_count(&self, class: u32) -> usize {
+        let class = &self.symbols[class as usize];
+        super::type_parameter_count(&class.signature, &class.name)
+    }
+
+    /// Whether `Handler<A>` and `Handler<A, B>` both remain for a name.
+    pub(super) fn of_several_counts(&self, types: &[u32]) -> bool {
+        let mut counts = types.iter().map(|&class| self.type_parameter_count(class));
+        let first = counts.next();
+        counts.any(|count| Some(count) != first)
+    }
+
+    /// The only class of C# without type parameters that a file can mean by a name, where `found`
+    /// is none or has some: `Token` beside `Token<T>` of another namespace.
+    pub(super) fn plain_class(
+        &self,
+        file: u32,
+        imports: &Imports,
+        found: u32,
+        name: &str,
+    ) -> Option<u32> {
+        let generic = |class: u32| self.type_parameter_count(class) > 0;
+        if found != NONE && !generic(found) || !self.types_by_name.contains_key(name) {
+            return None;
         }
-        if depth == 0 {
-            break;
+        let spaces = std::iter::once(self.module_of(file)).chain(imports.globs.iter().copied());
+        let mut plain = Ids::new();
+        for &class in spaces
+            .filter_map(|space| self.types.get(&(space, name)))
+            .flatten()
+        {
+            if !generic(class) && !plain.contains(&class) {
+                plain.push(class);
+            }
+        }
+        match plain.as_slice() {
+            &[class] => Some(class),
+            _ => None,
         }
     }
-    count
-}
 
-impl Index<'_> {
     /// The classes that several `partial` declarations of a namespace make up, by each of them.
     /// The C# behind a page of XAML stands for the page.
     pub(super) fn dotnet_partials(&self) -> HashMap<u32, std::sync::Arc<[u32]>> {
@@ -164,12 +183,12 @@ impl Index<'_> {
                 let (names, outer, count) = (
                     around(first).collect::<Vec<_>>(),
                     space(first),
-                    type_parameters(&own.signature, &own.name),
+                    self.type_parameter_count(first),
                 );
                 let same = |part: &u32| {
                     let symbol = &self.symbols[*part as usize];
                     symbol.kind == own.kind
-                        && type_parameters(&symbol.signature, &symbol.name) == count
+                        && self.type_parameter_count(*part) == count
                         && self.dotnet_projects.same(own.file, symbol.file)
                         && around(*part).eq(names.iter().copied())
                         && space(*part) == outer

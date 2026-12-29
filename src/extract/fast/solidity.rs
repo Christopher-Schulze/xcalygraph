@@ -2125,6 +2125,15 @@ fn named_place<'a>(tree: &Tree<'a>, index: usize, parent: usize, places: &mut Pl
         {
             (RefKind::Value, None, NO_ARITY)
         }
+        // `revert(Denied.selector)` names an error or an event.
+        ("member_expression", "object")
+            if text.starts_with(|ch: char| ch.is_ascii_uppercase())
+                && tree
+                    .child(parent, "property")
+                    .is_some_and(|property| tree.text(property) == "selector") =>
+        {
+            (RefKind::Type, None, NO_ARITY)
+        }
         ("member_expression", "property")
             if tree
                 .parent(parent)

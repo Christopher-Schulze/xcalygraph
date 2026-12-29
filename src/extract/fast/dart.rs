@@ -1516,15 +1516,10 @@ impl<'a> Skim<'a> {
             return Ok(());
         }
         if self.at(";") {
-            // `const Row(this.id);` is none of the query.
             if place == Place::Body
-                && !modifiers.constant
                 && let Some(name) = name
             {
-                // With annotations, the comment above them belongs to nothing for the engine.
-                let annotated = self.is(start.whole, "@");
-                let doc = if annotated { start.plain } else { start.whole };
-                self.define(start.plain, doc, name, SymKind::Method, None);
+                self.define_without_body(start, name);
             }
             self.pos += 1;
             return Ok(());
@@ -1541,6 +1536,14 @@ impl<'a> Skim<'a> {
         self.define(start.whole, start.whole, name, kind, Some(body));
         self.returns(start.whole, typed);
         Ok(())
+    }
+
+    /// `Row(this.id);`, `const Row.named();`, `factory Row() = Other;`
+    fn define_without_body(&mut self, start: Start, name: usize) {
+        // With annotations, the comment above them belongs to nothing for the engine.
+        let annotated = self.is(start.whole, "@");
+        let doc = if annotated { start.plain } else { start.whole };
+        self.define(start.plain, doc, name, SymKind::Method, None);
     }
 
     /// The result type that the function at `start` declares.
@@ -1569,10 +1572,12 @@ impl<'a> Skim<'a> {
         }
         self.formal_parameters()?;
         if self.eat("=") {
-            // One that redirects is none of the query.
             self.value_type()?;
             if self.eat(".") {
                 self.constructor_name()?;
+            }
+            if let Some(name) = name {
+                self.define_without_body(start, name);
             }
             return self.expect(";");
         }

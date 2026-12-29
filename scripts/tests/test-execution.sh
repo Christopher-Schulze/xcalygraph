@@ -48,9 +48,10 @@ check_feature_subset() {
   bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile debug
   yielding cargo check --locked "$@" --bin silphscope
 }
-# Each subset is one more reading of the whole crate; every push checks them in CI.
+# Without any language every missing switch shows. Each further subset is one more reading of the
+# whole crate; every push checks them in CI.
+step "no languages" check_feature_subset --no-default-features
 if (( complete )); then
-  step "no languages" check_feature_subset --no-default-features
   for language in bash javascript typescript; do
     step "only ${language}" check_feature_subset --no-default-features --features "lang-${language}"
   done

@@ -233,6 +233,7 @@ while IFS='|' read -r language measurement helper suffixes corpora; do
     cp "${KEPT}/${language}/${corpus}".{calls,methods}.tsv "${work}/"
     [[ ! -f "${KEPT}/${language}/${corpus}.compiled.tsv" ]] || cp "${KEPT}/${language}/${corpus}.compiled.tsv" "${work}/"
     SILPHSCOPE_DUMP_INVENTORY="${inventory}" SILPHSCOPE_DUMP_ROOT="${root}" SILPHSCOPE_DUMP_FILE="${work}/${corpus}.edges.tsv" \
+      SILPHSCOPE_DUMP_BODIES="${work}/${corpus}.bodies.tsv" \
       "${dumper}" resolve::tests::precision_tools::dump_edges --ignored --exact >/dev/null
     python3 -I scripts/benchmarks/score-call-oracle.py "${work}" "${corpus}" "${suffix_list[@]}" > "${work}/score"
     cp "${work}/${corpus}.incorrect.tsv" "${work}/${corpus}.missed.tsv" "${KEPT}/${language}/"
@@ -290,7 +291,8 @@ for key, row in now.items():
         old = before[key]
         # Compare unrounded precision too. Dropping correct claims can leave error counts unchanged.
         lower_exact = right * old[3] < old[2] * wrong
-        lower_inferred = maybe * old[5] < old[4] * astray
+        # A right guess that became exact is no loss.
+        lower_inferred = maybe * old[5] < old[4] * astray and right + maybe < old[2] + old[4]
         if (found * old[0] < old[1] * pairs or wrong > old[3] or astray > old[5]
                 or lower_exact or lower_inferred or (old[2] and not right + wrong)
                 or (old[4] and not maybe + astray)):
