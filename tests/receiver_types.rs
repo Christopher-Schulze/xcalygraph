@@ -918,6 +918,98 @@ fn csharp_classes_differ_by_their_type_parameters() -> TestResult {
     Ok(())
 }
 
+/// Dart: type arguments lead through collections, futures, closures, function types and the
+/// parameters of a class to the method that runs.
+#[test]
+fn dart_type_arguments_lead_to_methods() -> TestResult {
+    let root = support::exclusive_dir("receiver-dart-generics")?;
+    write(
+        &root,
+        &[
+            (
+                "lib/row.dart",
+                "class Row {\n  Row same() => this;\n  void go() {}\n}\nclass Other {\n  Other same() => this;\n  void go() {}\n  Other get body => this;\n  Other load() => this;\n}\nclass Holder<T extends Object> {\n  final T _it;\n  Holder(this._it);\n}\nclass Reply {\n  Page page() => Page();\n  Page get body => Page();\n}\nclass Page {\n  Future<Row> load() async => Row();\n}\nclass Button {\n  final void Function(Row) onTap;\n  final List<Row> items;\n  const Button({required this.onTap, required this.items});\n}\ntypedef Handler<T> = Future<T> Function(Row row, int n);\nextension More on Row {\n  void extra() {}\n}\nclass Coding {\n  const Coding._();\n  Row get row => Row();\n}\nconst coding = Coding._();\nFuture<Reply> send() async => Reply();\nFuture<T> each<T>(Future<T> Function(Row) run) async => run(Row());\nvoid take(Handler<Reply> handler) {}\n",
+            ),
+            (
+                "lib/use.dart",
+                "import 'row.dart';\nclass Task extends Holder<Row> {\n  Task(super.it);\n  void field() { _it.go(); }\n}\nclass Shop {\n  final _all = <Row>{};\n  void literal() { for (final row in _all) { row.go(); } }\n}\nvoid closure() { each((row) async { row.go(); return row; }); }\nFuture<void> waited() async { final reply = await send(); final row = await reply.body.load(); row.go(); }\nFuture<void> grouped() async { final row = await (await send()).page().load(); row.go(); }\nvoid after() { send().then((reply) => reply.body.load()); }\nvoid maps(Map<String, List<Row>> all) { for (final e in all.entries) { e.value.first.go(); } }\nvoid pairs(Map<String, List<Row>> all) { all.forEach((name, rows) => rows.last.go()); }\nvoid named() { Button(items: [], onTap: (row) { row.go(); }); }\nvoid alias() { take((row, n) async { row.go(); return Reply(); }); }\nvoid extended(List<Row> all) { all.first.extra(); }\nvoid global() { coding.row.go(); }\nvoid open(dynamic all) { for (final one in all) { one.go(); } }\n",
+            ),
+        ],
+    )?;
+    let go = "go lib/row.dart:3?";
+    for (caller, method, expected) in [
+        ("Task.field", "go", &[go][..]),
+        ("Shop.literal", "go", &[go]),
+        ("closure", "go", &[go]),
+        ("waited", "go", &[go]),
+        ("grouped", "go", &[go]),
+        ("after", "load", &["load lib/row.dart:20?"]),
+        ("maps", "go", &[go]),
+        ("pairs", "go", &[go]),
+        ("named", "go", &[go]),
+        ("alias", "go", &[go]),
+        ("extended", "extra", &["extra lib/row.dart:29?"]),
+        ("global", "go", &[go]),
+        ("open", "go", &[]),
+    ] {
+        let mut found = targets(&root, caller)?;
+        found.retain(|target| target.starts_with(&format!("{method} ")));
+        found.dedup();
+        assert_eq!(found, expected, "{caller}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Swift: a member without its type behind `return` of an optional result and in `a ? .b : .c`,
+/// and calls in computed properties of an extension, also of a type from another module.
+#[test]
+fn swift_members_follow_results_choices_and_extensions() -> TestResult {
+    let root = support::exclusive_dir("receiver-swift-places")?;
+    write(
+        &root,
+        &[
+            (
+                "Package.swift",
+                "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"P\", targets: [.target(name: \"Kit\"), .target(name: \"App\", dependencies: [\"Kit\"])])\n",
+            ),
+            (
+                "Sources/Kit/Kit.swift",
+                "public struct Info { public var id: Int }\n",
+            ),
+            (
+                "Sources/App/Name.swift",
+                "enum Name { case long(String); case short(Character) }\nenum Other { case long(String); case short(Character) }\nstruct Use {\n  var held: Name\n  func maybe() -> Name? { return .long(\"a\") }\n  func chosen(b: Bool) -> Name? { return b ? .long(\"a\") : nil }\n  func take(_ n: Name, by: Name?) {}\n  func given(b: Int) { take(b == 1 ? .long(\"a\") : .long(\"b\"), by: nil) }\n  func labeled(b: Bool) { take(held, by: b ? .long(\"a\") : nil) }\n  mutating func assigned(b: Bool) { held = b ? .long(\"a\") : held }\n  func number() -> Int? { return .long(\"a\") }\n}\n",
+            ),
+            (
+                "Sources/App/Info.swift",
+                "import Kit\nextension Info {\n  private func spec(_ a: Int) -> Int { a }\n  var one: Int { spec(1) }\n  var two: Int { self.spec(2) }\n}\nstruct Loud {\n  func spec(_ a: Int) -> Int { a }\n}\n",
+            ),
+        ],
+    )?;
+    for (caller, expected) in [
+        ("Use.maybe", &["long Sources/App/Name.swift:1"][..]),
+        ("Use.chosen", &["long Sources/App/Name.swift:1"]),
+        ("Use.given", &["long Sources/App/Name.swift:1?"]),
+        ("Use.labeled", &["long Sources/App/Name.swift:1?"]),
+        ("Use.assigned", &["long Sources/App/Name.swift:1"]),
+        ("Use.number", &[]),
+    ] {
+        let mut found = targets(&root, caller)?;
+        found.retain(|target| target.starts_with("long "));
+        assert_eq!(found, expected, "{caller}");
+    }
+    let output = support::command(BINARY, &root)
+        .args(["show", "Info.spec", "Loud.spec", "-C"])
+        .arg(&root)
+        .output()?;
+    let text = String::from_utf8(output.stdout)?;
+    let callers: Vec<&str> = text.lines().filter(|line| line.starts_with("< ")).collect();
+    assert_eq!(callers, ["< Sources/App/Info.swift:4,5"], "{text}");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 /// Dart: constant constructors, those that hand on to another class, and `const Row.named(1)`.
 #[test]
 fn dart_constructors_of_every_form_are_called() -> TestResult {

@@ -59,7 +59,7 @@ fn closing(text: &str, open: usize) -> Option<usize> {
 
 /// The type at the end of a text: `Map<K, V>` of `public static <K, V> Map<K, V>`; nothing where the
 /// text ends otherwise.
-#[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+#[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
 pub fn last(text: &str) -> Option<&str> {
     let text = text.trim_end();
     let bytes = text.as_bytes();

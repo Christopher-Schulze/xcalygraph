@@ -1,9 +1,10 @@
-//! Values of Java and C# with the arguments of their types: what `rows.get(0)`, the next call of a
+//! Values of Java, C# and Dart with the arguments of their types: what `rows.get(0)`, the next call of a
 //! chain, the parameter of a lambda or `injector.getInstance(Row.class)` gives.
 //!
 //! A value is written as a type whose classes of the project are `#7`, so that it means the same in
 //! every file: `Map<String,#7<#9>>`, `#7[]`. An argument that nobody states is `?`.
 
+use super::dart_flow;
 use super::overloads::{before_name, simple, type_variables};
 use super::{HashMap, Ids, Imports, Index, NONE, Outcome, Target};
 use crate::domain::facts::{self, Binding, Ref, SymKind};
@@ -76,7 +77,7 @@ fn element(value: &str) -> Option<String> {
     }
 }
 
-fn known(value: &str) -> Option<String> {
+pub(super) fn known(value: &str) -> Option<String> {
     (!value.is_empty() && value != "?").then(|| value.to_owned())
 }
 
@@ -114,6 +115,11 @@ fn is_list(head: &str) -> bool {
 
 /// What a member of a type of the platform gives.
 fn platform_member(value: &str, name: &str, call: bool) -> Option<String> {
+    shared_member(value, name, call).or_else(|| dart_flow::member(value, name))
+}
+
+/// The members of Java and C#, most of which Dart has too.
+fn shared_member(value: &str, name: &str, call: bool) -> Option<String> {
     if let Some(of) = value.strip_suffix("[]") {
         return match (name, call) {
             ("clone", true) => Some(value.to_owned()),
@@ -273,7 +279,9 @@ fn platform_lambda(value: &str, name: &str, place: usize) -> Option<String> {
     {
         let both = [*key, *item];
         return match name {
-            "forEach" | "replaceAll" | "compute" | "computeIfPresent" => known(both.get(place)?),
+            "forEach" | "replaceAll" | "compute" | "computeIfPresent" | "map" | "removeWhere" => {
+                known(both.get(place)?)
+            }
             "computeIfAbsent" => known(key),
             "merge" => known(item),
             _ => None,
@@ -281,9 +289,11 @@ fn platform_lambda(value: &str, name: &str, place: usize) -> Option<String> {
     }
     let one = element(value).or_else(|| match arguments.as_slice() {
         [one] if matches!(head, "Optional" | "CompletableFuture" | "Task") => known(one),
+        [one] if head == dart_flow::AWAITED && name == "then" => known(one),
         _ => None,
     })?;
     match name {
+        _ if dart_flow::takes_element(name) => (place == 0).then_some(one),
         "forEach"
         | "forEachOrdered"
         | "filter"
@@ -409,7 +419,7 @@ impl Index<'_> {
     pub(super) fn has_flow(&self, file: u32) -> bool {
         matches!(
             self.file_type(file),
-            Some(FileType::Java | FileType::CSharp)
+            Some(FileType::Java | FileType::CSharp | FileType::Dart)
         )
     }
 
@@ -508,6 +518,9 @@ impl Index<'_> {
         if record.kind.is_callable() && self.file_type(record.file) == Some(FileType::Java) {
             return type_variables(header);
         }
+        if self.file_type(record.file) == Some(FileType::Dart) {
+            return dart_flow::variables(header, &record.name);
+        }
         super::overloads::csharp_variables(header, &record.name)
     }
 
@@ -553,6 +566,18 @@ impl Index<'_> {
             return (parts.len() > 1).then(|| format!("({}){arrays}", parts.join(",")));
         }
         let written = written.strip_prefix("global::").unwrap_or(written);
+        let dart = self.file_type(file) == Some(FileType::Dart);
+        if dart && let Some((result, types)) = dart_flow::function_type(written) {
+            let types: Vec<String> = types
+                .into_iter()
+                .chain([result])
+                .map(|written| {
+                    self.flow_type((file, scope), written, variables, depth + 1)
+                        .unwrap_or_else(|| "?".to_owned())
+                })
+                .collect();
+            return Some(format!("Func<{}>", types.join(",")));
+        }
         let (head, arguments) = parts(written);
         if arguments.is_empty()
             && let Some((_, value)) = variables.iter().find(|(name, _)| *name == head)
@@ -586,12 +611,12 @@ impl Index<'_> {
                     }
                     format!("#{class}")
                 }
+                None if dart && matches!(head, "Future" | "FutureOr") => {
+                    dart_flow::AWAITED.to_owned()
+                }
                 None => simple(head).to_owned(),
             },
         };
-        if arguments.is_empty() {
-            return Some(class + &arrays);
-        }
         let arguments: Vec<String> = arguments
             .into_iter()
             .map(|argument| {
@@ -599,6 +624,24 @@ impl Index<'_> {
                     .unwrap_or_else(|| "?".to_owned())
             })
             .collect();
+        // `typedef Handler<T> = Future<T> Function(Request)` of Dart
+        if dart
+            && let Some(alias) = class_of(&class)
+            && let Some((_, meant)) = self.symbols[alias as usize]
+                .signature
+                .strip_prefix("typedef ")
+                .and_then(|signature| signature.split_once('='))
+        {
+            let record = &self.symbols[alias as usize];
+            let place = (record.file, None);
+            let value = format!("{class}<{}>", arguments.join(","));
+            let variables = self.flow_bound(alias, &value);
+            let meant = meant.trim().trim_end_matches(';');
+            return self.flow_type(place, meant, &variables, depth + 1);
+        }
+        if arguments.is_empty() {
+            return Some(class + &arrays);
+        }
         Some(format!("{class}<{}>{arrays}", arguments.join(",")))
     }
 
@@ -645,9 +688,16 @@ impl Index<'_> {
 
     /// The methods or the field `name` of a value, and the value of the class that has them.
     fn flow_members(&self, value: &str, name: &str) -> Option<(String, Ids)> {
+        let value = dart_flow::awaited(value, name);
         self.flow_above(value).into_iter().find_map(|above| {
             let class = class_of(&above)?;
-            let mut members = self.members_direct(class, name);
+            let file = self.symbols[class as usize].file;
+            // An extension of Dart adds its methods to the class.
+            let mut members = if self.file_type(file) == Some(FileType::Dart) {
+                self.members(class, name)
+            } else {
+                self.members_direct(class, name)
+            };
             members.retain(|&mut member| self.symbols[member as usize].kind.is_callable());
             let field = self.field_types.contains_key(&(class, name));
             (field || !members.is_empty()).then_some((above, members))
@@ -656,6 +706,7 @@ impl Index<'_> {
 
     /// What a field of a value holds.
     fn flow_field(&self, value: &str, name: &str) -> Option<String> {
+        let value = dart_flow::awaited(value, name);
         // `Outer.this` of Java
         if name == "this" {
             return Some(value.to_owned());
@@ -725,8 +776,16 @@ impl Index<'_> {
         if record.kind.is_type() {
             return Some(format!("#{method}"));
         }
+        // The constructor of a class has its name.
+        if record.parent != NONE && self.symbols[record.parent as usize].name == record.name {
+            return Some(format!("#{}", record.parent));
+        }
         let header = self.header(method);
-        let written = last(before_name(header, &record.name).trim_end_matches('.'))?;
+        // `Row get first` of Dart
+        let getter = header.strip_suffix(record.name.as_str());
+        let getter = getter.and_then(|before| before.trim_end().strip_suffix(" get"));
+        let before = before_name(header, &record.name).trim_end_matches('.');
+        let written = last(getter.unwrap_or(before))?;
         if written == "void" {
             return None;
         }
@@ -927,6 +986,13 @@ impl Index<'_> {
             });
             match field {
                 Some(value) => value,
+                None if self.file_type(file) == Some(FileType::Dart)
+                    && let Some(value) = self
+                        .flow_global(place, head.name)
+                        .or_else(|| self.flow_bare(place, head.name)) =>
+                {
+                    value
+                }
                 None => self
                     .flow_type((file, reference.scope), head.name, &Vec::new(), 0)
                     .filter(|_| head.name.starts_with(char::is_uppercase))?,
@@ -936,13 +1002,19 @@ impl Index<'_> {
             value = if step.name == facts::STEP_INDEX {
                 let (head, arguments) = parts(&value);
                 match arguments.as_slice() {
-                    [_, item] if head.ends_with("Dictionary") => known(item)?,
+                    [_, item] if head.ends_with("Dictionary") || head.ends_with("Map") => {
+                        known(item)?
+                    }
                     _ => element(&value)?,
                 }
             } else if step.call {
                 self.flow_call(place, &value, step.name, "")?
             } else {
-                self.flow_field(&value, step.name)?
+                // A getter of Dart is read like a field.
+                self.flow_field(&value, step.name).or_else(|| {
+                    let dart = self.file_type(file) == Some(FileType::Dart);
+                    dart.then(|| self.flow_call(place, &value, step.name, ""))?
+                })?
             };
         }
         Some(value)
@@ -984,8 +1056,57 @@ impl Index<'_> {
         }
         match imports.names.get(name) {
             Some(Target::Symbols(methods)) => self.flow_shared(place, methods, None, ""),
+            // A function of the library or of an imported one.
+            _ if self.file_type(file) == Some(FileType::Dart) => {
+                let (line, byte) = (reference.line, reference.byte);
+                let call = super::receiver_call(name, reference.scope, line, byte);
+                let Outcome::Targets(targets, _) = self.resolve_ref(file, imports, &call) else {
+                    return None;
+                };
+                let functions: Vec<u32> = targets.iter().map(|&(target, _)| target).collect();
+                self.flow_shared(place, &functions, None, "")
+            }
             _ => None,
         }
+    }
+
+    /// What a variable outside of the classes of Dart holds: `const codec = Codec._();`.
+    fn flow_global(&self, place: (u32, &Imports, &Ref), name: &str) -> Option<String> {
+        let (file, imports, reference) = place;
+        let read = Ref {
+            kind: facts::RefKind::Value,
+            name: name.into(),
+            qualifier: None,
+            ..reference.clone()
+        };
+        let Outcome::Targets(targets, _) = self.resolve_ref(file, imports, &read) else {
+            return None;
+        };
+        let [(found, _)] = targets.as_slice() else {
+            return None;
+        };
+        let record = self.symbols.get(*found as usize)?;
+        if !matches!(record.kind, SymKind::Const | SymKind::Var) || record.parent != NONE {
+            return None;
+        }
+        let (declared, value) = match record.signature.split_once('=') {
+            Some((declared, value)) => (declared, value.trim()),
+            None => (record.signature.as_str(), ""),
+        };
+        let declared = declared.trim().strip_suffix(name)?.trim_end();
+        if let Some(written) = last(declared)
+            && !matches!(written, "const" | "final" | "var" | "late")
+        {
+            return self.flow_type((record.file, None), written, &Vec::new(), 0);
+        }
+        let around = Ref {
+            scope: None,
+            line: record.line,
+            byte: facts::NO_BYTE,
+            ..read
+        };
+        let imports = self.file_imports.get(record.file as usize)?;
+        self.flow_path(record.file, imports, &around, value)
     }
 
     /// The result that all methods of a name share.
@@ -1030,6 +1151,7 @@ impl Index<'_> {
         name: &str,
         forms: &str,
     ) -> Option<String> {
+        let value = dart_flow::awaited(value, name);
         if let Some((_, methods)) = self.flow_members(value, name)
             && !methods.is_empty()
         {
@@ -1073,15 +1195,14 @@ impl Index<'_> {
         if let Some(chain) = written.strip_prefix(facts::CHAIN_QUALIFIER_PREFIX) {
             // `s,Get(),Add,#arg0x1`: the second parameter of the lambda that `Add` takes first.
             let (callee, places) = chain.rsplit_once(",#arg")?;
-            let (argument, parameter) = places.split_once('x')?;
+            let (argument, parameter) = places.rsplit_once('x')?;
             let callee = callee.rsplit(',').next()?.trim_end_matches("()");
             let call = FLOW.with_borrow(|flow| {
                 let before = flow.calls.range(..binding.value_byte).rev().take(FAR);
                 let mut named = before.filter(|(_, call)| *call.reference.name == *callee);
                 named.next().map(|(byte, _)| *byte)
             })?;
-            let (argument, parameter) = (argument.parse().ok()?, parameter.parse().ok()?);
-            return self.flow_lambda(place, call, argument, parameter);
+            return self.flow_lambda(place, call, argument, parameter.parse().ok()?);
         }
         let before = Ref {
             line: binding.line,
@@ -1132,7 +1253,7 @@ impl Index<'_> {
         &self,
         around: (u32, &Imports, &Ref),
         byte: u32,
-        argument: usize,
+        argument: &str,
         place: usize,
     ) -> Option<String> {
         let _guard = super::DepthGuard::enter()?;
@@ -1156,7 +1277,10 @@ impl Index<'_> {
         let callables = if record.kind.is_type() {
             // `new Row(cell => cell.go())` runs a constructor.
             let mut made = self.members_direct(target, &record.name);
-            made.retain(|&mut made| self.takes_count(made, call.reference.arity));
+            // Dart has one constructor of a name, whose parameters can be named.
+            if self.file_type(record.file) != Some(FileType::Dart) {
+                made.retain(|&mut made| self.takes_count(made, call.reference.arity));
+            }
             made
         } else {
             Ids::from_slice(&[target])
@@ -1165,10 +1289,28 @@ impl Index<'_> {
         let mut found = callables.iter().filter_map(|&callable| {
             let record = &self.symbols[callable as usize];
             let header = self.header(callable);
-            let list = super::overloads::parameter_list(header, &record.name, false)?;
-            let extension = list.first().is_some_and(|first| first.starts_with("this "));
-            let shift = usize::from(extension && receiver.is_some());
-            let written = super::overloads::written_type(list.get(argument + shift)?, false);
+            let written = if self.file_type(record.file) == Some(FileType::Dart) {
+                let list = dart_flow::parameters(header, &record.name)?;
+                let taken = match argument.strip_prefix('@') {
+                    Some(name) => list.into_iter().find(|it| it.named && it.name == name),
+                    None => {
+                        let mut placed = list.into_iter().filter(|it| !it.named);
+                        placed.nth(argument.parse().ok()?)
+                    }
+                }?;
+                if taken.written.is_empty() {
+                    // `this.onTap` has the type of the field.
+                    let own = format!("#{}", record.parent);
+                    return self.flow_function(&self.flow_field(&own, taken.name)?, place);
+                }
+                taken.written
+            } else {
+                let list = super::overloads::parameter_list(header, &record.name, false)?;
+                let extension = list.first().is_some_and(|first| first.starts_with("this "));
+                let shift = usize::from(extension && receiver.is_some());
+                let argument = argument.parse::<usize>().ok()?;
+                super::overloads::written_type(list.get(argument + shift)?, false)
+            };
             let variables = self.flow_called(around, callable, receiver.as_deref(), forms);
             let home = (
                 record.file,
@@ -1254,7 +1396,12 @@ impl Index<'_> {
     /// The methods of a receiver that a call can mean.
     pub(super) fn flow_targets(&self, reference: &Ref, receiver: &str) -> Option<Outcome> {
         let (_, mut methods) = self.flow_members(receiver, &reference.name)?;
-        methods.retain(|&mut method| self.takes_count(method, reference.arity));
+        // Dart has one method of a name, whose parameters can be named.
+        methods.retain(|&mut method| {
+            let file = self.symbols[method as usize].file;
+            self.file_type(file) == Some(FileType::Dart)
+                || self.takes_count(method, reference.arity)
+        });
         (!methods.is_empty()).then(|| {
             let targets = methods
                 .iter()

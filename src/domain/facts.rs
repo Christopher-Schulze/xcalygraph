@@ -627,7 +627,7 @@ pub const JSDOC_TYPE_PREFIX: &str = "jsdoc:";
 /// `Some` or `Ok`, the parameter N of a closure passed to the call before it, the tuple part N.
 pub const STEP_ITEM: &str = "#item";
 /// Step of a path of C#: a part of a tuple, `#part1` for the second.
-#[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+#[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
 pub const STEP_PART: &str = "#part";
 pub const STEP_INDEX: &str = "#index";
 pub const STEP_INNER: &str = "#some";

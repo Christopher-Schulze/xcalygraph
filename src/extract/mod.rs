@@ -21,7 +21,8 @@ mod c_specifiers;
     feature = "lang-csharp",
     feature = "lang-kotlin",
     feature = "lang-scala",
-    feature = "lang-groovy"
+    feature = "lang-groovy",
+    feature = "lang-dart"
 ))]
 pub mod call_arguments;
 mod cobol;
@@ -243,7 +244,7 @@ mod units;
 ))]
 mod value_reads;
 pub mod word;
-#[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+#[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
 mod written_types;
 #[cfg(feature = "lang-csharp")]
 pub mod xaml;
@@ -259,7 +260,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 361;
+const EXTRACTION_VERSION: u32 = 362;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -805,6 +806,8 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     if record.file_type == Some(FileType::Dart) {
         let text = String::from_utf8_lossy(content);
         dart_values::add(&text, &spans, &mut facts);
+        let texts = call_arguments::Texts::read(&text);
+        written_types::add(&text, &texts, &spans, &mut facts);
         if record.role == Role::Src {
             dart_routes::add(&text, &spans, &mut facts);
         }

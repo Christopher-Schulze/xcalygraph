@@ -39,7 +39,10 @@ impl Index<'_> {
                 made.retain(|&mut class| self.swift_synthesized(class));
                 return super::pick(if made.is_empty() { &types } else { &made }, confidence);
             }
-            return Outcome::Unresolved;
+            // The value of a closure is no result of the function around it.
+            if place != "result" {
+                return Outcome::Unresolved;
+            }
         }
         if name == "init" {
             return Outcome::Unresolved;
@@ -89,6 +92,33 @@ impl Index<'_> {
                 || record.signature.contains(&format!("{name}("))
                 || record.signature.contains(&format!("`{name}`("))
         });
+    }
+
+    /// `name(.short)` in a computed property of `extension Row`, which has no symbol.
+    pub(super) fn swift_extended(&self, file: u32, reference: &Ref) -> Option<Outcome> {
+        if reference.scope.is_some()
+            || !matches!(reference.qualifier.as_deref(), None | Some("self"))
+        {
+            return None;
+        }
+        let (line, byte) = (reference.line, reference.byte);
+        let extended = self.binding(file, None, facts::SWIFT_EXTENSION, line, byte)?;
+        let class = extended.type_name.as_str();
+        let types = self.resolve_type(file, None, None, class);
+        let mut found = types.map_or_else(Ids::new, |(types, _)| {
+            self.swift_type_members(&types, &reference.name)
+        });
+        if found.is_empty() {
+            // The type stands in another module, the extension in this one.
+            let named = self.by_name.get(reference.name.as_str());
+            found.extend(named.into_iter().flatten().copied().filter(|&method| {
+                let home = self.symbols[method as usize].file;
+                self.owner_name(method) == class && self.module_of(home) == self.module_of(file)
+            }));
+        }
+        found.retain(|&mut method| self.symbols[method as usize].kind.is_callable());
+        (!found.is_empty())
+            .then(|| super::pick_members(self, found, Confidence::Exact, reference.arity))
     }
 
     /// `encode(x)` beside `encode` in the same `extension [Row]`, whose type is outside.
@@ -266,8 +296,14 @@ impl Index<'_> {
                     .bindings
                     .iter()
                     .find(|binding| binding.name.is_empty() && binding.scope == Some(local))
-            })?;
-            return self.resolve_type(file, Some(imports), scope, &written.type_name);
+            });
+            if let Some(written) = written {
+                return self.resolve_type(file, Some(imports), scope, &written.type_name);
+            }
+            // `-> Name?` has the members of `Name`.
+            let result = self.swift_result(scope? + self.base[file as usize])?;
+            let types = self.swift_written_types(&result)?;
+            return Some((types, Confidence::Exact));
         }
         let (kind, written) = place.split_once(':')?;
         match kind {

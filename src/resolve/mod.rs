@@ -10,11 +10,13 @@ mod chains;
 mod cobol;
 #[cfg(feature = "lang-cpp")]
 mod cpp_values;
+#[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
+mod dart_flow;
 pub mod derive;
 mod dotnet;
 mod dotnet_projects;
 mod ejs;
-#[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+#[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
 mod flow;
 #[cfg(feature = "lang-fortran")]
 mod fortran;
@@ -28,7 +30,8 @@ mod imports;
     feature = "lang-csharp",
     feature = "lang-kotlin",
     feature = "lang-scala",
-    feature = "lang-groovy"
+    feature = "lang-groovy",
+    feature = "lang-dart"
 ))]
 mod java_receivers;
 mod jinja;
@@ -48,7 +51,8 @@ mod ocaml;
     feature = "lang-csharp",
     feature = "lang-kotlin",
     feature = "lang-scala",
-    feature = "lang-groovy"
+    feature = "lang-groovy",
+    feature = "lang-dart"
 ))]
 mod overloads;
 #[cfg(feature = "lang-pascal")]
@@ -112,7 +116,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 310;
+pub const RESOLVE_VERSION: u32 = 311;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -241,7 +245,7 @@ struct Index<'a> {
     /// What the Lua files say about their tables.
     lua_tables: std::sync::OnceLock<LuaTables<'a>>,
     /// Fields of Java and C# whose type has arguments, as they are written.
-    #[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+    #[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
     written_fields: std::sync::OnceLock<HashMap<(u32, &'a str), &'a str>>,
     by_cics: std::sync::OnceLock<HashMap<String, Ids>>,
     powershell: std::sync::OnceLock<powershell::PowerShell<'a>>,
@@ -1001,7 +1005,7 @@ impl<'a> Index<'a> {
             lua_methods: std::sync::OnceLock::new(),
             lua_members: std::sync::OnceLock::new(),
             lua_tables: std::sync::OnceLock::new(),
-            #[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+            #[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
             written_fields: std::sync::OnceLock::new(),
             by_cics: std::sync::OnceLock::new(),
             powershell: std::sync::OnceLock::new(),
@@ -3488,9 +3492,9 @@ impl<'a> Index<'a> {
             .any(|import| is_stylesheet(&import.spec));
         // Method chains of other languages are followed by the same rules.
         rust_values::start_file();
-        #[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+        #[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
         flow::start();
-        #[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+        #[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
         let has_flow = self.has_flow(file);
         if file_type == Some(FileType::Rust) {
             rust::start_file();
@@ -3520,7 +3524,7 @@ impl<'a> Index<'a> {
             }
         }
         // A call comes before the ones on its result and in its lambda.
-        #[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+        #[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
         if has_flow {
             flow::order_calls(&mut references);
         }
@@ -4048,6 +4052,13 @@ impl<'a> Index<'a> {
                 outcome = sibling;
             }
             if file_type == Some(FileType::Swift)
+                && reference.kind == RefKind::Call
+                && !matches!(outcome, Outcome::Targets(_, Confidence::Exact))
+                && let Some(found) = self.swift_extended(file, reference)
+            {
+                outcome = found;
+            }
+            if file_type == Some(FileType::Swift)
                 && let Outcome::Targets(targets, _) = &mut outcome
             {
                 if reference.qualifier.is_none() {
@@ -4203,7 +4214,7 @@ impl<'a> Index<'a> {
                 outcome = member;
             }
             // `injector.getInstance(Row.class).go()`, `rows.get(0).go()`, `rows.forEach(row -> row.go())`
-            #[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+            #[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
             if has_flow
                 && reference.kind == RefKind::Call
                 && reference.qualifier.is_some()
@@ -4276,7 +4287,7 @@ impl<'a> Index<'a> {
                     outcome = chosen;
                 }
             }
-            #[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+            #[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
             if has_flow && reference.kind == RefKind::Call && reference.byte != facts::NO_BYTE {
                 let before = call_chains.get(&reference.byte).copied();
                 flow::keep_call(reference, before, &outcome);
@@ -9486,6 +9497,12 @@ impl<'a> Index<'a> {
             {
                 let path = path.trim_end_matches('.');
                 return self.dotnet_element(file, imports, scope, binding, path);
+            }
+            // `for (final row in rows)` of Dart is followed by `flow.rs`.
+            if expression.ends_with(facts::STEP_ITEM)
+                && self.file_type(file) == Some(FileType::Dart)
+            {
+                return None;
             }
             // Objective-C `__typeof__(self) weakSelf`: the binding takes the type of the
             // expression, resolved through the same receiver chain as a member access.

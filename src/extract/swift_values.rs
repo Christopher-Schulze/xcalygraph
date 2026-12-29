@@ -1178,7 +1178,7 @@ impl<'t> Words<'t> {
 
     /// `type:Row`, `of:self.name`, `argument:show#label` or `result`.
     fn place(&self, dot: usize, open: &[Open]) -> String {
-        let before = dot - 1;
+        let before = self.choice(dot - 1).unwrap_or(dot - 1);
         let last = open.last();
         if matches!(self.at(before), "[" | ",")
             && let Some(item) = last.and_then(|open| open.item.as_ref())
@@ -1236,6 +1236,43 @@ impl<'t> Words<'t> {
             return format!("of:{subject}");
         }
         String::new()
+    }
+
+    /// What stands in front of `wide ? .long : .short` where one of its marks is at `mark`: the
+    /// `return`, `=`, bracket, comma or label.
+    fn choice(&self, mark: usize) -> Option<usize> {
+        let asks = |at: usize| self.at(at) == "?" && at > 0 && !self.joined(at - 1);
+        let labels = |at: usize| {
+            self.at(at) == ":"
+                && at > 1
+                && self.is_word(at - 1)
+                && matches!(self.at(at - 2), "(" | "," | "[")
+        };
+        let nothing = asks(mark) && self.at(mark - 1) == "?";
+        if nothing || !asks(mark) && (self.at(mark) != ":" || labels(mark)) {
+            return None;
+        }
+        let mut asked = asks(mark);
+        let mut at = mark;
+        while at > 0 {
+            at -= 1;
+            let compares = |at: usize| {
+                self.at(at + 1) == "=" && self.joined(at)
+                    || at > 0
+                        && matches!(self.at(at - 1), "=" | "!" | "<" | ">")
+                        && self.joined(at - 1)
+            };
+            match self.at(at) {
+                ")" | "]" | "}" => at = self.before(at)?,
+                "=" if compares(at) => {}
+                "return" | "=" | "{" | "in" | "(" | "[" | "," => return asked.then_some(at),
+                ":" if labels(at) => return asked.then_some(at),
+                "?" => asked |= asks(at),
+                "case" | "default" | ";" => return None,
+                _ => {}
+            }
+        }
+        None
     }
 
     /// The place that tells the type of the elements of the list literal at `open`; nothing for

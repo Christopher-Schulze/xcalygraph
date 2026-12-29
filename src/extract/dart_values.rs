@@ -76,8 +76,10 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
             "final" | "var" if words.is_word(at + 1) && words.at(at + 2) == "in" => {
                 if let Some((path, end)) = words.path(at + 3)
                     && words.at(end) == ")"
-                    && let Some(element) = element_of(&path, &elements)
                 {
+                    // The declaration that the place sees tells, no other `rows` of the file.
+                    let (prefix, item) = (facts::TYPEOF_PREFIX, facts::STEP_ITEM);
+                    let element = format!("{prefix}{path}.{item}");
                     bindings.push(words.binding(&scopes, at + 1, element, false, None));
                 }
             }
@@ -87,6 +89,7 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
             _ => {}
         }
     }
+    words.lambdas(&scopes, &mut bindings);
     words.fields(&scopes, facts);
     words.indexed(&scopes, facts);
     for binding in bindings {
@@ -224,10 +227,19 @@ impl<'t> Words<'t> {
         }
         let mut path = String::new();
         loop {
-            if !self.is_word(index) {
+            // `(await store.load()).first`
+            if path.is_empty() && self.at(index) == "(" {
+                let (inner, end) = self.path(index + 1)?;
+                if self.at(end) != ")" {
+                    return None;
+                }
+                path.push_str(&inner);
+                index = end;
+            } else if !self.is_word(index) {
                 return None;
+            } else {
+                path.push_str(self.at(index));
             }
-            path.push_str(self.at(index));
             index += 1;
             if self.at(index) == "<"
                 && let Some(end) = self.behind_types(index)
@@ -258,6 +270,9 @@ impl<'t> Words<'t> {
         start: usize,
         elements: &FastMap<&str, Option<String>>,
     ) -> Option<(String, bool)> {
+        if let Some(written) = self.literal(start) {
+            return Some((written, true));
+        }
         // `(await store.load()).first`
         let (path, end) = self.path(start)?;
         if self.at(end) == "as" {
@@ -266,7 +281,9 @@ impl<'t> Words<'t> {
         }
         // `Row()..open()` is the row.
         let cascade = self.at(end) == "." && self.at(end + 1) == ".";
-        if !matches!(self.at(end), ";" | "," | ")") && !cascade || !path.contains(['.', '(']) {
+        if !matches!(self.at(end), ";" | "," | ")") && !cascade
+            || matches!(path.as_str(), "null" | "true" | "false" | "this")
+        {
             return None;
         }
         let made = path.strip_suffix("()").filter(|name| {
@@ -303,6 +320,26 @@ impl<'t> Words<'t> {
             return Some((path, false));
         }
         Some((format!("{}{path}", facts::TYPEOF_PREFIX), false))
+    }
+
+    /// `List<Row>` of `<Row>[]`, `Set<Row>` of `<Row>{}`, `Map<int, Row>` of `<int, Row>{}`.
+    fn literal(&self, start: usize) -> Option<String> {
+        let start = start + usize::from(self.at(start) == "const");
+        if self.at(start) != "<" {
+            return None;
+        }
+        let end = self.behind_types(start)?;
+        let single = self.single(start, end).is_some();
+        let kind = match self.at(end) {
+            "[" => "List",
+            "{" if single => "Set",
+            "{" => "Map",
+            _ => return None,
+        };
+        let (first, last) = (self.tokens.get(start)?, self.tokens.get(end - 1)?);
+        let written = &self.text[first.start as usize..last.end as usize];
+        let prefix = facts::FULL_TYPE_PREFIX;
+        Some(format!("{prefix}{kind}{}", facts::normalize_space(written)))
     }
 
     /// `rows[0].sell()`, `stores[id]!.sell()`: the receiver states the type of an element, written
@@ -468,6 +505,140 @@ impl<'t> Words<'t> {
         named.then(|| self.binding(scopes, open + 2, element, false, Some(body)))
     }
 
+    /// The parameters without a type of a closure that a call takes, bound to their place in the
+    /// call: `each((row) => row.open())`, `load(onDone: (row) { row.open(); })`.
+    fn lambdas(&self, scopes: &Scopes<'_>, bindings: &mut Vec<Binding>) {
+        /// A bracket in work.
+        struct Open<'t> {
+            callee: &'t str,
+            argument: usize,
+            name: &'t str,
+        }
+        let mut open: Vec<Open<'t>> = Vec::new();
+        for at in 0..self.tokens.len() {
+            match self.at(at) {
+                "(" => {
+                    let before = at.checked_sub(1).map_or("", |at| self.at(at));
+                    if matches!(before, "(" | "," | ":")
+                        && let Some(call) = open.last().filter(|call| !call.callee.is_empty())
+                        && let Some(end) = self.behind(at)
+                        && let Some(body) = self.closure_body(end)
+                    {
+                        let argument = if call.name.is_empty() {
+                            call.argument.to_string()
+                        } else {
+                            format!("@{}", call.name)
+                        };
+                        for (place, name) in self.untyped(at, end) {
+                            let type_name = format!(
+                                "{}{},{}{argument}x{place}",
+                                facts::CHAIN_QUALIFIER_PREFIX,
+                                call.callee,
+                                facts::STEP_CLOSURE_PARAMETER,
+                            );
+                            let start = self.tokens[name].start;
+                            if bindings.iter().all(|known| known.value_byte != start) {
+                                let body = Some(body.clone());
+                                bindings.push(self.binding(scopes, name, type_name, false, body));
+                            }
+                        }
+                    }
+                    open.push(Open {
+                        callee: self.callee(at),
+                        argument: 0,
+                        name: "",
+                    });
+                }
+                "[" | "{" => open.push(Open {
+                    callee: "",
+                    argument: 0,
+                    name: "",
+                }),
+                ")" | "]" | "}" => {
+                    open.pop();
+                }
+                "," => {
+                    if let Some(call) = open.last_mut() {
+                        call.argument += usize::from(call.name.is_empty());
+                        call.name = "";
+                    }
+                }
+                ":" if at > 1 && self.is_word(at - 1) && matches!(self.at(at - 2), "(" | ",") => {
+                    if let Some(call) = open.last_mut() {
+                        call.name = self.at(at - 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The name of the call that opens at `open`: `each` of `rows.each<int>(`.
+    fn callee(&self, open: usize) -> &'t str {
+        let mut name = open;
+        if name > 0 && self.at(name - 1) == ">" {
+            let start = (name.saturating_sub(64)..name - 1)
+                .rev()
+                .find(|&at| self.at(at) == "<" && self.behind_types(at) == Some(name));
+            name = start.unwrap_or(0);
+        }
+        let Some(name) = name.checked_sub(1).filter(|&name| self.is_word(name)) else {
+            return "";
+        };
+        match self.at(name) {
+            "if" | "for" | "while" | "switch" | "catch" | "assert" | "return" | "await" => "",
+            name => name,
+        }
+    }
+
+    /// The bytes of the body of a closure whose parameters end in front of `end`.
+    fn closure_body(&self, end: usize) -> Option<std::ops::Range<u32>> {
+        let mut at = end;
+        if matches!(self.at(at), "async" | "sync") {
+            at += 1 + usize::from(self.at(at + 1) == "*");
+        }
+        let start = self.tokens.get(at)?.start;
+        if self.at(at) == "{" {
+            let end = self.behind(at)?;
+            return Some(start..self.tokens[end - 1].end);
+        }
+        if self.at(at) != "=" || self.at(at + 1) != ">" || !self.joined(at) {
+            return None;
+        }
+        let mut at = at + 2;
+        while at < self.tokens.len() {
+            match self.at(at) {
+                "(" | "[" | "{" => at = self.behind(at)?,
+                ")" | "]" | "}" | "," | ";" => return Some(start..self.tokens[at].start),
+                _ => at += 1,
+            }
+        }
+        None
+    }
+
+    /// The parameters without a type between the brackets at `open` and in front of `end`, with
+    /// their places.
+    fn untyped(&self, open: usize, end: usize) -> Vec<(usize, usize)> {
+        let mut found = Vec::new();
+        let (mut place, mut at) = (0, open + 1);
+        while at + 1 < end {
+            let start = at;
+            while at + 1 < end && self.at(at) != "," {
+                at = match self.at(at) {
+                    "(" | "[" | "{" => self.behind(at).unwrap_or(end),
+                    "<" => self.behind_types(at).unwrap_or(at + 1),
+                    _ => at + 1,
+                };
+            }
+            if at == start + 1 && self.is_word(start) && self.at(start) != "_" {
+                found.push((place, start));
+            }
+            place += 1;
+            at += 1;
+        }
+        found
+    }
+
     /// `final Store store;`, `List<Row> rows = [];`, `final store = Store();` of a class.
     fn fields(&self, scopes: &Scopes<'_>, facts: &mut Facts) {
         for at in 1..self.tokens.len() {
@@ -498,10 +669,20 @@ impl<'t> Words<'t> {
                     .and_then(|(path, _)| Some(path.strip_suffix("()")?.to_owned()))
                     .filter(|name| {
                         !name.contains(['.', '(']) && name.starts_with(char::is_uppercase)
-                    });
+                    })
+                    .or_else(|| self.literal(from + 2));
                 let Some(made) = made else { continue };
                 (from, made)
             } else {
+                if let Some((written, name)) = self.function_field(from) {
+                    push_field(
+                        facts,
+                        owner,
+                        self.at(name),
+                        format!("{}{written}", facts::FULL_TYPE_PREFIX),
+                    );
+                    continue;
+                }
                 let Some((written, name)) = self.written_type(from) else {
                     continue;
                 };
@@ -513,24 +694,31 @@ impl<'t> Words<'t> {
             if matches!(self.at(from), "return" | "import" | "part" | "export") {
                 continue;
             }
-            let group = match facts.fields.iter_mut().find(|group| group.owner == owner) {
-                Some(group) => group,
-                None => {
-                    facts.fields.push(Fields {
-                        owner,
-                        names: Vec::new(),
-                        types: Vec::new(),
-                    });
-                    let last = facts.fields.len() - 1;
-                    &mut facts.fields[last]
-                }
-            };
-            let name = self.at(name);
-            if !group.names.iter().any(|known| known.text() == Some(name)) {
-                group.names.push(FieldName::Text(name.to_owned()));
-                group.types.push(written);
-            }
+            push_field(facts, owner, self.at(name), written);
         }
+    }
+
+    /// `void Function(Row row)` of a field `final void Function(Row row)? onTap;` and its name.
+    fn function_field(&self, start: usize) -> Option<(String, usize)> {
+        let mut end = start;
+        if self.at(end) != "Function" {
+            end = self.written_type(start)?.1;
+        }
+        if self.at(end) != "Function" {
+            return None;
+        }
+        while self.at(end) == "Function" {
+            end += 1;
+            if self.at(end) == "<" {
+                end = self.behind_types(end)?;
+            }
+            end = self.behind(end)?;
+            end += usize::from(self.at(end) == "?");
+        }
+        let (first, last) = (self.tokens.get(start)?, self.tokens.get(end - 1)?);
+        let ends = self.is_word(end) && matches!(self.at(end + 1), "=" | ";" | ",");
+        let written = &self.text[first.start as usize..last.end as usize];
+        ends.then(|| (facts::normalize_space(written), end))
     }
 
     /// `const Row.named(1)` and `new Row<int>.named(1)` run the constructor `named`, like the same
@@ -654,6 +842,26 @@ impl<'t> Words<'t> {
 }
 
 /// The element of the collection that a path ends with.
+/// Adds a field that the class does not have yet.
+fn push_field(facts: &mut Facts, owner: u32, name: &str, written: String) {
+    let group = match facts.fields.iter().position(|group| group.owner == owner) {
+        Some(place) => &mut facts.fields[place],
+        None => {
+            facts.fields.push(Fields {
+                owner,
+                names: Vec::new(),
+                types: Vec::new(),
+            });
+            let last = facts.fields.len() - 1;
+            &mut facts.fields[last]
+        }
+    };
+    if !group.names.iter().any(|known| known.text() == Some(name)) {
+        group.names.push(FieldName::Text(name.to_owned()));
+        group.types.push(written);
+    }
+}
+
 fn element_of(path: &str, elements: &FastMap<&str, Option<String>>) -> Option<String> {
     let name = path.rsplit('.').next()?.trim_end_matches("()");
     elements.get(name).cloned().flatten()
@@ -711,10 +919,16 @@ mod tests {
             ("final a = b.c;", &["a typeof:b.c"]),
             ("final a = b.c as Row;", &["a Row"]),
             ("final a = b.c + 1;", &[]),
-            ("List<Row> rows; for (final a in x.rows) {}", &["a Row"]),
+            (
+                "List<Row> rows; for (final a in x.rows) {}",
+                &["a typeof:x.rows.#item"],
+            ),
             ("List<Row> rows; final a = rows.first;", &["a Row"]),
             ("Set<Row> get rows => b; rows.map((a) => a.b);", &["a Row"]),
-            ("Map<String, Row> rows; for (final a in rows) {}", &[]),
+            (
+                "Map<String, Row> rows; for (final a in rows) {}",
+                &["a typeof:rows.#item"],
+            ),
         ] {
             assert_eq!(read(code).0, expected, "{code}");
         }
