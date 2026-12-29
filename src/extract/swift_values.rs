@@ -3,12 +3,12 @@
 //! (`self = .long(name)`, `show(.short)`), recorded with the place that tells the type.
 
 use super::constant_reads::Scopes;
-use super::engine::{Spans, type_name};
+use super::engine::{self, Spans, without_type_arguments};
 use super::fast::lexer::{Lexer, Tok, Token};
 use super::token_text::TokenText;
 use crate::domain::facts::{
     self, Binding, Facts, FieldName, Fields, NO_ARITY, Ref, RefKind, SourceIdentity,
-    SourceIdentityKind,
+    SourceIdentityKind, SymKind,
 };
 use crate::domain::hash::{FastMap, FastSet};
 
@@ -64,6 +64,90 @@ struct Open {
     extends: Option<Binding>,
 }
 
+/// A block of code or, up to the end of its body, the statement that has it.
+struct Block<'t> {
+    /// Changes with every `case` of a `switch`, whose values end there.
+    id: u32,
+    /// `{` for a block, `case` for the body of a `switch`, else the word of the statement.
+    word: &'t str,
+    /// How many brackets are open around it.
+    depth: usize,
+    /// What the block behind the statement holds.
+    values: Vec<&'t str>,
+}
+
+/// The local values that code can see while it is read from front to back.
+#[derive(Default)]
+struct Locals<'t> {
+    blocks: Vec<Block<'t>>,
+    /// For each name the block, its id and the token from which on the value has it.
+    known: FastMap<&'t str, Vec<(usize, u32, usize)>>,
+    last: u32,
+}
+
+impl<'t> Locals<'t> {
+    fn open(&mut self, word: &'t str, depth: usize) {
+        self.last += 1;
+        self.blocks.push(Block {
+            id: self.last,
+            word,
+            depth,
+            values: Vec::new(),
+        });
+    }
+
+    /// Whether the innermost block is a statement that still waits for its body.
+    fn waits(&self, words: &[&str], depth: usize) -> bool {
+        self.blocks
+            .last()
+            .is_some_and(|block| block.depth == depth && words.contains(&block.word))
+    }
+
+    /// Ends the values of the innermost block, which goes on as `word`.
+    fn renew(&mut self, word: &'t str) {
+        self.last += 1;
+        if let Some(block) = self.blocks.last_mut() {
+            block.id = self.last;
+            block.word = word;
+        }
+    }
+
+    fn hold(&mut self, name: &'t str, from: usize) {
+        if let Some(block) = self.blocks.last() {
+            let place = (self.blocks.len() - 1, block.id, from);
+            self.known.entry(name).or_default().push(place);
+        }
+    }
+
+    fn holds(&mut self, name: &str, at: usize) -> bool {
+        let blocks = &self.blocks;
+        let open = |&(block, id, _): &(usize, u32, usize)| {
+            blocks.get(block).is_some_and(|block| block.id == id)
+        };
+        let Some(places) = self.known.get_mut(name) else {
+            return false;
+        };
+        while places.last().is_some_and(|place| !open(place)) {
+            places.pop();
+        }
+        // The value of `let row = row(1)` does not see the new name.
+        places
+            .iter()
+            .rev()
+            .find(|&&(_, _, from)| from <= at)
+            .is_some_and(open)
+    }
+}
+
+/// The name of a written type; `Row.Cell` for `Row<Int>.Cell`.
+fn type_name(text: &str) -> String {
+    if text.contains(">.") {
+        engine::type_name(&without_type_arguments(text))
+    } else {
+        engine::type_name(text)
+    }
+}
+
 pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     let tokens: Vec<Token> = Lexer::new_sw(source.as_bytes())
         .filter(|token| !matches!(token.kind, Tok::LineComment | Tok::BlockComment))
@@ -81,6 +165,25 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     for reference in &mut facts.refs {
         if reference.name.starts_with('`') {
             reference.name = reference.name.trim_matches('`').into();
+        }
+        // `Row<Int>.make()` and `Row<Int>.Cell()` name the member of `Row`.
+        if let Some(qualifier) = &reference.qualifier
+            && qualifier.starts_with(char::is_uppercase)
+            && qualifier.contains('<')
+        {
+            let plain = without_type_arguments(qualifier);
+            if plain
+                .chars()
+                .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '.' | '(' | ')'))
+            {
+                reference.qualifier = Some(plain.into());
+            }
+        }
+    }
+    let identities = facts.source_identities.as_deref_mut();
+    for known in identities.into_iter().flatten() {
+        if known.identity.starts_with('`') {
+            known.identity = known.identity.replacen('`', "", 2);
         }
     }
     // `Cell` of the written type `Row.Cell` says whose it is.
@@ -103,6 +206,10 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     let mut subject = None;
     let mut extends = None;
     let mut constraints = None;
+    // How many brackets are open around the `func` or `init` whose body did not begin yet, and
+    // the written result of each one that names a nested type.
+    let mut function = None;
+    let mut results: FastMap<u32, Option<String>> = FastMap::default();
     for at in 0..words.tokens.len() {
         match words.at(at) {
             "(" | "[" => open.push(Open {
@@ -117,6 +224,7 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
             }),
             // `if a.load() {` opens a body, `rows.map() {` a closure.
             "{" => {
+                function = function.filter(|&around| around != open.len());
                 if let Some((from, element)) = words.closure_element(at, &elements) {
                     let body = words.closure(at);
                     match from {
@@ -167,20 +275,52 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
                 if let Some((type_name, declared)) = made.or_else(|| words.value(at + 3, &elements))
                 {
                     bindings.push(words.binding(&scopes, at + 1, type_name, declared, None));
+                } else if words.at(at + 3) == "{"
+                    && words.behind(at + 3).is_some_and(|end| words.at(end) != "(")
+                    && scopes
+                        .at(words.tokens[at].start as usize)
+                        .is_some_and(|owner| facts.symbols[owner as usize].kind().is_type())
+                {
+                    // `let format = { (row: Row) in .. }` of a type is called like a method.
+                    let held = facts::CLOSURE_TYPES.to_owned();
+                    bindings.push(words.binding(&scopes, at + 1, held, true, None));
+                } else {
+                    bindings.extend(words.condition_value(at, &scopes));
                 }
             }
             "for" => {
-                let name = at
-                    + 1
-                    + usize::from(words.at(at + 1) == "try")
-                    + usize::from(words.at(at + 1) == "await");
+                let mut name = at + 1;
+                while matches!(words.at(name), "try" | "await" | "var") {
+                    name += 1;
+                }
                 if words.is_word(name)
                     && words.at(name + 1) == "in"
                     && let Some((path, end)) = words.path(name + 2)
                     && words.at(end) == "{"
-                    && let Some(element) = element_of(&path, &elements)
                 {
-                    bindings.push(words.binding(&scopes, name, element, false, None));
+                    let last = path.rsplit('.').next().unwrap_or(&path);
+                    if let Some(element) = element_of(&path, &elements) {
+                        bindings.push(words.binding(&scopes, name, element, false, None));
+                    } else if !elements.contains_key(last.trim_end_matches("()")) {
+                        // `for row in store.rows().reversed()`
+                        let first = format!("{}{path}.first", facts::TYPEOF_PREFIX);
+                        let body = Some(words.closure(end));
+                        bindings.push(words.binding(&scopes, name, first, false, body));
+                    }
+                }
+            }
+            "func" | "init" | "subscript" if at == 0 || words.at(at - 1) != "." => {
+                function = Some(open.len());
+            }
+            "-" if function == Some(open.len()) && words.at(at + 1) == ">" => {
+                // The readers name every part of `-> Row.Cell` alone.
+                if let Some(owner) = scopes.at(words.tokens[at].start as usize) {
+                    results.entry(owner).or_insert_with(|| {
+                        words
+                            .written_type(at + 2)
+                            .filter(|written| written.contains('.'))
+                            .map(type_name)
+                    });
                 }
             }
             // `_ body: (Int, Token) -> Void`
@@ -203,6 +343,21 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
                 }
             }
             "where" if extends.is_some() => constraints = Some(at),
+            "where" if function == Some(open.len()) => {
+                let end = words.clause_end(at + 1);
+                members.extend(words.equal_types(at..end, &scopes));
+                // A cut signature lost the constraints; `surface_hash` covers declared bindings.
+                let cut = scopes
+                    .at(words.tokens[at].start as usize)
+                    .is_some_and(|owner| facts.symbols[owner as usize].signature.ends_with('…'));
+                if cut {
+                    let clause = words.constraints(at..end);
+                    bindings.extend(clause.map(|(name, written)| Binding {
+                        name: format!("{}{}", facts::SWIFT_WHERE, words.at(name)).into(),
+                        ..words.binding(&scopes, name, written, true, None)
+                    }));
+                }
+            }
             "associatedtype" if words.is_word(at + 1) => {
                 let written = (words.at(at + 2) == ":").then(|| words.bounds(at + 3));
                 bindings.push(Binding {
@@ -231,7 +386,23 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
         }
     }
     bindings.extend(open.into_iter().filter_map(|open| open.extends));
+    bindings.extend(words.held_calls(&scopes, facts));
     words.properties(&scopes, facts);
+    facts.bindings.retain_mut(|binding| {
+        let result = binding.name.is_empty().then_some(binding.scope).flatten();
+        let Some(owner) = result else {
+            return true;
+        };
+        let Some(Some(written)) = results.get_mut(&owner) else {
+            return true;
+        };
+        // One binding keeps the whole path.
+        let first = !written.is_empty();
+        if first {
+            binding.type_name = std::mem::take(written).into();
+        }
+        first
+    });
     let place = |binding: &Binding| {
         (
             binding.name,
@@ -284,6 +455,226 @@ impl<'t> Words<'t> {
     /// Index of the bracket that `close` closes.
     fn before(&self, close: usize) -> Option<usize> {
         self.partner(close).filter(|&open| open < close)
+    }
+
+    /// Index of the `<` that the `>` at `close` closes.
+    fn before_types(&self, close: usize) -> Option<usize> {
+        (close.saturating_sub(64)..close)
+            .rev()
+            .find(|&start| self.at(start) == "<" && self.behind_types(start) == Some(close + 1))
+    }
+
+    /// Calls of a local value: `let format = maker(); format(1)` runs what the value holds, never
+    /// the function `format`. Each is bound over its own place, so the value keeps its type.
+    fn held_calls(&self, scopes: &Scopes<'_>, facts: &Facts) -> Vec<Binding> {
+        const BODIES: &[&str] = &["if", "while", "for", "switch", "catch", "else"];
+        let mut calls = Vec::new();
+        let mut locals = Locals::default();
+        let mut depth = 0_usize;
+        for at in 0..self.tokens.len() {
+            let word = self.at(at);
+            let before = at.checked_sub(1).map_or("", |before| self.at(before));
+            match word {
+                "(" | "[" => depth += 1,
+                ")" | "]" => depth = depth.saturating_sub(1),
+                "{" if locals.waits(BODIES, depth) => {
+                    let choice = locals.waits(&["switch"], depth);
+                    // `for row in rows {` binds `row` in its body.
+                    let values = if locals.waits(&["for"], depth) {
+                        locals
+                            .blocks
+                            .last_mut()
+                            .map(|block| std::mem::take(&mut block.values))
+                    } else {
+                        None
+                    };
+                    locals.open(if choice { "case" } else { "{" }, depth);
+                    for name in values.into_iter().flatten() {
+                        locals.hold(name, at);
+                    }
+                }
+                "{" => {
+                    locals.open("{", depth);
+                    let (names, end) = self.closure_names(at);
+                    if self.at(end) == "in" {
+                        for name in names {
+                            locals.hold(self.at(name), end);
+                        }
+                    }
+                }
+                "}" => {
+                    while let Some(block) = locals.blocks.pop() {
+                        if matches!(block.word, "{" | "case") {
+                            break;
+                        }
+                    }
+                    if locals.waits(BODIES, depth)
+                        && let Some(statement) = locals.blocks.pop()
+                        && statement.word == "else"
+                    {
+                        // `guard let row = load() else { .. }` binds `row` behind it.
+                        for name in statement.values {
+                            locals.hold(name, at);
+                        }
+                    }
+                }
+                "else" if locals.waits(&["guard"], depth) => locals.renew("else"),
+                "case" | "default" if before != "." && locals.waits(&["case"], depth) => {
+                    locals.renew("case");
+                }
+                "if" | "guard" | "while" | "for" | "switch" | "catch"
+                    if !matches!(before, "." | "#") && self.at(at + 1) != ":" =>
+                {
+                    // `repeat { .. } while more` has no body behind it.
+                    if word != "while" || before != "}" || self.ends_line(at - 1) {
+                        locals.open(word, depth);
+                    }
+                    let mut name = at + 1;
+                    while matches!(self.at(name), "try" | "await" | "var") {
+                        name += 1;
+                    }
+                    if word == "for"
+                        && self.at(name + 1) == "in"
+                        && let Some(block) = locals.blocks.last_mut()
+                    {
+                        block.values.push(self.at(name));
+                    }
+                }
+                "let" | "var" if before != "." && self.is_word(at + 1) => {
+                    let name = self.at(at + 1).trim_matches('`');
+                    let local = scopes
+                        .at(self.tokens[at].start as usize)
+                        .is_some_and(|owner| {
+                            let owner = &facts.symbols[owner as usize];
+                            // A constant of a type is the scope of its own declaration.
+                            !owner.kind().is_type()
+                                && !(matches!(owner.kind(), SymKind::Const | SymKind::Var)
+                                    && *owner.name == *name)
+                        });
+                    if local {
+                        let condition = locals.waits(&["if", "guard", "while", "catch"], depth);
+                        locals.hold(name, self.value_end(at + 2, condition));
+                        if let Some(block) = locals.blocks.last_mut()
+                            && block.word == "guard"
+                        {
+                            block.values.push(name);
+                        }
+                    }
+                }
+                _ if self.is_word(at)
+                    && self.at(at + 1) == "("
+                    && self.joined(at)
+                    && !matches!(before, "." | "@" | "#" | "func")
+                    && locals.holds(word.trim_matches('`'), at) =>
+                {
+                    let token = self.tokens[at];
+                    let place = Some(token.start..token.end);
+                    let held = facts::CLOSURE_TYPES.to_owned();
+                    calls.push(self.binding(scopes, at, held, true, place));
+                }
+                _ => {}
+            }
+        }
+        calls
+    }
+
+    /// Index behind the value of a declaration, from the token behind its name on. In a condition
+    /// a `{` opens the body.
+    fn value_end(&self, start: usize, condition: bool) -> usize {
+        let operator = |index: usize| {
+            matches!(
+                self.at(index),
+                "." | "?" | ":" | "+" | "-" | "*" | "/" | "&" | "|" | "=" | "<" | ">" | "as" | "is"
+            )
+        };
+        let mut end = start;
+        loop {
+            match self.at(end) {
+                "" | "," | ";" | "}" | ")" | "]" | "let" | "var" => return end,
+                "{" | "else" if condition => return end,
+                "(" | "[" | "{" => match self.behind(end) {
+                    Some(behind) => end = behind,
+                    None => return self.tokens.len(),
+                },
+                _ => end += 1,
+            }
+            // `a\n  .b`, `a\n  + b`, `a +\n  b`; `-b` on a new line begins a statement.
+            let goes_on = operator(end)
+                && (matches!(self.at(end), "." | "?") || !self.joined(end) || operator(end + 1))
+                || end > start && operator(end - 1) && !self.joined(end - 2);
+            if self.ends_line(end - 1) && !goes_on {
+                return end;
+            }
+        }
+    }
+
+    /// `guard let row = load(1) else`, `if let row = Row(1) {`: a plain call in a condition, which
+    /// the readers leave out.
+    fn condition_value(&self, at: usize, scopes: &Scopes<'_>) -> Option<Binding> {
+        let before = at.checked_sub(1)?;
+        if !matches!(self.at(before), "if" | "guard" | "while" | ",") {
+            return None;
+        }
+        let (path, end) = self.path(at + 3)?;
+        let callee = path.strip_suffix("()").filter(|name| !name.contains('.'))?;
+        if !matches!(self.at(end), "," | "{" | "else") && !self.ends_line(end - 1) {
+            return None;
+        }
+        // The body of an `if` ends the name.
+        let mut behind = end;
+        for _ in 0..16 {
+            behind = self.value_end(behind, true);
+            if !matches!(self.at(behind), "," | "let" | "var") {
+                break;
+            }
+            behind += 1;
+        }
+        let body =
+            (self.at(behind) == "{").then(|| self.tokens[at + 1].start..self.closure(behind).end);
+        let class = callee.starts_with(char::is_uppercase);
+        let written = if class {
+            callee.to_owned()
+        } else {
+            path.clone()
+        };
+        Some(self.binding(scopes, at + 1, written, class, body))
+    }
+
+    /// Index behind the `where` clause that begins at `start`.
+    fn clause_end(&self, start: usize) -> usize {
+        (start..self.tokens.len())
+            .find(|&at| {
+                matches!(self.at(at), "{" | "}" | ";")
+                    || self.ends_line(at - 1)
+                        && !matches!(self.at(at - 1), "," | ":" | "=" | "&" | "where")
+                        && !matches!(self.at(at), "," | ":" | "=" | "&")
+            })
+            .unwrap_or(self.tokens.len())
+    }
+
+    /// The types in front of `==` in a clause, which no reader reports: `Element` of
+    /// `where Element == S.Element`.
+    fn equal_types(&self, clause: std::ops::Range<usize>, scopes: &Scopes<'_>) -> Vec<Ref> {
+        clause
+            .filter(|&at| {
+                matches!(self.at(at), "where" | ",")
+                    && self.is_word(at + 1)
+                    && self.at(at + 2) == "="
+                    && self.at(at + 3) == "="
+            })
+            .map(|at| {
+                let token = self.tokens[at + 1];
+                Ref {
+                    kind: RefKind::Type,
+                    name: self.at(at + 1).into(),
+                    qualifier: None,
+                    scope: scopes.at(token.start as usize),
+                    line: token.line,
+                    byte: token.start,
+                    arity: NO_ARITY,
+                }
+            })
+            .collect()
     }
 
     /// Adds one file-level identity with a line `byte<TAB>label:form,label:form` per call with a
@@ -403,7 +794,10 @@ impl<'t> Words<'t> {
                 _ => {}
             }
         }
-        if let Some(form) = self.operator_form(from, to)? {
+        let Some(operator) = self.operator_form(from, to) else {
+            return self.first_form(from, to);
+        };
+        if let Some(form) = operator {
             return Some(form.to_owned());
         }
         if first == "." && self.is_word(from + 1) {
@@ -423,6 +817,41 @@ impl<'t> Words<'t> {
             && self.behind(end) == Some(to)
             && self.operator_form(end + 1, last).flatten() == Some("=Range");
         slice.then(|| "=ArraySlice".to_owned())
+    }
+
+    /// The form of `first + second` and of `test ? first : second`: a sum of lists or texts has
+    /// the type of its first part (`+` behind a path), a choice that of its first value.
+    fn first_form(&self, from: usize, to: usize) -> Option<String> {
+        let (mut index, mut start, mut sum, mut mixed) = (from, from, None, false);
+        while index < to {
+            match self.at(index) {
+                "(" | "[" | "{" => {
+                    index = self.behind(index)?;
+                    continue;
+                }
+                "?" if index > from && !self.joined(index - 1) => {
+                    if start > from || self.at(index + 1) == "?" {
+                        return None;
+                    }
+                    start = index + 1;
+                }
+                ":" if start > from => {
+                    let form = self.known_form(start, index)?;
+                    return form.starts_with(['[', '"', '@', '=', '.']).then_some(form);
+                }
+                "+" if !self.joined(index) => sum = sum.or(Some(index)),
+                "as" | "-" | "*" | "/" | "<" | ">" | "=" | "&" | "|" => mixed = true,
+                "." if self.at(index + 1) == "." => mixed = true,
+                _ => {}
+            }
+            index += 1;
+        }
+        let form = self.known_form(from, sum.filter(|_| start == from && !mixed)?)?;
+        match form.as_bytes().first()? {
+            b'[' | b'"' | b'=' => Some(form),
+            b'@' => Some(format!("{form}+")),
+            _ => None,
+        }
     }
 
     /// The form of a list by its first element.
@@ -567,9 +996,7 @@ impl<'t> Words<'t> {
     fn takes_parameters(&self, open: usize) -> bool {
         let mut name = open.wrapping_sub(1);
         if self.at(name) == ">"
-            && let Some(start) = (name.saturating_sub(64)..name)
-                .rev()
-                .find(|&start| self.at(start) == "<" && self.behind_types(start) == Some(name + 1))
+            && let Some(start) = self.before_types(name)
         {
             name = start.wrapping_sub(1);
         }
@@ -634,6 +1061,7 @@ impl<'t> Words<'t> {
         match form.as_str() {
             "\"" => Some("String".to_owned()),
             "1" if end == start + 1 => Some("Int".to_owned()),
+            list if list.starts_with('[') && list != "[:]" => Some("Array".to_owned()),
             _ => form.strip_prefix('=').map(str::to_owned),
         }
     }
@@ -866,6 +1294,7 @@ impl<'t> Words<'t> {
                         marks.insert_str(0, if part { "[..]" } else { "[]" });
                         at = open;
                     }
+                    ">" => at = self.before_types(at)?,
                     _ => break,
                 }
                 at = at.checked_sub(1)?;
@@ -953,7 +1382,7 @@ impl<'t> Words<'t> {
             index += 1;
             if self.at(index) == "<"
                 && let Some(end) = self.behind_types(index)
-                && self.at(end) == "("
+                && matches!(self.at(end), "(" | ".")
             {
                 index = end;
             }
@@ -1229,20 +1658,9 @@ impl<'t> Words<'t> {
     /// `FormatRule(help: x) { formatter in` and `rows.each(body: { row, _ in`: parameters whose
     /// type the callee states.
     fn closure_parameters(&self, brace: usize, scopes: &Scopes<'_>, open: &[Open]) -> Vec<Binding> {
-        let mut names = Vec::new();
-        let grouped = self.at(brace + 1) == "(";
-        let mut at = brace + 1 + usize::from(grouped);
-        while self.is_word(at) && names.len() < 6 {
-            names.push(at);
-            at += 1;
-            if self.at(at) != "," {
-                break;
-            }
-            at += 1;
-        }
-        at += usize::from(grouped && self.at(at) == ")");
-        // `{ [weak self] row in` stays unread; `$0` needs no names.
-        let implicit = self.at(at) != "in";
+        let (names, end) = self.closure_names(brace);
+        // `$0` needs no names.
+        let implicit = self.at(end) != "in";
         let Some(before) = brace.checked_sub(1) else {
             return Vec::new();
         };
@@ -1309,6 +1727,24 @@ impl<'t> Words<'t> {
             .collect()
     }
 
+    /// The names behind the `{` of a closure and the index behind them, where `in` follows if they
+    /// are its parameters. `{ [weak self] row in` stays unread.
+    fn closure_names(&self, brace: usize) -> (Vec<usize>, usize) {
+        let mut names = Vec::new();
+        let grouped = self.at(brace + 1) == "(";
+        let mut at = brace + 1 + usize::from(grouped);
+        while self.is_word(at) && names.len() < 6 {
+            names.push(at);
+            at += 1;
+            if self.at(at) != "," {
+                break;
+            }
+            at += 1;
+        }
+        at += usize::from(grouped && self.at(at) == ")");
+        (names, at)
+    }
+
     /// The bytes of the closure that starts at `brace`.
     fn closure(&self, brace: usize) -> std::ops::Range<u32> {
         let end = self
@@ -1338,12 +1774,7 @@ impl<'t> Words<'t> {
                 call = true;
             }
             if self.at(name) == ">" {
-                name = (name.saturating_sub(64)..name)
-                    .rev()
-                    .find(|&start| {
-                        self.at(start) == "<" && self.behind_types(start) == Some(name + 1)
-                    })?
-                    .checked_sub(1)?;
+                name = self.before_types(name)?.checked_sub(1)?;
             }
             if !self.is_word(name)
                 || matches!(
@@ -1441,6 +1872,15 @@ mod tests {
                 &["where Value Row&Cell", "where Key Hold", "extension Box"],
             ),
             ("guard let a = b.c as? Row else { }", &["a Row"]),
+            (
+                "guard let a = load(1), let b = Row(2) else { }",
+                &["a load()", "b Row"],
+            ),
+            (
+                "let a = [b(1)] + c\nlet d = e ? [f] : []\nlet g = h + [i]",
+                &["a Array", "d Array"],
+            ),
+            ("for a in b.c(1).d() { }", &["a typeof:b.c().d().first"]),
             ("let a = b.c + 1", &[]),
             ("let a = load()", &[]),
             (

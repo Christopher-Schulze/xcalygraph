@@ -23,6 +23,14 @@ if [[ -n "${SILPHSCOPE_BLESS+x}" ]]; then
 fi
 readonly TOOLCHAIN_HOME="${RUSTUP_HOME:-${HOME}/.rustup}"
 readonly PACKAGE_HOME="${CARGO_HOME:-${HOME}/.cargo}"
+# Dependencies come out of the compiler cache where one is installed: after `cargo clean` they cost
+# a copy instead of 1,300 processor seconds. All of them take 100 MB.
+if command -v sccache >/dev/null; then
+  export RUSTC_WRAPPER="${RUSTC_WRAPPER:-sccache}" SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-2G}"
+  compiler_cache="${HOME}/.cache/sccache"
+  [[ ! -d "${HOME}/Library/Caches" ]] || compiler_cache="${HOME}/Library/Caches/Mozilla.sccache"
+  export SCCACHE_DIR="${SCCACHE_DIR:-${compiler_cache}}"
+fi
 for variable in ${!GIT_@} ${!SILPHSCOPE_@}; do unset "${variable}"; done
 unset BASH_ENV ENV CDPATH TAR_OPTIONS
 
@@ -92,11 +100,13 @@ bash "${REPO_ROOT}/scripts/utils/verification-source.sh" \
 # The guard above proved that no file changed meanwhile.
 printf '%s %s\n' "${mode}" "$(content_key)" > "${GREEN}"
 # The build stays for the next gate and for ordinary work. Below 10 GiB of free disk a green gate
-# first removes the incremental state, which costs seconds to rebuild, then the whole build.
+# first removes the incremental state, which costs seconds to rebuild, then what this package built,
+# then the whole build.
 short_of_disk() {
   local free_kib
   free_kib="$(df -Pk "${REPO_ROOT}" | awk 'NR == 2 { print $4 }')"
   (( free_kib < 10 * 1024 * 1024 ))
 }
 if short_of_disk; then rm -rf -- "${CARGO_TARGET_DIR}"/*/incremental; fi
+if short_of_disk; then cargo clean --locked --package silphscope --target-dir "${CARGO_TARGET_DIR}"; fi
 if short_of_disk; then cargo clean --locked --target-dir "${CARGO_TARGET_DIR}"; fi

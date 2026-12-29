@@ -1175,6 +1175,35 @@ impl<'a> Reader<'a> {
         found
     }
 
+    /// The different types of the elements between `from` and `to`; `?` for one that is no number,
+    /// text or variable of the routine.
+    fn elements(&self, scope: Option<&Scope>, from: usize, to: usize) -> Vec<String> {
+        let mut found: Vec<String> = Vec::new();
+        let (mut start, mut depth) = (from, 0usize);
+        for at in from..=to {
+            match self.text(at) {
+                "(" | "[" => depth += 1,
+                ")" | "]" if at < to => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if at < to && (depth > 0 || self.text(at) != ",") {
+                continue;
+            }
+            let single = at == start + 1 || at == start + 2 && self.text(start) == "-";
+            let form = single.then(|| self.form(scope, start, at));
+            let known = form
+                .as_deref()
+                .and_then(|form| form.strip_prefix(':'))
+                .filter(|form| !form.contains(['<', '[', '(', '^', ' ', ',', NEXT, STEP]))
+                .unwrap_or("?");
+            if !found.iter().any(|other| other == known) {
+                found.push(known.to_owned());
+            }
+            start = at + 1;
+        }
+        found
+    }
+
     /// The form of one argument: `:type`, a path, or `?`.
     fn form(&self, scope: Option<&Scope>, from: usize, to: usize) -> String {
         let unknown = || "?".to_owned();
@@ -1211,19 +1240,12 @@ impl<'a> Reader<'a> {
         if first.text == "@" {
             return ":#pointer".to_owned();
         }
-        // `[One, Two]`: a list with the type of its first element.
+        // `[One, Two]`: a list with the types of its elements.
         if first.text == "[" && self.opening(to - 1) == Some(from) {
-            // A number, a text or a variable of the routine tells the type of the elements.
-            let single = matches!(self.text(from + 2), "," | "]");
-            let first = single.then(|| self.form(scope, from + 1, from + 2));
-            let known = first
-                .as_deref()
-                .and_then(|form| form.strip_prefix(':'))
-                .filter(|form| !form.contains(['<', '[', '(', '^', ' ', NEXT, STEP]));
-            return match known {
-                Some(element) => format!(":#array,{element}"),
-                None => ":#array".to_owned(),
-            };
+            return format!(
+                ":#list,{}",
+                self.elements(scope, from + 1, to - 1).join(",")
+            );
         }
         let part = &self.tokens[from..to];
         // `'a' + Name` is a text whatever else is in it.
@@ -1235,6 +1257,24 @@ impl<'a> Reader<'a> {
                 .all(|text| text == "+" || is_plain(text))
         {
             return ":#string".to_owned();
+        }
+        // `Bits shr 3` is a whole number, `Count * 8` one of some kind.
+        let whole = |text: &str| {
+            ["shr", "shl", "div", "mod"]
+                .iter()
+                .any(|word| text.eq_ignore_ascii_case(word))
+        };
+        let signs = |text: &str| matches!(text, "+" | "-" | "*") || whole(text);
+        let number = |text: &str| text.starts_with(|ch: char| ch.is_ascii_digit());
+        let simple =
+            |text: &str| signs(text) || is_plain(text) || matches!(text, "." | "(" | "[" | "^");
+        if self.flat(from, to).all(simple) {
+            if self.flat(from, to).any(whole) {
+                return ":#integer".to_owned();
+            }
+            if self.flat(from, to).any(signs) && self.flat(from, to).any(number) {
+                return ":#number".to_owned();
+            }
         }
         if first.kind != Kind::Word
             || is_keyword(first.text)

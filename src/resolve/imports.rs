@@ -1,7 +1,7 @@
 //! Import and module rules of the smaller languages (Zig, Lua, R, Elixir, Erlang, Dart, Swift, Ruby, OCaml).
 
 use super::Ids;
-use super::surface::{Around, around_line};
+use super::surface::{Around, around_lines};
 use super::*;
 
 /// Zig names that lead to other names; longer chains are a cycle.
@@ -459,15 +459,24 @@ impl<'a> Index<'a> {
         }
     }
 
-    pub(super) fn lua_module_file(&self, spec: &str) -> Option<u32> {
+    /// The file that `require "a.b"` loads: below the root or, as programs and their tests set
+    /// `package.path`, below a folder around the file that asks for it.
+    pub(super) fn lua_module_file(&self, file: u32, spec: &str) -> Option<u32> {
         let path = spec.replace('.', "/");
-        ["", "lua/", "src/", "lib/"].iter().find_map(|base| {
-            [
-                format!("{base}{path}.lua"),
-                format!("{base}{path}/init.lua"),
-            ]
-            .iter()
-            .find_map(|candidate| self.path_index.get(candidate.as_str()).copied())
+        let below = |folder: &str| {
+            ["", "lua/", "src/", "lib/"].iter().find_map(|base| {
+                [
+                    format!("{folder}{base}{path}.lua"),
+                    format!("{folder}{base}{path}/init.lua"),
+                ]
+                .iter()
+                .find_map(|candidate| self.path_index.get(candidate.as_str()).copied())
+            })
+        };
+        let own = &self.input.files[file as usize].path;
+        below("").or_else(|| {
+            own.rmatch_indices('/')
+                .find_map(|(slash, _)| below(&own[..=slash]))
         })
     }
 
@@ -484,7 +493,7 @@ impl<'a> Index<'a> {
                 continue;
             }
             let Some(target) = self
-                .lua_module_file(&import.spec)
+                .lua_module_file(file, &import.spec)
                 .filter(|&target| target != file)
             else {
                 let head = import
@@ -687,21 +696,21 @@ impl<'a> Index<'a> {
     }
 
     pub(super) fn zig_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
+        let lines: Vec<u32> = facts.imports.iter().map(|import| import.line).collect();
+        let symbols = facts.symbols.iter();
+        let around = around_lines(symbols.map(|symbol| (symbol.line, symbol.end_line)), &lines);
         // Whole modules first, then declarations re-binding one of their members.
-        let (members, modules): (Vec<&facts::Import>, Vec<&facts::Import>) = facts
+        let (members, modules): (Vec<_>, Vec<_>) = facts
             .imports
             .iter()
-            .filter(|import| !import.reexport)
-            .partition(|import| !import.names.is_empty());
+            .zip(around)
+            .filter(|(import, _)| !import.reexport)
+            .partition(|(import, _)| !import.names.is_empty());
         let base = self.base[file as usize];
-        for import in modules.into_iter().chain(members) {
+        for (import, around) in modules.into_iter().chain(members) {
             imports.line = import.line;
             let own = import.spec == facts::ZIG_OWN_FILE;
-            let lines = facts.symbols.iter();
-            let class = match around_line(
-                lines.map(|symbol| (symbol.line, symbol.end_line)),
-                import.line,
-            ) {
+            let class = match around {
                 Around::Outside => Some(NONE),
                 Around::Inside(at) if facts.symbols[at as usize].kind().is_type() => {
                     Some(base + at)

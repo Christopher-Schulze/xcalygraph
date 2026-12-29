@@ -49,6 +49,8 @@ struct Type<'a> {
 struct Procedure<'a> {
     symbol: u32,
     declared: bool,
+    /// Its interface stands for a procedure outside of modules.
+    external: bool,
     /// The names of the arguments with their form.
     arguments: Vec<(&'a str, &'a str)>,
 }
@@ -167,13 +169,14 @@ impl<'a> Index<'a> {
                                 continue;
                             };
                             let same = found.procedures.entry(second).or_default();
-                            if third != "declared" && facts.symbols[symbol].parent.is_none() {
+                            if third.is_empty() && facts.symbols[symbol].parent.is_none() {
                                 let places = fortran.externals.entry(second).or_default();
                                 places.push((file, same.len()));
                             }
                             same.push(Procedure {
                                 symbol: self.base[file as usize] + symbol as u32,
-                                declared: third == "declared",
+                                declared: !third.is_empty(),
+                                external: third == "external",
                                 arguments: list(fourth)
                                     .filter_map(|argument| argument.split_once('='))
                                     .collect(),
@@ -419,6 +422,7 @@ impl<'a> Fortran<'a> {
             .find(|procedure| !procedure.declared)
             .or_else(|| {
                 // The interface of an external procedure is written out where it is called.
+                found.first().filter(|procedure| procedure.external)?;
                 let [(file, place)] = self.externals.get(name)?.as_slice() else {
                     return None;
                 };

@@ -57,6 +57,8 @@ pub fn extract(
         envs: Vec::new(),
         steps: Vec::new(),
         functions: Functions::default(),
+        linked: SmallVec::new(),
+        passed: (0, SmallVec::new()),
         returned: None,
         depth: 0,
     };
@@ -158,8 +160,10 @@ struct Arguments<'a> {
     first: Option<&'a str>,
     /// The last argument that is a text.
     text: Option<&'a str>,
-    /// The table that the last argument names: `Row` or `{ __index = Row }`.
-    class: Option<&'a str>,
+    /// What the last argument is.
+    class: Option<Given<'a>>,
+    /// The names that are handed over, also as values of the fields of a table.
+    tables: SmallVec<[&'a str; 4]>,
     /// The first argument is the function `require`.
     loads: bool,
     /// A comment stands in front of the first argument.
@@ -216,6 +220,10 @@ struct Skim<'a> {
     /// What binds names, in the order of the scopes.
     steps: Vec<Step<'a>>,
     functions: Functions,
+    /// The names that are values of fields in the table that was read last.
+    linked: SmallVec<[&'a str; 4]>,
+    /// Where the last call ends and the names that it got.
+    passed: (usize, SmallVec<[&'a str; 4]>),
     /// The last `return` of the file and the name that it gives back.
     returned: Option<(usize, Option<&'a str>)>,
     depth: usize,
@@ -830,11 +838,13 @@ impl<'a> Skim<'a> {
             let given = lua::given_at(|index| values.get(index).map(|value| value.given), index);
             pairs.push((Target::Name(self.text_of(name)), given));
         }
+        let tables = self.handed();
         self.steps.push(Step::Assign {
             start: self.byte_of(start),
             end: self.end(),
             local: true,
             pairs,
+            tables,
         });
         let (Some(first), Some(last)) = (values.first(), values.last()) else {
             return Ok(None);
@@ -896,11 +906,23 @@ impl<'a> Skim<'a> {
             return Ok(None);
         }
         if !self.at("=") && !self.at(",") {
-            return if first.form == Form::Call {
-                Ok(None)
-            } else {
-                Err(())
-            };
+            if first.form != Form::Call {
+                return Err(());
+            }
+            let tables = self.handed();
+            if !tables.is_empty()
+                || matches!(
+                    first.given,
+                    Given::MadeMember(..) | Given::Made("setmetatable")
+                )
+            {
+                self.steps.push(Step::Called {
+                    end: self.end(),
+                    given: first.given,
+                    tables,
+                });
+            }
+            return Ok(None);
         }
         let mut targets: SmallVec<[Expr<'a>; 2]> = SmallVec::new();
         targets.push(first);
@@ -930,12 +952,23 @@ impl<'a> Skim<'a> {
     }
 
     fn assign(&mut self, start: usize, pairs: SmallVec<[(Target<'a>, Given<'a>); 1]>) {
+        let tables = self.handed();
         self.steps.push(Step::Assign {
             start: self.byte_of(start),
             end: self.end(),
             local: false,
             pairs,
+            tables,
         });
+    }
+
+    /// The names that the call got which ends here.
+    fn handed(&mut self) -> SmallVec<[&'a str; 4]> {
+        if self.passed.0 == self.end() {
+            std::mem::take(&mut self.passed.1)
+        } else {
+            SmallVec::new()
+        }
     }
 
     fn target(&self, target: &Expr<'a>) -> Target<'a> {
@@ -972,9 +1005,16 @@ impl<'a> Skim<'a> {
     fn operation(&mut self) -> Bail<Expr<'a>> {
         let (signed, mut expr) = self.operand()?;
         let mut form = if signed { Form::Literal } else { expr.form };
+        let (first, mut given) = (expr.given, None);
         while let Some((length, power)) = self.operator() {
+            let either = self.at_word("or") && !signed && given.is_none();
             self.pos += length;
-            let (_, right) = self.operand()?;
+            let (right_signed, right) = self.operand()?;
+            given = Some(if either && !right_signed {
+                lua::either(first, right.given)
+            } else {
+                Given::Other
+            });
             form = if signed && power && form == Form::Literal {
                 Form::Literal
             } else {
@@ -982,7 +1022,9 @@ impl<'a> Skim<'a> {
             };
             expr = right;
         }
-        if form != expr.form || signed {
+        if let Some(given) = given {
+            expr.given = given;
+        } else if signed {
             expr.given = Given::Other;
         }
         expr.form = form;
@@ -1134,6 +1176,7 @@ impl<'a> Skim<'a> {
         let mut functions = Functions::default();
         let (mut count, mut last, mut head) = (0, open, None);
         let mut given = Given::Other;
+        let mut linked = SmallVec::new();
         while !self.at("}") {
             let start = self.pos;
             let mut name = None;
@@ -1169,6 +1212,14 @@ impl<'a> Skim<'a> {
                     _ => Given::Other,
                 };
             }
+            if let (true, Form::Name(table)) = (name.is_some(), value.form) {
+                linked.push(self.text_of(table));
+            }
+            if name.is_some_and(|name| self.text_of(name) == "__call")
+                && value.form == Form::Function
+            {
+                self.steps.push(Step::Callable);
+            }
             count += 1;
             last = self.pos - 1;
             head = value.head;
@@ -1184,6 +1235,7 @@ impl<'a> Skim<'a> {
         self.expect("}")?;
         functions.alone = count == 1 && !commented && !self.comment_before(open + 1);
         self.functions = functions;
+        self.linked = linked;
         Ok(Expr {
             form: Form::Table(count > 0),
             given,
@@ -1246,9 +1298,16 @@ impl<'a> Skim<'a> {
                 let key = self.expression()?;
                 let head = self.closing(key.head);
                 self.expect("]")?;
+                let given = match expr.given {
+                    Given::Name(table) if !matches!(key.form, Form::Text(_) | Form::Literal) => {
+                        Given::Entry(table)
+                    }
+                    _ => Given::Other,
+                };
                 expr = Expr {
+                    form: Form::Element,
+                    given,
                     head,
-                    ..Expr::new(Form::Element)
                 };
             } else if self.eat(":") {
                 owner = None;
@@ -1260,8 +1319,9 @@ impl<'a> Skim<'a> {
                 let object = &self.text[self.byte_of(start)..end];
                 self.call(name, Some(object), list.count);
                 expr = Expr {
+                    form: Form::Call,
+                    given: lua::method_of(expr.given, self.text_of(name)),
                     head: list.head,
-                    ..Expr::new(Form::Call)
                 };
             } else if self.path.ends_with(".luau") && self.typed_call() {
                 self.instantiation()?;
@@ -1274,6 +1334,7 @@ impl<'a> Skim<'a> {
                     _ => {}
                 }
                 let given = self.called(start, expr.given, &list);
+                self.passed = (self.end(), list.tables);
                 expr = Expr {
                     form: Form::Call,
                     given,
@@ -1314,9 +1375,11 @@ impl<'a> Skim<'a> {
             Given::Name("pcall") if list.loads && list.count == 2 => {
                 list.text.map_or(Given::Made("pcall"), Given::Tried)
             }
-            Given::Name("setmetatable") if list.count == 2 => list
-                .class
-                .map_or(Given::Made("setmetatable"), Given::Object),
+            Given::Name("setmetatable") if list.count == 2 => match list.class {
+                Some(Given::Name(table) | Given::Indexed(table)) => Given::Object(table),
+                Some(Given::Loaded(spec)) => Given::ObjectOf(spec),
+                _ => Given::Made("setmetatable"),
+            },
             Given::Name(name) => Given::Made(name),
             Given::Member(table, field) => {
                 if let ("os", "getenv", false, Some(name)) =
@@ -1327,7 +1390,7 @@ impl<'a> Skim<'a> {
                 Given::MadeMember(table, field)
             }
             Given::LoadedMember(spec, field) => Given::MadeLoaded(spec, field),
-            _ => Given::Other,
+            made => lua::call_of(made),
         }
     }
 
@@ -1374,6 +1437,9 @@ impl<'a> Skim<'a> {
             list.first = self.content(argument.form);
             list.text = list.first;
             list.head = argument.head;
+            if matches!(argument.form, Form::Table(_)) {
+                list.tables = std::mem::take(&mut self.linked);
+            }
             return Ok(list);
         }
         list.commented = self.comment_before(self.pos);
@@ -1391,10 +1457,12 @@ impl<'a> Skim<'a> {
                     arity: NO_ARITY,
                 });
             }
-            list.class = match argument.given {
-                Given::Name(table) | Given::Indexed(table) => Some(table),
-                _ => None,
-            };
+            list.class = Some(argument.given);
+            match argument.form {
+                Form::Name(name) => list.tables.push(self.text_of(name)),
+                Form::Table(_) => list.tables.append(&mut self.linked),
+                _ => {}
+            }
             let text = self.content(argument.form);
             if list.count == 0 {
                 list.first = text;

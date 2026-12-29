@@ -175,6 +175,14 @@ impl Index<'_> {
                 Value::Form(form)
             };
         };
+        if let Some(first) = path.strip_suffix('+') {
+            // A list, text or number stays one in a sum; an operator of the project gives any type.
+            let first = &form[..=first.len()];
+            return match self.swift_argument(file, imports, reference, first) {
+                Value::Project(_) => Value::Unknown,
+                value => value,
+            };
+        }
         if let Some(made) = path.strip_suffix("()").and_then(standard) {
             return Value::Standard(made);
         }
@@ -192,9 +200,15 @@ impl Index<'_> {
             return Value::Project(types);
         }
         // `in range: ClosedRange<Int>`, `rows: [Row]`, `store.end(at: 1)`
-        super::chains::indexed_steps(path)
-            .and_then(|steps| self.swift_written(file, imports, reference, &steps))
-            .map_or(Value::Unknown, |value| Value::Written(value.text))
+        let written = super::chains::indexed_steps(path)
+            .and_then(|steps| self.swift_written(file, imports, reference, &steps));
+        let Some(value) = written else {
+            return Value::Unknown;
+        };
+        match self.swift_written_types(&value) {
+            Some(types) => Value::Project(types),
+            None => Value::Written(value.text),
+        }
     }
 
     /// The parameters that take the arguments and how each fits; `None` where one cannot.
@@ -305,7 +319,14 @@ impl Index<'_> {
                 let member = form.strip_prefix('.')?;
                 let name = member.trim_end_matches("()");
                 let absent = optional && matches!(name, "none" | "some");
-                if name == "init" || known.is_some() || absent {
+                if name == "init" || absent {
+                    return Some(POSSIBLE);
+                }
+                // `.space(" ")` is no list.
+                if let Some(added) = self.swift_adds(plain, name) {
+                    return added.then_some(POSSIBLE);
+                }
+                if known.is_some() {
                     return Some(POSSIBLE);
                 }
                 let called = member.len() > name.len();
@@ -355,7 +376,7 @@ impl Index<'_> {
     }
 
     /// Whether a case has values or a member is a function: `.space("a")`, no `.space`.
-    fn swift_takes_values(&self, symbol: u32, name: &str) -> bool {
+    pub(super) fn swift_takes_values(&self, symbol: u32, name: &str) -> bool {
         let symbol = &self.symbols[symbol as usize];
         symbol.kind.is_callable()
             || symbol.kind == SymKind::Const

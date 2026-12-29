@@ -3,9 +3,11 @@
 use super::{
     Confidence, Ids, Imports, Index, MAX_DISPATCH, NONE, Outcome, Role, pick, pick_members,
 };
-use crate::domain::facts::{self, Binding, Ref, RefKind, SymKind};
+use crate::domain::corpus::FileRecord;
+use crate::domain::facts::{self, Binding, Facts, Ref, RefKind, SymKind, Symbol};
 use crate::domain::filetype::FileType;
 use crate::domain::hash::{FastMap as HashMap, FastSet as HashSet};
+use crate::domain::name::Name;
 
 /// Classes and modules by their full name, with every part that some file opens.
 #[derive(Default)]
@@ -15,8 +17,13 @@ pub(super) struct RubyClasses<'a> {
     first: HashMap<u32, u32>,
     /// Methods and constants.
     members: HashMap<(u32, &'a str), Ids>,
-    /// Names of attributes, aliases and delegators, which are no symbols.
+    /// Names of attributes and delegators, which are no symbols.
     others: HashSet<&'a str>,
+    /// Modules whose methods every example of the tests has.
+    helpers: Vec<&'a str>,
+    /// Classes that hand every method on, by their first part, and the class of the object
+    /// behind them.
+    forwards: Vec<(u32, u32, &'a str)>,
 }
 
 /// What stands below a class or a module.
@@ -27,6 +34,9 @@ pub(super) struct RubyBelow {
     /// The methods that a class below declares again: in the program, and in its tests.
     methods: HashMap<u32, Ids>,
     tested: HashMap<u32, Ids>,
+    /// What stands behind a class that hands every method on to another object.
+    forwards: HashMap<u32, Ids>,
+    helpers: Ids,
 }
 
 impl RubyBelow {
@@ -57,6 +67,9 @@ impl RubyBelow {
         }
     }
 }
+
+/// Steps from one method that takes a block to the one that runs it, and methods looked at.
+const MOST_STEPS: usize = 4;
 
 /// More classes below, or more methods of a name, prove nothing.
 const SEVERAL: usize = 64;
@@ -157,6 +170,97 @@ fn is_test_file(path: &str) -> bool {
     path.contains("spec_") || path.ends_with("_spec.rb") || path.ends_with("_test.rb")
 }
 
+/// Declares the methods that a class makes for each name in a constant of another file:
+/// `HTTP::METHODS.each { |verb| define_method(verb.downcase) }`. A second call finds nothing left.
+pub fn declare_made(files: &[FileRecord], facts: &mut [Option<Box<Facts>>]) {
+    let ruby = |file: &FileRecord| file.file_type == Some(FileType::Ruby);
+    let made = |binding: &Binding| binding.name.starts_with(facts::RUBY_MADE);
+    let mut lists: HashMap<&'static str, &'static str> = HashMap::default();
+    let mut waiting = Vec::new();
+    for (index, (file, facts)) in files.iter().zip(facts.iter()).enumerate() {
+        let Some(facts) = facts.as_ref().filter(|_| ruby(file)) else {
+            continue;
+        };
+        for binding in &facts.bindings {
+            if let Some(constant) = binding.name.as_str().strip_prefix(facts::RUBY_NAME_LIST) {
+                lists.entry(constant).or_insert(binding.type_name.as_str());
+            }
+        }
+        if facts.bindings.iter().any(made) {
+            waiting.push(index);
+        }
+    }
+    for index in waiting {
+        let Some(facts) = &mut facts[index] else {
+            continue;
+        };
+        let (sites, kept) = std::mem::take(&mut facts.bindings)
+            .into_iter()
+            .partition(|binding| made(binding));
+        facts.bindings = kept;
+        for site in sites {
+            declare_listed(facts, &site, &lists);
+        }
+    }
+}
+
+fn declare_listed(facts: &mut Facts, site: &Binding, lists: &HashMap<&'static str, &'static str>) {
+    let Some(constant) = site.name.as_str().strip_prefix(facts::RUBY_MADE) else {
+        return;
+    };
+    let Some(how) = facts::RubyMade::read(site.type_name.as_str()) else {
+        return;
+    };
+    // `METHODS` in `module Shop; class Api` is `Shop::Api::METHODS`, `Shop::METHODS` or `METHODS`.
+    let mut around: Vec<&str> = Vec::new();
+    let mut scope = site.scope;
+    while let Some(symbol) = scope.and_then(|scope| facts.symbols.get(scope as usize)) {
+        around.push(symbol.name.as_str());
+        scope = symbol.parent;
+    }
+    around.reverse();
+    let found = (0..=around.len()).rev().find_map(|depth| {
+        let mut path = around[..depth].join("::");
+        if depth > 0 {
+            path.push_str("::");
+        }
+        path.push_str(constant);
+        lists.get(path.as_str())
+    });
+    let owner = site
+        .scope
+        .and_then(|scope| facts.symbols.get(scope as usize))
+        .map_or_else(Name::default, |symbol| symbol.name);
+    let mut names: Vec<String> = found
+        .into_iter()
+        .flat_map(|names| names.split(' '))
+        .filter_map(|name| how.name(name))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    for name in names {
+        if !how.block.is_empty() {
+            facts.bindings.push(Binding {
+                scope: u32::try_from(facts.symbols.len()).ok(),
+                name: facts::RUBY_BLOCK_USE.into(),
+                type_name: how.block.into(),
+                ..site.clone()
+            });
+        }
+        facts.symbols.push(Symbol {
+            kind: Some(SymKind::Method),
+            name: name.into(),
+            parent: site.scope,
+            owner,
+            line: site.line,
+            end_line: site.line,
+            signature: how.signature.into(),
+            exported: true,
+            ..Symbol::default()
+        });
+    }
+}
+
 impl<'a> Index<'a> {
     fn ruby_classes(&self) -> &RubyClasses<'a> {
         self.ruby.get_or_init(|| {
@@ -171,6 +275,16 @@ impl<'a> Index<'a> {
                 let names = surface.bindings.iter().map(|(name, _)| name.as_str());
                 let others = names.filter_map(|name| name.strip_prefix(facts::RUBY_OTHER_NAME));
                 classes.others.extend(others);
+                for (name, scope) in &surface.bindings {
+                    let name = name.as_str();
+                    if let Some(module) = name.strip_prefix(facts::RUBY_TEST_HELPER) {
+                        classes.helpers.push(module);
+                    } else if let Some(class) = name.strip_prefix(facts::RUBY_FORWARD)
+                        && let Some(scope) = scope
+                    {
+                        classes.forwards.push((file as u32, *scope, class));
+                    }
+                }
             }
             let mut members = Vec::new();
             for (id, symbol) in self.symbols.iter().enumerate() {
@@ -356,10 +470,17 @@ impl<'a> Index<'a> {
             } else {
                 4
             };
+            // `extend Frozen` with `def new(..) super.freeze end`: the class makes its objects so.
+            let made = match reference.kind {
+                RefKind::Call => self.ruby_type_members(&found, "new"),
+                _ => Ids::new(),
+            };
             return (found.len() <= parts).then(|| {
+                let made = made.iter().take(MAX_DISPATCH);
                 let targets = found
                     .iter()
                     .map(|&part| (part, Confidence::Exact))
+                    .chain(made.map(|&method| (method, Confidence::Inferred)))
                     .collect();
                 Outcome::Targets(targets, Confidence::Exact)
             });
@@ -383,6 +504,15 @@ impl<'a> Index<'a> {
             members.retain(|&mut member| own(member));
         }
         if members.is_empty() {
+            let (behind, _) = self.ruby_handed(&classes, &reference.name);
+            if !behind.is_empty() {
+                return Some(pick_members(
+                    self,
+                    behind,
+                    Confidence::Inferred,
+                    reference.arity,
+                ));
+            }
             return Some(
                 self.ruby_on_constant(path, reference)
                     .unwrap_or(Outcome::Unresolved),
@@ -394,6 +524,31 @@ impl<'a> Index<'a> {
             Confidence::Exact,
             reference.arity,
         ))
+    }
+
+    /// `row.keep` runs a method of the object where its class has one of the same name too, and
+    /// `row.class.keep` or `kind.keep` behind `kind = Row` that of the class.
+    pub(super) fn ruby_own_kind(&self, file: u32, reference: &Ref, members: &mut Ids) {
+        let on_class = |symbol: u32| is_class_method(&self.symbols[symbol as usize].signature);
+        let qualifier = reference.qualifier.as_deref().unwrap_or_default();
+        let class = qualifier.ends_with(".class")
+            || super::is_identifier(qualifier)
+                && self
+                    .binding(
+                        file,
+                        reference.scope,
+                        qualifier,
+                        reference.line,
+                        reference.byte,
+                    )
+                    .and_then(|binding| binding.type_name.strip_prefix(facts::TYPEOF_PREFIX))
+                    .is_some_and(|path| {
+                        path.starts_with(|ch: char| ch.is_ascii_uppercase())
+                            && !path.contains(['.', '('])
+                    });
+        if members.iter().any(|&member| on_class(member) == class) {
+            members.retain(|&mut member| on_class(member) == class);
+        }
     }
 
     /// The members of types, of a class that many files open once.
@@ -408,6 +563,179 @@ impl<'a> Index<'a> {
             }
         }
         found
+    }
+
+    /// The members of types, else those of the object behind a class that hands every method on,
+    /// and the types that have them.
+    pub(super) fn ruby_handed(&self, types: &[u32], name: &str) -> (Ids, Ids) {
+        let found = self.ruby_type_members(types, name);
+        let below = self.ruby_below();
+        if !found.is_empty() || below.forwards.is_empty() {
+            return (found, Ids::from_slice(types));
+        }
+        let classes = self.ruby_classes();
+        let mut open: Ids = types
+            .iter()
+            .filter_map(|class| classes.first.get(class).copied())
+            .collect();
+        open.dedup();
+        let mut at = 0;
+        while let Some(&class) = open.get(at)
+            && open.len() <= SEVERAL
+        {
+            for &behind in below.forwards.get(&class).into_iter().flatten() {
+                let found = self.ruby_members(behind, name);
+                if !found.is_empty() {
+                    return (found, smallvec::smallvec![behind]);
+                }
+            }
+            for &above in below.above.get(&class).into_iter().flatten() {
+                if !open.contains(&above) {
+                    open.push(above);
+                }
+            }
+            at += 1;
+        }
+        (Ids::new(), Ids::from_slice(types))
+    }
+
+    /// The objects around a name in a block, innermost first, and whether the block surely runs on
+    /// each of them.
+    fn ruby_objects(
+        &self,
+        file: u32,
+        reference: &Ref,
+        objects: &str,
+        own: Ids,
+    ) -> Vec<(Ids, bool)> {
+        let mut current = own;
+        let mut found: Vec<(Ids, bool)> = Vec::new();
+        for object in objects.rsplit('<') {
+            let (types, sure) = match object.strip_prefix('&') {
+                Some(callee) => self.ruby_block_object(file, reference, callee, &current),
+                None if object.is_empty() => (Ids::new(), false),
+                None => {
+                    let types = self.ruby_constant(file, reference.scope, object);
+                    (types.unwrap_or_default(), true)
+                }
+            };
+            if !types.is_empty() {
+                current.clone_from(&types);
+            }
+            found.push((types, sure));
+        }
+        found.reverse();
+        found
+    }
+
+    /// The object that the block of `row.each_cell do` runs on, `current` in front of it. Without
+    /// the source of the method it is a guess: the object that takes the call.
+    fn ruby_block_object(
+        &self,
+        file: u32,
+        reference: &Ref,
+        callee: &str,
+        current: &Ids,
+    ) -> (Ids, bool) {
+        let (receiver, name) = match callee.rsplit_once('.') {
+            Some((receiver, name)) => (Some(receiver), name),
+            None => (None, callee),
+        };
+        let types = match receiver {
+            None | Some("self") => current.clone(),
+            Some(receiver) => self.ruby_receiver(file, reference, receiver),
+        };
+        let (methods, types) = self.ruby_handed(&types, name);
+        let mut known = methods.iter().take(MOST_STEPS);
+        if let Some(object) = known.find_map(|&method| self.ruby_runs_on(method, &types, 0)) {
+            return (object, true);
+        }
+        // A method that is there and runs the block on nothing else calls it as it is.
+        (
+            if methods.is_empty() {
+                types
+            } else {
+                Ids::new()
+            },
+            false,
+        )
+    }
+
+    /// The type of a receiver written in front of the block around a reference.
+    fn ruby_receiver(&self, file: u32, reference: &Ref, receiver: &str) -> Ids {
+        if receiver.starts_with(|ch: char| ch.is_ascii_uppercase()) && !receiver.contains('.') {
+            let types = self.ruby_constant(file, reference.scope, receiver);
+            return types.unwrap_or_default();
+        }
+        let type_name = match receiver.ends_with("()") {
+            true => receiver.to_owned(),
+            false => format!("{}{receiver}", facts::TYPEOF_PREFIX),
+        };
+        let binding = Binding {
+            scope: reference.scope,
+            name: Name::default(),
+            type_name: type_name.into(),
+            line: reference.line,
+            visibility: None,
+            value_byte: reference.byte,
+            declared: false,
+        };
+        self.file_imports
+            .get(file as usize)
+            .and_then(|imports| self.binding_type(file, imports, reference.scope, &binding))
+            .map(|(types, _)| types)
+            .unwrap_or_default()
+    }
+
+    /// What a method runs its block on when it is called on `types`: itself for
+    /// `instance_eval(&block)`, a new object for `Scope.new(&block)` that does so.
+    fn ruby_runs_on(&self, method: u32, types: &Ids, step: usize) -> Option<Ids> {
+        if step > MOST_STEPS {
+            return None;
+        }
+        let file = self.symbols[method as usize].file;
+        let local = method - self.base[file as usize];
+        let uses = self
+            .binding(
+                file,
+                Some(local),
+                facts::RUBY_BLOCK_USE,
+                u32::MAX,
+                facts::NO_BYTE,
+            )
+            .filter(|binding| binding.scope == Some(local))?;
+        uses.type_name.split(' ').find_map(|callee| {
+            let (receiver, name) = match callee.rsplit_once('.') {
+                Some((receiver, name)) => (receiver, name),
+                None => ("self", callee),
+            };
+            let own = matches!(receiver, "self" | "self.class");
+            if own && facts::RUBY_RUNS.contains(&name) {
+                return Some(types.clone());
+            }
+            let (types, taker) = match (own, name) {
+                (true, "new") => (types.clone(), "initialize"),
+                (true, _) => (types.clone(), name),
+                (false, "new") => (
+                    self.ruby_constant(file, Some(local), receiver)?,
+                    "initialize",
+                ),
+                (false, _) => return None,
+            };
+            let takers = self.ruby_type_members(&types, taker);
+            let mut takers = takers.iter().take(MOST_STEPS);
+            takers.find_map(|&taker| self.ruby_runs_on(taker, &types, step + 1))
+        })
+    }
+
+    /// A method that `RSpec.configure` gives every example.
+    fn ruby_helped(&self, file: u32, reference: &Ref) -> Option<Outcome> {
+        if self.input.files[file as usize].role != Role::Test {
+            return None;
+        }
+        let mut found = self.ruby_type_members(&self.ruby_below().helpers, &reference.name);
+        found.retain(|&mut method| self.ruby_takes(method, reference.arity));
+        (!found.is_empty()).then(|| pick(&found, Confidence::Inferred))
     }
 
     /// `YAML.load_row(1)` with `def YAML.load_row(a)` in any file: the constant names the owner.
@@ -473,6 +801,19 @@ impl<'a> Index<'a> {
                         }
                     }
                 }
+            }
+            for &(file, scope, class) in &classes.forwards {
+                let owner = classes.first.get(&(self.base[file as usize] + scope));
+                let behind = self.ruby_constant(file, Some(scope), class);
+                if let (Some(&owner), Some(behind)) = (owner, behind) {
+                    below.forwards.entry(owner).or_default().push(behind[0]);
+                }
+            }
+            for module in &classes.helpers {
+                let parts = classes.parts.get(*module);
+                below
+                    .helpers
+                    .extend(parts.and_then(|parts| parts.first()).copied());
             }
             let methods = below.methods.values_mut().chain(below.tested.values_mut());
             for found in below.classes.values_mut().chain(methods) {
@@ -598,8 +939,13 @@ impl<'a> Index<'a> {
         {
             return None;
         }
+        // The framework runs the block of `get "/rows" do .. end` on an object of the class.
+        let operation = reference.scope.is_some_and(|scope| {
+            self.symbols[(self.base[file as usize] + scope) as usize].kind == SymKind::Op
+        });
         let block = match reference.qualifier.as_deref() {
             None | Some("self") => None,
+            Some(qualifier) if operation && qualifier.starts_with("do:0:") => None,
             Some(qualifier) => Some(facts::ruby_block(qualifier)?),
         };
         let made = block.map_or(0, |(made, _)| made);
@@ -609,25 +955,39 @@ impl<'a> Index<'a> {
             0 => Ids::new(),
             _ => self.ruby_visible(file, name, made, reference.byte),
         };
-        let class = block.map_or("", |(_, class)| class);
-        let types = (!class.is_empty())
-            .then(|| self.ruby_constant(file, reference.scope, class))
-            .flatten();
-        let found = match (&types, inner.is_empty()) {
-            (_, false) => inner,
-            (Some(types), true) => self.ruby_type_members(types, name),
-            (None, true) => Ids::new(),
-        };
-        if !found.is_empty() {
+        if !inner.is_empty() {
             return Some(pick_members(
                 self,
-                found,
+                inner,
                 Confidence::Inferred,
                 reference.arity,
             ));
         }
+        let around = match made {
+            0 => self.owner_type(file, reference.scope).unwrap_or_default(),
+            _ => Ids::new(),
+        };
+        let objects = match block {
+            Some((_, objects)) if self.by_name.contains_key(name) => {
+                self.ruby_objects(file, reference, objects, around.clone())
+            }
+            _ => Vec::new(),
+        };
+        let first = |sure: bool| {
+            let objects = objects.iter().filter(|object| object.1 == sure);
+            objects
+                .map(|(types, _)| {
+                    let (mut found, _) = self.ruby_handed(types, name);
+                    found.retain(|&mut method| self.ruby_takes(method, reference.arity));
+                    found
+                })
+                .find(|found| !found.is_empty())
+                .map(|found| pick_members(self, found, Confidence::Inferred, reference.arity))
+        };
+        if let Some(stated) = first(true) {
+            return Some(stated);
+        }
         if made == 0 {
-            let around = self.owner_type(file, reference.scope).unwrap_or_default();
             let mut found: Ids = around
                 .iter()
                 .flat_map(|&class| self.members(class, name))
@@ -645,7 +1005,17 @@ impl<'a> Index<'a> {
                 }
             }
             if !found.is_empty() {
-                return Some(self.ruby_own(file, found, reference.arity));
+                let own = self.ruby_own(file, found, reference.arity);
+                // The block can run on another object, `Api.define do load end`.
+                return Some(match (own, block) {
+                    (Outcome::Targets(mut targets, _), Some(_)) => {
+                        targets
+                            .iter_mut()
+                            .for_each(|target| target.1 = Confidence::Inferred);
+                        Outcome::Targets(targets, Confidence::Inferred)
+                    }
+                    (own, _) => own,
+                });
             }
             let found = self.ruby_visible(file, name, made, reference.byte);
             if !found.is_empty() {
@@ -661,11 +1031,17 @@ impl<'a> Index<'a> {
                 return Some(mixed);
             }
         }
-        block?;
-        if !class.is_empty() && types.is_none() {
+        let innermost = block?.1.split('<').next().unwrap_or_default();
+        if !innermost.is_empty()
+            && !innermost.starts_with('&')
+            && self
+                .ruby_constant(file, reference.scope, innermost)
+                .is_none()
+        {
             return Some(Outcome::External);
         }
-        Some(self.ruby_named(file, reference))
+        let guess = first(false).or_else(|| self.ruby_helped(file, reference));
+        Some(guess.unwrap_or_else(|| self.ruby_named(file, reference)))
     }
 
     /// The only method of that name which takes the arguments, for a block on an unknown object:
@@ -678,17 +1054,20 @@ impl<'a> Index<'a> {
         if CORE.contains(&name) || super::is_common_member(name) {
             return Outcome::Unresolved;
         }
-        let beside: Ids = self
-            .ruby_alone(file, facts, name)
-            .into_iter()
-            .filter(|&local| {
-                self.ruby_def(file, local)
-                    .and_then(|(_, beside)| beside)
-                    .is_some_and(|beside| beside.contains(&reference.byte))
-            })
-            .map(|local| self.base[file as usize] + local)
-            .filter(|&method| self.ruby_takes(method, reference.arity))
-            .collect();
+        // Helpers of the file in some block: of a block beside it, else of any, before those of
+        // another file.
+        let (mut beside, mut near) = (Ids::new(), Ids::new());
+        for local in self.ruby_alone(file, facts, name) {
+            let method = self.base[file as usize] + local;
+            if self.ruby_takes(method, reference.arity)
+                && let Some((_, Some(around))) = self.ruby_def(file, local)
+            {
+                near.push(method);
+                if around.contains(&reference.byte) {
+                    beside.push(method);
+                }
+            }
+        }
         if !beside.is_empty() {
             return pick(&beside, Confidence::Inferred);
         }
@@ -698,6 +1077,9 @@ impl<'a> Index<'a> {
             .map_or(&[][..], |named| named.as_slice());
         if named.len() > SEVERAL || self.ruby_classes().others.contains(name) {
             return Outcome::Unresolved;
+        }
+        if !near.is_empty() {
+            return pick(&near, Confidence::Inferred);
         }
         let found: Ids = named
             .iter()
@@ -744,7 +1126,7 @@ impl<'a> Index<'a> {
 
     /// A module, or a class with classes below it, calls what these have: `ready?` in `module Dsl`
     /// that `class Api` includes, also from another module that it includes.
-    fn ruby_mixed(&self, file: u32, reference: &Ref) -> Option<Outcome> {
+    pub(super) fn ruby_mixed(&self, file: u32, reference: &Ref) -> Option<Outcome> {
         let name = reference.name.as_str();
         self.by_name.get(name)?;
         let classes = self.ruby_classes();
@@ -796,7 +1178,10 @@ impl<'a> Index<'a> {
             Outcome::External => return outcome,
             Outcome::Targets(targets, _) => targets,
             Outcome::Ambiguous | Outcome::Unresolved => {
-                return self.ruby_mixed(file, reference).unwrap_or(outcome);
+                return self
+                    .ruby_mixed(file, reference)
+                    .or_else(|| self.ruby_helped(file, reference))
+                    .unwrap_or(outcome);
             }
         };
         targets.retain(|&mut (symbol, _)| {
@@ -815,6 +1200,7 @@ impl<'a> Index<'a> {
         }
         if targets.is_empty() {
             self.ruby_mixed(file, reference)
+                .or_else(|| self.ruby_helped(file, reference))
                 .unwrap_or(Outcome::Unresolved)
         } else {
             Outcome::Targets(targets, Confidence::Inferred)
@@ -871,21 +1257,47 @@ impl<'a> Index<'a> {
 
 /// The least and the greatest number of arguments: keywords count as one hash, a block not at all.
 fn parameters(signature: &str) -> Option<(usize, usize)> {
-    if signature.contains('…') || !signature.starts_with("def ") {
+    if signature.contains('…') {
         return None;
+    }
+    if !signature.starts_with("def ") {
+        return made_parameters(signature).map(listed_parameters);
     }
     let Some(open) = signature.find('(') else {
         return Some((0, 0));
     };
     let close = super::chains::closing(signature.as_bytes(), open, b'(', b')')?;
+    Some(listed_parameters(&signature[open + 1..close]))
+}
+
+/// The parameters of `define_method(name) do |path, &block|`, none without `|`.
+fn made_parameters(signature: &str) -> Option<&str> {
+    let made = &signature[signature.find("define_")?..];
+    if ["->", "lambda", "proc", "Proc"]
+        .iter()
+        .any(|value| made.contains(value))
+    {
+        return None;
+    }
+    let block = [" do", " {"]
+        .iter()
+        .filter_map(|open| Some(made.find(open)? + open.len()))
+        .min()?;
+    match made[block..].trim_start().strip_prefix('|') {
+        Some(list) => list.split_once('|').map(|(list, _)| list),
+        None => Some(""),
+    }
+}
+
+fn listed_parameters(list: &str) -> (usize, usize) {
     let (mut required, mut total, mut keywords) = (0, 0, false);
-    let (mut depth, mut start) = (0_usize, open + 1);
-    for (at, byte) in signature.bytes().enumerate().take(close + 1).skip(open + 1) {
+    let (mut depth, mut start) = (0_usize, 0);
+    for (at, byte) in list.bytes().chain(*b",").enumerate() {
         match byte {
             b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' if depth > 0 => depth -= 1,
-            b',' | b')' if depth == 0 => {
-                let item = signature[start..at].trim();
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 || at == list.len() => {
+                let item = list[start..at].trim();
                 start = at + 1;
                 if item.is_empty() || item.starts_with('&') {
                     continue;
@@ -906,7 +1318,7 @@ fn parameters(signature: &str) -> Option<(usize, usize)> {
             _ => {}
         }
     }
-    Some((required, total + usize::from(keywords)))
+    (required, total + usize::from(keywords))
 }
 
 #[cfg(test)]
@@ -923,6 +1335,14 @@ mod tests {
             ("def save(a, *rest)", Some((1, 255))),
             ("def save(a = [1, 2], b)", Some((1, 2))),
             ("def save(a, …", None),
+            ("define_method(name) { |a, b = 1| a }", Some((1, 2))),
+            ("define_method :\"#{name}=\" do |a|", Some((1, 1))),
+            (
+                "%i[a b].each { |name| define_method(name) { 1 } }",
+                Some((0, 0)),
+            ),
+            ("define_method(name, &block)", None),
+            ("define_method :a, ->(b) { b }", None),
         ] {
             assert_eq!(parameters(signature), expected, "{signature}");
         }

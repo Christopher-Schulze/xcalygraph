@@ -175,6 +175,9 @@ fn builtin_passes(given: &str, wanted: &str) -> Option<bool> {
     (!shared).then_some(false)
 }
 
+/// The mark of a function that only gives the new name of another one.
+pub(super) const DEPRECATED: &str = "@deprecate ";
+
 /// More methods than an answer names; the caller then names none.
 const METHODS: usize = 4;
 
@@ -196,7 +199,8 @@ pub(super) struct JuliaModules<'a> {
 /// A method as its signature shows it.
 struct Method<'t> {
     /// The type parameters of `Table{K, V}(n)`: it runs for as many only, `Table{Int, Row}(3)`.
-    curly: usize,
+    /// The text of each one that is no variable, `Table{K, Row}(n) where K`.
+    curly: Vec<Option<&'t str>>,
     parameters: Vec<Parameter<'t>>,
     /// Long signatures keep the names of their parameters only.
     whole: bool,
@@ -206,6 +210,8 @@ struct Method<'t> {
 struct Parameter<'t> {
     /// The type without its parameters; nothing for any value.
     kind: Option<&'t str>,
+    /// The type as it is written.
+    written: &'t str,
     /// `AbstractArray{Pair}`, `Tuple{}`: the type alone does not say that a value fits.
     limited: bool,
     optional: bool,
@@ -217,6 +223,8 @@ struct Parameter<'t> {
 pub(super) struct Followed {
     /// Names of types that led to other names.
     aliases: usize,
+    /// The type parameters that such a name sets: `Forward` of `const MinHeap{T} = Heap{T, Forward}`.
+    curly: Vec<Option<String>>,
     /// The call names a type, which of its constructors runs is open.
     pub(super) open: bool,
 }
@@ -255,10 +263,12 @@ impl<'a> Index<'a> {
             });
         // `const Graph = SimpleGraphs.SimpleGraph`: the call makes a `SimpleGraph`.
         if followed.aliases < 3
-            && let Some((meant, curly)) =
+            && let Some((meant, set)) =
                 self.julia_alias(file, imports, &reference.name, outcome, curly)
         {
+            let curly = if set.is_empty() { curly } else { set.len() };
             followed.aliases += 1;
+            followed.curly = set;
             let mut renamed = reference.clone();
             renamed.name = meant.into();
             renamed.qualifier = None;
@@ -326,8 +336,23 @@ impl<'a> Index<'a> {
                 continue;
             }
             let method = method(&symbol.signature, &symbol.name);
-            let runs = method.as_ref().is_none_or(|method| {
-                if method.curly != curly || !takes(method, reference.arity) {
+            let deprecated = symbol.signature.contains(DEPRECATED);
+            let runs = method.as_ref().map_or(!deprecated, |method| {
+                if method.curly.len() != curly || !takes(method, reference.arity) {
+                    return false;
+                }
+                // `Heap{T, Reverse}()` is no `Heap{Int, Forward}()`.
+                if followed
+                    .curly
+                    .iter()
+                    .zip(&method.curly)
+                    .any(|(set, wanted)| {
+                        let set = set.as_deref().zip(*wanted);
+                        set.is_some_and(|(set, wanted)| {
+                            self.julia_same_type(symbol.file, candidate, set, wanted) == Some(false)
+                        })
+                    })
+                {
                     return false;
                 }
                 let mut proven = false;
@@ -335,14 +360,22 @@ impl<'a> Index<'a> {
                     let Some(parameter) = method.at(position) else {
                         break;
                     };
-                    let wanted = self.julia_kind(symbol.file, candidate, parameter.kind);
-                    match self.julia_passes(argument, wanted) {
-                        Some(passes) if !passes => return false,
-                        passes => proven |= passes.is_some() && matches!(wanted, Kind::Project(_)),
+                    let mut wanted = Vec::new();
+                    self.julia_kinds(symbol.file, candidate, &parameter, 0, &mut wanted);
+                    let passes: Vec<Option<bool>> = wanted
+                        .iter()
+                        .map(|&wanted| self.julia_passes(argument, wanted))
+                        .collect();
+                    if passes.iter().all(|passes| *passes == Some(false)) {
+                        return false;
                     }
+                    proven |= wanted.iter().zip(passes).any(|(wanted, passes)| {
+                        passes == Some(true) && matches!(wanted, Kind::Project(_))
+                    });
                 }
-                // `Base.copy(s::Stack)` adds to a function of Julia, which takes anything.
-                proven || !symbol.signature.contains(&extended)
+                // `Base.copy(s::Stack)` adds to a function of Julia, which takes anything, and the
+                // name of a deprecated function may be one of Julia as well.
+                proven || !deprecated && !symbol.signature.contains(&extended)
             });
             if runs {
                 accepting.push((candidate, method));
@@ -359,6 +392,7 @@ impl<'a> Index<'a> {
                                     (*other, stricter),
                                     (*candidate, method),
                                     &arguments,
+                                    &followed.curly,
                                 )
                             },
                         )
@@ -372,9 +406,8 @@ impl<'a> Index<'a> {
             ([], None) => candidates
                 .iter()
                 .all(|&candidate| {
-                    self.symbols[candidate as usize]
-                        .signature
-                        .contains(&extended)
+                    let signature = self.symbols[candidate as usize].signature;
+                    signature.contains(&extended) || signature.contains(DEPRECATED)
                 })
                 .then_some(Outcome::External),
             ([only], _) => Some(targets_of(&[*only], Confidence::Exact)),
@@ -394,8 +427,8 @@ impl<'a> Index<'a> {
         }
     }
 
-    /// The type behind a constant that only gives it another name, and how many of its parameters
-    /// a call with `curly` parameters of the constant names.
+    /// The type behind a constant that only gives it another name, and the parameters that the
+    /// constant sets, with nothing for those of a call; none if it writes no parameters.
     fn julia_alias(
         &self,
         file: u32,
@@ -403,7 +436,7 @@ impl<'a> Index<'a> {
         name: &str,
         outcome: &Outcome,
         curly: usize,
-    ) -> Option<(&str, usize)> {
+    ) -> Option<(&str, Vec<Option<String>>)> {
         let constant = match outcome {
             // `MinHeap{Int}()` never runs `MinHeap(xs)`, which has no parameters.
             Outcome::Targets(targets, _) if curly == 0 => match targets.as_slice() {
@@ -441,12 +474,17 @@ impl<'a> Index<'a> {
         if curly < own_parameters(signature) {
             return None;
         }
-        let (_, value) = signature.split_once('=')?;
+        let (name_of, value) = signature.split_once('=')?;
         let value = value.split('#').next().unwrap_or(value).trim();
+        let own = curly_of(name_of).unwrap_or_default();
+        let set = curly_of(value).unwrap_or_default().into_iter();
+        let set = set
+            .map(|text| (!own.contains(&text)).then(|| text.to_owned()))
+            .collect();
         let path = head(value);
         let meant = path.rsplit('.').next().unwrap_or(path);
         (is_julia_nominal_type(path) && meant != name && meant.starts_with(char::is_uppercase))
-            .then_some((meant, parameters_of(value).unwrap_or(curly)))
+            .then_some((meant, set))
     }
 
     fn julia_modules(&self) -> &JuliaModules<'a> {
@@ -740,6 +778,73 @@ impl<'a> Index<'a> {
         }
     }
 
+    /// What the only constant of this name in the package stands for.
+    fn julia_constant(&self, file: u32, name: &str) -> Option<&'static str> {
+        let own = package(&self.input.files[file as usize].path);
+        let mut constants = self.by_name.get(name)?.iter().filter_map(|&symbol| {
+            let symbol = &self.symbols[symbol as usize];
+            (symbol.kind == SymKind::Const
+                && self.file_type(symbol.file) == Some(FileType::Julia)
+                && package(&self.input.files[symbol.file as usize].path) == own)
+                .then(|| symbol.signature.as_str())
+        });
+        let signature = constants.next().filter(|_| constants.next().is_none())?;
+        let (_, value) = signature.split_once('=')?;
+        Some(value.split('#').next().unwrap_or(value).trim())
+    }
+
+    /// The types that a parameter takes: several for `Union{Row, Bin}` and for
+    /// `const Any2 = Union{Row, Bin}`.
+    fn julia_kinds<'t>(
+        &self,
+        file: u32,
+        method: u32,
+        parameter: &Parameter<'t>,
+        depth: usize,
+        found: &mut Vec<Kind<'t>>,
+    ) {
+        let single = self.julia_kind(file, method, parameter.kind);
+        let union = if single != Kind::Unknown || depth > 3 {
+            None
+        } else if parameter.kind == Some("Union") {
+            Some(parameter.written)
+        } else {
+            parameter
+                .kind
+                .and_then(|name| self.julia_constant(file, name))
+                .filter(|value| value.starts_with("Union{"))
+        };
+        let Some(parts) = union.and_then(curly_of).filter(|parts| !parts.is_empty()) else {
+            found.push(single);
+            return;
+        };
+        for written in parts {
+            let part = Parameter {
+                kind: Some(head(written)).filter(|kind| is_julia_nominal_type(kind)),
+                written,
+                ..*parameter
+            };
+            self.julia_kinds(file, method, &part, depth + 1, found);
+        }
+    }
+
+    /// Whether two type parameters are the same type; nothing if the text does not tell.
+    fn julia_same_type(&self, file: u32, method: u32, one: &str, two: &str) -> Option<bool> {
+        if one == two {
+            return Some(true);
+        }
+        let kind = |text: &str| {
+            let name = head(text);
+            let name = self.julia_constant(file, name).map_or(name, head);
+            match self.julia_kind(file, method, Some(name)) {
+                Kind::Builtin(name) => Kind::Builtin(builtin_name(name)),
+                Kind::Project(symbol) => Kind::Project(symbol),
+                Kind::Unknown => Kind::Unknown,
+            }
+        };
+        (self.julia_passes(kind(one), kind(two)) == Some(false)).then_some(false)
+    }
+
     /// The type of a parameter, read in the file of the method.
     fn julia_kind<'t>(&self, file: u32, method: u32, kind: Option<&'t str>) -> Kind<'t> {
         let Some(name) = kind else {
@@ -870,11 +975,21 @@ impl<'a> Index<'a> {
         (stricter_symbol, stricter): (u32, &Method),
         (other_symbol, other): (u32, &Method),
         arguments: &[Kind],
+        curly: &[Option<String>],
     ) -> bool {
         if !stricter.whole || !other.whole {
             return false;
         }
         let mut narrower = false;
+        // `Heap{T, Forward}()` runs instead of `Heap{T, O}()`.
+        for (set, (first, second)) in curly.iter().zip(stricter.curly.iter().zip(&other.curly)) {
+            match (set, first, second) {
+                (Some(set), Some(first), None) if set == first => narrower = true,
+                (_, None, None) => {}
+                _ if first == second => {}
+                _ => return false,
+            }
+        }
         for (position, &argument) in arguments.iter().enumerate() {
             let (Some(first), Some(second)) = (stricter.at(position), other.at(position)) else {
                 return false;
@@ -980,15 +1095,24 @@ fn head(name: &str) -> &str {
 fn own_parameters(signature: &str) -> usize {
     signature
         .split_once('=')
-        .and_then(|(name, _)| parameters_of(name))
-        .unwrap_or(0)
+        .and_then(|(name, _)| curly_of(name))
+        .map_or(0, |parameters| parameters.len())
 }
 
-/// 2 for `Heap{T, Forward}`; nothing without brackets.
-fn parameters_of(written: &str) -> Option<usize> {
+/// `T` and `Forward` of `Heap{T, Forward}`; nothing without brackets.
+fn curly_of(written: &str) -> Option<Vec<&str>> {
     let open = written.find('{')?;
     let end = open + closing(&written[open..])?;
-    Some(split(&written[open + 1..end - 1])?.len())
+    let parts = split(&written[open + 1..end - 1])?;
+    Some(parts.into_iter().map(str::trim).collect())
+}
+
+/// The name of a built-in type as the table writes it.
+fn builtin_name(name: &str) -> &'static str {
+    BUILTIN
+        .iter()
+        .find(|(known, _)| *known == name)
+        .map_or("", |(known, _)| known)
 }
 
 /// `inc!(ct::Accumulator{T, V}, x, n = 1) where {T, V} = …`, `function Stack{T}(xs...) where T`.
@@ -1001,15 +1125,19 @@ fn method<'t>(signature: &'t str, name: &str) -> Option<Method<'t>> {
         .then_some(at + name.len())
     })?;
     let mut rest = &signature[start..];
-    let mut curly = 0;
+    let mut curly = Vec::new();
     if rest.starts_with('{') {
-        let end = closing(rest)?;
-        curly = split(&rest[1..end - 1])?.len();
-        rest = &rest[end..];
+        curly = curly_of(rest)?;
+        rest = &rest[closing(rest)?..];
     }
     let end = closing(rest.starts_with('(').then_some(rest)?)?;
     let (list, behind) = (&rest[1..end - 1], &rest[end..]);
     let variables = variables(behind);
+    let curly = curly.into_iter().map(|text| {
+        let free = variables.iter().any(|(variable, _)| *variable == text);
+        (!free).then_some(text)
+    });
+    let curly = curly.collect();
     let mut parameters = Vec::new();
     for part in split(list)? {
         let (part, default) = match part.split_once('=') {
@@ -1047,6 +1175,7 @@ fn method<'t>(signature: &'t str, name: &str) -> Option<Method<'t>> {
         };
         parameters.push(Parameter {
             kind: kind.filter(|kind| is_julia_nominal_type(kind)),
+            written: written.unwrap_or_default(),
             limited,
             optional: default,
             variadic,
@@ -1197,7 +1326,7 @@ mod tests {
                 "{signature}"
             );
             assert_eq!(
-                method.map(|method| method.curly),
+                method.map(|method| method.curly.len()),
                 Some(curly),
                 "{signature}"
             );

@@ -5988,6 +5988,22 @@ pub fn type_name(text: &str) -> String {
     name.strip_suffix("::").unwrap_or(name).to_owned()
 }
 
+/// `Row.Cell` of `Row<[Int]>.Cell<A>`.
+pub fn without_type_arguments(text: &str) -> String {
+    let (mut plain, mut depth, mut before) = (String::with_capacity(text.len()), 0_usize, ' ');
+    for ch in text.chars() {
+        match ch {
+            '<' => depth += 1,
+            // The arrow of a function type closes nothing.
+            '>' if before != '-' && depth > 0 => depth -= 1,
+            _ if depth == 0 => plain.push(ch),
+            _ => {}
+        }
+        before = ch;
+    }
+    plain
+}
+
 /// Owning wrappers of the Rust standard library, transparent in the types of values.
 pub const RUST_WRAPPERS: [&str; 12] = [
     "Box",
@@ -6081,6 +6097,10 @@ fn is_null_alternative(path: &str, alternative: &str) -> bool {
 pub fn declared_type(path: &str, text: &str) -> Option<String> {
     if path.ends_with(".go") {
         return Some(crate::domain::go_text::shape(text));
+    }
+    // Swift `Row<Int>.Cell` is no `Row`.
+    if path.ends_with(".swift") && text.contains(">.") {
+        return Some(type_name(&without_type_arguments(text)));
     }
     let normalized = facts::normalize_space(text);
     if path.ends_with(".rs") && full_rust_type(&normalized) {

@@ -641,6 +641,7 @@ pub fn decode(decoder: &mut Decoder) -> DecodeResult<Facts> {
             | SourceIdentityKind::AnonymousBodies
             | SourceIdentityKind::CallChains
             | SourceIdentityKind::LuaMembers
+            | SourceIdentityKind::LuaTables
             | SourceIdentityKind::PowerShellDeclarations
             | SourceIdentityKind::CommonJsExport => 1,
             SourceIdentityKind::CommonJsRequire

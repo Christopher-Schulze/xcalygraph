@@ -588,20 +588,21 @@ Bare doc mentions accept ASCII capitalization variants of lowercase Common Lisp 
 
 ### Values and overloads by language
 
-An overload leaves only when the language forbids to pass an argument to its parameter. One that is left is exact if the class of the receiver is, several are inferred, and a name that the text does not explain leaves all of them. Reading of arguments ends at 32 nested brackets.
+An overload leaves only when the language forbids to pass an argument to its parameter. One that is left is exact if the class of the receiver is, several are inferred, and a name that the text does not explain leaves all of them. Reading of arguments ends at 32 nested brackets and 32 arguments.
 
 | language | what decides |
 |----------|--------------|
-| Java | methods of the class and of all classes above it; a method of variable arity only where no other takes the arguments; `null` and a lambda go to the narrower type; bodies of anonymous classes and enum constants belong to their type; `bind(row).to(..)` follows the overload that `bind` was found to be |
-| C# | the better conversion for each argument, implicit conversions that a class declares, the number of parameters of a delegate, `params` lists (also as `ReadOnlySpan<T>`), optional and named arguments; of two methods for the same types the one without type parameters; an unknown argument does not tell `object` from `T` |
+| Java | methods of the class and of all classes above it; a method of variable arity only where no other takes the arguments; `null` and a lambda go to the narrower type; bodies of anonymous classes and enum constants belong to their type; `bind(row).to(..)` follows the overload that `bind` was found to be; what a factory or constant of the platform gives (`Calendar.getInstance()`, `Thread.State.NEW`) is no class of the project |
+| C# | the better conversion for each argument, implicit conversions that a class declares, the number of parameters of a delegate, `params` lists (also as `ReadOnlySpan<T>`), optional and named arguments; of two methods for the same types the one without type parameters; an unknown argument does not tell `object` from `T`; a method whose type parameters no argument tells is left out, a lambda without written types tells its result alone; nothing but a function becomes a delegate; `[OverloadResolutionPriority]` comes first; the type of the receiver picks the extension, a method of the type comes before every extension; `Token.Same(1)` means `Token`, not `Token<T>`; with an argument of unknown type `T` comes before `object`, inferred |
+| C++ | a call through a base runs the methods with the same parameter types, no other overload; a class in a function has its name there alone |
 | Kotlin, Scala | named arguments, default values, the receiver of an extension, a lambda behind the brackets |
-| Swift | labels, default values, trailing closures and the forms of the arguments (`src/resolve/swift_overloads.rs`); an `extension` of the project on a standard type serves values of that type (`src/resolve/swift_types.rs`); a type parameter hides every type of its name and has the members of its constraint; a nested type is visible by its bare name only inside the types around it |
-| Pascal | the parameters that fit best, sets and open arrays by the first element, types of the classes above and around |
+| Swift | labels, default values, trailing closures and the forms of the arguments (`src/resolve/swift_overloads.rs`); an `extension` of the project on a standard type serves values of that type (`src/resolve/swift_types.rs`); a type parameter hides every type of its name and has the members of its constraint; a nested type is visible by its bare name only inside the types around it; a local value hides a function; `Row<Int>.Fault.lost(..)` behind `catch` is the case |
+| Pascal | the parameters that fit best, sets and open arrays by the first element, types of the classes above and around; `Bits shr 3` is a whole number, a record is never `nil` |
 | Julia | number and types of the arguments over all files of a package; `xs...` is a tuple only if nothing binds the name again, `f(x for x in xs)` passes one generator |
-| Ruby | the class of a block that runs on another object (`instance_eval`, `Class.new`), names made by `attr_reader`, `alias` and `def_delegators`, what a block yields. Beyond 64 methods of one name in a class, 256 helpers of one name in a test file or 1,024 values of one name in a scope a call stays unresolved |
+| Ruby | the class of a block that runs on another object (`instance_eval`, `Class.new`), names made by `attr_reader`, `alias` and `def_delegators`, what a block yields. Beyond 64 methods of one name in a class, 256 helpers of one name in a test file or 1,024 values of one name in a scope a call stays unresolved Names in a constant of another file (`HTTP::METHODS.each { define_method }`) and classes that hand every method on count too; `row.keep` runs the method of the object, `row.class.keep` that of the class |
 | PHP | documented and declared types, written-out names, `instanceof` and checks that leave the function, also compared with `true` or `false`; every closure has its own names, `use` and arrow functions take those around them along |
 | Fortran | bindings of a type and its parents, generic names by type, kind and rank; the interface of an external procedure stands for its only definition in the tree |
-| Lua | tables by the scope that made them, `setmetatable`, functions under another name (`Map.keys = tablex.keys`), methods made in a loop over names that the file lists (`src/extract/lua_values.rs`) |
+| Lua | tables by the scope that made them, `setmetatable`, functions under another name (`Map.keys = tablex.keys`), methods made in a loop over names that the file lists (`src/extract/lua_values.rs`), members of made tables, a table by a computed key, a parameter by all methods that are called on it |
 | Elixir, Erlang | name and number of arguments; `use` inside of a macro (`quote do use Store end`) counts for the modules that use the macro, not for the one that declares it |
 | OCaml | the last binding in front of the use, operators included; a module opened in an expression counts there; of definitions that the build chooses between (`[@@@if ..]`, `[%%if ..]`) all are named, inferred |
 | Zig | `const Self = @This();` means the innermost container around it |
@@ -1065,7 +1066,7 @@ The retained timing artifacts and exact source identities are required when comp
 
 ### Relation accuracy
 
-Measured 2026-12-29 on a development snapshot based on `554f2c4` with extraction 359 and resolution 308. The SHA-256 of `git diff --unified=0 554f2c4 -- src` was `ac95a627ea00684ea6aaabe3d3bed5eaa61d8accfb5a300582434052ddfe90cf`. These results include unpublished source changes. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
+Measured 2026-12-29 with extraction 360 and resolution 309. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
 
 Recall counts distinct reference pairs found. Exact and inferred count right/wrong claims, including compiler-confirmed targets whose caller remains unproven in the compiler index comparison. Unjudged counts explicit unknown verdicts outside precision. Files counts extracted files of all roles across the project. Oracle scope differs by language. SQL lacks a pinned run. Bash, Groovy, Kotlin and Scala lack comparable totals.
 
@@ -1076,10 +1077,10 @@ Recall counts distinct reference pairs found. Exact and inferred count right/wro
 | blade | laravel.io | 668/668 | 520/0 | 152/0 | 91 | 563 |
 | c | lua | 1587/1587 | 3331/0 | 40/0 | 9757 | 109 |
 | cobol | cobol-programming-course | 1036/1036 | 984/0 | 2/0 | 0 | 362 |
-| cpp | leveldb | 1140/1157 | 1951/0 | 792/64 | 4965 | 147 |
+| cpp | leveldb | 1140/1157 | 1953/0 | 789/29 | 4943 | 147 |
 | csharp | eshoponweb | 284/287 | 372/0 | 49/0 | 71 | 426 |
 | csharp | mediatr | 410/416 | 610/0 | 93/5 | 542 | 192 |
-| csharp | serilog † | 3180/3346 | 5614/0 | 1371/327 | 1002 | 1052 |
+| csharp | serilog † | 3182/3346 | 5729/0 | 1287/148 | 953 | 1052 |
 | dart | http † | 2220/2276 | 3118/0 | 297/0 | 443 | 641 |
 | dart | shelf | 310/324 | 331/0 | 23/0 | 137 | 191 |
 | ejs | ejs-sample † | 8/8 | 8/0 | 0/0 | 0 | 8 |
@@ -1092,23 +1093,23 @@ Recall counts distinct reference pairs found. Exact and inferred count right/wro
 | fortran | json-fortran | 821/833 | 892/0 | 86/0 | 803 | 109 |
 | go | cobra | 619/619 | 2533/0 | 1/0 | 6 | 63 |
 | go | sqlc | 6035/6035 | 11018/0 | 676/0 | 98 | 852 |
-| java | gson | 2851/2871 | 7606/0 | 426/64 | 510 | 305 |
-| java | guice † | 6641/6919 | 14175/0 | 4274/68 | 2382 | 752 |
+| java | gson | 2851/2871 | 7614/0 | 418/53 | 510 | 305 |
+| java | guice † | 6641/6919 | 14193/0 | 4256/47 | 2380 | 752 |
 | javascript | axios | 192/201 | 723/0 | 0/0 | 298 | 511 |
 | javascript | express | 63/64 | 92/0 | 1/0 | 528 | 187 |
 | jinja | ansible-role-mysql † | 65/65 | 61/0 | 6/0 | 0 | 37 |
 | jinja | ansible-role-nginx | 54/54 | 23/0 | 32/0 | 0 | 31 |
-| julia | Distances.jl † | 164/165 | 183/0 | 458/0 | 90 | 22 |
-| julia | datastructures.jl | 455/486 | 675/0 | 473/11 | 744 | 123 |
+| julia | Distances.jl † | 167/168 | 190/0 | 432/0 | 101 | 22 |
+| julia | datastructures.jl | 626/644 | 904/0 | 544/4 | 616 | 123 |
 | lisp | cl-ppcre † | 224/230 | 451/0 | 48/0 | 299 | 30 |
 | lisp | hunchentoot | 323/329 | 443/0 | 54/0 | 316 | 41 |
-| lua | argparse † | 148/173 | 67/0 | 110/8 | 18 | 30 |
-| lua | penlight | 832/1004 | 937/0 | 178/12 | 458 | 198 |
+| lua | argparse † | 166/170 | 67/0 | 139/0 | 19 | 30 |
+| lua | penlight | 872/947 | 942/0 | 233/5 | 486 | 198 |
 | objc | afnetworking | 240/241 | 674/0 | 4/0 | 366 | 147 |
 | ocaml | ocaml-containers † | 1448/1452 | 1946/0 | 23/0 | 2397 | 317 |
 | ocaml | ocaml-uri | 335/339 | 334/0 | 0/0 | 90 | 32 |
-| pascal | HashLib4Pascal † | 1302/1307 | 1788/0 | 143/7 | 1090 | 282 |
-| pascal | horse | 96/97 | 149/0 | 2/0 | 5050 | 369 |
+| pascal | HashLib4Pascal † | 1302/1307 | 1792/0 | 140/5 | 1067 | 282 |
+| pascal | horse | 96/97 | 149/0 | 2/0 | 5048 | 369 |
 | php | commonmark † | 3096/3127 | 4786/0 | 778/1 | 60 | 1027 |
 | php | laravel.io | 632/641 | 702/0 | 56/0 | 755 | 563 |
 | php | slim | 531/537 | 1239/0 | 303/0 | 116 | 139 |
@@ -1121,13 +1122,13 @@ Recall counts distinct reference pairs found. Exact and inferred count right/wro
 | razor | razor-pages † | 335/338 | 574/0 | 37/3 | 0 | 351 |
 | robot | robotdemo | 23/23 | 23/0 | 0/0 | 0 | 13 |
 | robot | webdemo † | 21/21 | 21/0 | 0/0 | 0 | 19 |
-| ruby | grape † | 1850/2683 | 1302/0 | 934/24 | 882 | 472 |
-| ruby | rack | 806/962 | 739/0 | 296/8 | 192 | 177 |
+| ruby | grape † | 2223/2579 | 1274/0 | 1346/15 | 1031 | 472 |
+| ruby | rack | 824/962 | 734/0 | 310/4 | 218 | 177 |
 | rust | ripgrep | 3292/3332 | 7479/0 | 2354/2 | 452 | 204 |
 | solidity | solidity-erc721 † | 128/149 | 237/0 | 0/0 | 18 | 76 |
 | solidity | solmate | 92/92 | 149/0 | 0/0 | 1644 | 67 |
-| swift | SwiftFormat † | 3386/3444 | 2354/0 | 2992/187 | 13728 | 702 |
-| swift | swift-argument-parser | 669/714 | 677/0 | 365/31 | 1229 | 255 |
+| swift | SwiftFormat † | 3406/3444 | 2354/0 | 3029/39 | 13785 | 702 |
+| swift | swift-argument-parser | 670/714 | 678/0 | 366/29 | 1226 | 255 |
 | terraform | microservices-demo | 40/40 | 40/0 | 1/0 | 0 | 339 |
 | terraform | terraform-null-label † | 944/944 | 857/0 | 0/0 | 0 | 57 |
 | typescript | hono | 1641/1667 | 4885/0 | 217/0 | 549 | 558 |
@@ -1248,7 +1249,7 @@ Grammars are cargo features (`lang-go`, `lang-rust`; all on by default). Adding 
 Build:
 
 - Toolchain: `rust-toolchain.toml` pins Rust 1.99.1 with rustfmt and clippy; `Cargo.toml` sets `rust-version` to the same release.
-- Profiles: debug (`cargo build`) for the edit-test cycle, with `xxhash-rust` at optimization level 3 so index integrity checks stay fast; `tuning` (release code without link-time optimization, 16 codegen units, incremental) for profiles and the instruction guard: after an edit it builds in 6 s instead of 169 s, bit for bit the same as a fresh build; release for the installed binary and measurement harnesses. Dependencies are optimized in debug builds, because tests spend their time in them, except the ones that are expensive to compile and idle in tests; the tuning profile leaves out documents and updates, which the instruction guard never runs. Build scripts are optimized in debug builds. The grammar build processes enabled languages in link order within its Cargo job and streams the aligned tables into the compressor. Its result per grammar does not depend on the profile or the features: it is stored under a hash of the sources, `build.rs` and the compiler (`.cache/grammars` in this repository, 7 MB, kept across `cargo clean`; `target/grammars` elsewhere) and compiled once for all. The unused parser that such a grammar crate compiles for itself is not optimized in any profile; OCaml is the exception, its interface grammar comes from the crate.
+- Profiles: debug (`cargo build`) for the edit-test cycle, with `xxhash-rust` at optimization level 3 so index integrity checks stay fast; `tuning` (release code without link-time optimization, 16 codegen units, incremental) for profiles and the instruction guard: after an edit it builds in 6 s instead of 169 s, bit for bit the same as a fresh build; release for the installed binary and measurement harnesses. Dependencies are optimized in debug builds, because tests spend their time in them, except the ones that are expensive to compile and idle in tests; the tuning profile leaves out documents and updates, which the instruction guard never runs. Build scripts are optimized in debug builds. Where `sccache` is installed the gate takes dependencies out of its cache (100 MB for all profiles), so a build after `cargo clean` compiles this package alone; export `RUSTC_WRAPPER=sccache` for other builds. Below 10 GiB of free disk the gate removes the incremental state, then this package, then the rest. The grammar build processes enabled languages in link order within its Cargo job and streams the aligned tables into the compressor. Its result per grammar does not depend on the profile or the features: it is stored under a hash of the sources, `build.rs` and the compiler (`.cache/grammars` in this repository, 7 MB, kept across `cargo clean`; `target/grammars` elsewhere) and compiled once for all. The unused parser that such a grammar crate compiles for itself is not optimized in any profile; OCaml is the exception, its interface grammar comes from the crate.
 - Load comes first: a run gets faster by doing less, never by more jobs, threads or processes. Judge a change by retired instructions or processor time (`/usr/bin/time -l`), since wall time follows the other work on the machine.
 - Mutation tests (`mutations_agree`) change every text at each word boundary and compare reader and engine. A text is cut where both sides stand for themselves; a change is read with its part and the next one instead of the whole text. They and the other tests that read thousands of damaged texts leave a proof when they pass (`src/extract/proven.rs`, `target/proven/`), under a hash of `src/extract`, `src/domain`, the fixtures, `vendor`, the build files and the toolchain; the test of one reader leaves out what serves other languages alone. The same texts are read again only when one of these changes. CI and `test.sh --all` set `SILPHSCOPE_PROVE_ALL` and compute everything.
 - Limits: `.cargo/config.toml` defaults to two Cargo jobs and two test threads. Explicit flags or variables override those defaults. The gate uses one Cargo job for all-target Clippy and test compilation to avoid overlapping large processes. Guards and script regressions run sequentially. Edge comparisons use at most two single-worker dumps. Coverage limits nested Rayon work to one thread. Ordinary test children run with one worker. Compiler oracles limit their helper pools locally, including Go, .NET, Solidity, Swift, BEAM, Julia precompilation and OCaml. Thread-count checks set their own pools. These limits do not constrain the installed binary or production timing runs.
@@ -1294,7 +1295,7 @@ Measurements (seconds to minutes; every run keeps identities and raw observation
 - COBOL oracle: `scripts/benchmarks/measure-cobol-oracle.sh CORPUS_OR_DIRECTORY` reads programs, copybooks, JCL, maps and CICS definitions by their rules, copybooks expanded, and compares the relations of every operand.
 - Template oracle: `scripts/benchmarks/measure-template-oracle.sh blade|ejs|jinja CORPUS_OR_DIRECTORY...` reads the views and the code around them with nikic/php-parser and the rules of Laravel (needs PHP with Composer) the tokenizer of EJS and Babel (needs Bun), or the parser of Jinja, `ast` and PyYAML, and compares the relations.
 - Markup oracle: `scripts/benchmarks/measure-markup-oracle.sh razor|xaml CORPUS_OR_DIRECTORY...` compiles every project with the Razor source generator and Roslyn (needs a .NET SDK) and compares the relations of Razor or XAML files; it also asks `show Type.member` for every property that a file uses (`score-markup-members.py`).
-- Accuracy per language: `scripts/benchmarks/measure-accuracy.sh [--record] [LANGUAGE...]` scores the current source against the [relation accuracy](#relation-accuracy) baseline in `scripts/benchmarks/accuracy.tsv`. Additional projects are pinned in `scripts/benchmarks/accuracy-corpora.tsv` and fetched into `research/corpora/`. Compiler and interpreter references are cached under `.cache/references/` by revision and reference scripts. Both modes reject lower recall, lower precision within either confidence class, more wrong claims or empty measurements. Only a successful comparison can update the selected rows with `--record`.
+- Accuracy per language: `scripts/benchmarks/measure-accuracy.sh [--record] [LANGUAGE...]` scores the current source against the [relation accuracy](#relation-accuracy) baseline in `scripts/benchmarks/accuracy.tsv`. Additional projects are pinned in `scripts/benchmarks/accuracy-corpora.tsv` and fetched into `research/corpora/`. Compiler and interpreter references are cached under `.cache/references/` by revision and reference scripts. Both modes reject lower recall, lower precision within either confidence class, more wrong claims or empty measurements. Only a successful comparison can update the selected rows with `--record`, which writes the table above as well.
 - Javac oracle: `scripts/benchmarks/measure-javac-oracle.sh CORPUS_OR_DIRECTORY` compares emitted `calls` and `tests` edges with the method that javac binds (needs a JDK); it separates wrong overloads from wrong methods, counts overriding methods as dispatch, and leaves out calls whose argument types are not on the class path. Evidence per call under `.cache/javac-oracle/run.*/`.
 - Dart oracle: `scripts/benchmarks/measure-dart-oracle.sh CORPUS_OR_DIRECTORY` resolves a copy of the packages with the Dart analyzer (`dart-calls.dart`, dependencies from `dart pub get`) and scores the calls like the Javac oracle.
 - Zig oracle: `scripts/benchmarks/measure-zig-oracle.sh CORPUS_OR_DIRECTORY` asks the language server zls for the definition of every called name (`zig-calls.py`) and scores like the Javac oracle; zls runs no compile-time code, so this is agreement with it, no compiler proof.

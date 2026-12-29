@@ -10,13 +10,19 @@ use crate::domain::filetype::FileType;
 use crate::domain::hash::FastMap;
 
 /// More arguments than any overload needs to be told apart.
-const ARGUMENTS: usize = 8;
+const ARGUMENTS: usize = 32;
 /// Brackets, conditions and operands inside each other that are read; nothing is known of more.
 const DEPTH: usize = 32;
 /// The length of the head of a `for` that is looked back for.
 const LOOP_HEAD: usize = 400;
 /// The length of type arguments that are read. A longer `<` is a comparison.
 const TYPE_ARGUMENTS: usize = 512;
+
+/// The types of C# that are never nothing without a `?`, whatever the file defines.
+const NUMBERS: [&str; 13] = [
+    "bool", "byte", "char", "decimal", "double", "float", "int", "long", "sbyte", "short", "uint",
+    "ulong", "ushort",
+];
 
 /// The language of an argument and how deep the part of it that is read stands.
 #[derive(Clone, Copy)]
@@ -58,8 +64,10 @@ impl Reader {
 /// argument: `=String` for a known type (`=?[]` for some array), `@row.name()` for a path of
 /// variables, fields and calls, `null`, `->` for a lambda or method reference (`->2` with its
 /// parameters) and `?` for anything else. `a|b` is one of both (`c ? a : b`), `+a+b` the result
-/// of an arithmetic operator. `name:` in front of a form is the parameter that a named argument
-/// picks, `<2>` in front of all forms counts the type arguments of a C# call.
+/// of an arithmetic operator. `=#5` is a number of C# or Kotlin with its value, `@n?` a variable
+/// of C# that is declared as `int? n`, `@n??` one that `??` follows. `name:` in front of a form is
+/// the parameter that a named argument picks, `<2>` in front of all forms counts the type
+/// arguments of a C# call.
 pub(super) fn add(
     file_type: FileType,
     source: &str,
@@ -80,8 +88,8 @@ pub(super) fn add(
         &facts.symbols,
         &facts.bindings,
     );
-    if file_type == FileType::Java {
-        arrays.type_fields(&mut facts.fields);
+    if matches!(file_type, FileType::Java | FileType::CSharp) {
+        arrays.type_fields(&mut facts.fields, file_type == FileType::CSharp);
     }
     for reference in &mut facts.refs {
         if reference.kind != RefKind::Call
@@ -319,8 +327,37 @@ pub(super) fn add_conversions(source: &str, texts: &Texts, spans: &Spans, facts:
     }
 }
 
+/// A declaration without what stands in front of it: `[Obsolete("See Load(int)")]` of C# and
+/// `@Named("load(a)")` hold the name of a method, `#endif` is no part of it.
+pub(crate) fn behind_attributes(declaration: &str) -> &str {
+    let mut text = declaration.trim_start();
+    loop {
+        let rest = if text.starts_with('[') {
+            brackets(text).map(|end| &text[end..])
+        } else if let Some(name) = text
+            .strip_prefix('@')
+            .filter(|rest| !rest.starts_with("interface"))
+        {
+            let name = name.trim_start_matches(|ch| is_word(ch) || ch == '.');
+            if name.starts_with('(') {
+                brackets(name).map(|end| &name[end..])
+            } else {
+                Some(name)
+            }
+        } else {
+            text.strip_prefix("#endif")
+        };
+        match rest {
+            Some(rest) if rest.len() < text.len() => text = rest.trim_start(),
+            _ => return text,
+        }
+    }
+}
+
 /// Where the parameter list of the declaration of a method opens: `load(int a)`, `of<T>(T a)`.
 fn list_open(text: &str, name: &str) -> Option<usize> {
+    let skipped = text.len() - behind_attributes(text).len();
+    let text = &text[skipped..];
     let (_, end) = text
         .match_indices(name)
         .map(|(at, _)| (at, at + name.len()))
@@ -329,7 +366,7 @@ fn list_open(text: &str, name: &str) -> Option<usize> {
                 && !text[..at].ends_with(is_word)
                 && text[end..].trim_start().starts_with(['(', '<', '['])
         })?;
-    Some(end + text[end..].find('(')?)
+    Some(skipped + end + text[end..].find('(')?)
 }
 
 /// Adds a binding for each name that a handler or a test of a type declares: `catch (Row row)`,
@@ -379,8 +416,7 @@ pub(super) fn add_names(
                         });
                         only(from..end)
                     }),
-                _ if csharp => Some(only(from..from + block_end(behind))),
-                _ => Some(tested(source, texts, at, from)),
+                _ => Some(tested(source, texts, at, from, csharp)),
             };
             for seen in end.into_iter().flatten() {
                 let start = from - name.len();
@@ -507,10 +543,19 @@ fn only<T>(range: std::ops::Range<T>) -> Vec<std::ops::Range<T>> {
 
 /// Where the name that `value instanceof Row row` declares is seen in Java: in the rest of the
 /// condition and the statement under it. Under `!` it is seen where the test failed: in the `else`
-/// and, if the statement leaves, behind it.
-fn tested(source: &str, texts: &Texts, test: usize, from: usize) -> Vec<std::ops::Range<usize>> {
+/// and, if the statement leaves, behind it. `value is Row row` of C# is seen in the whole block,
+/// but no further than the loop or the lambda whose head or value it stands in.
+fn tested(
+    source: &str,
+    texts: &Texts,
+    test: usize,
+    from: usize,
+    csharp: bool,
+) -> Vec<std::ops::Range<usize>> {
     let bytes = source.as_bytes();
     let (mut depth, mut negated, mut head, mut at) = (0_usize, false, false, test);
+    // The brackets around the test that were left.
+    let mut inner = test..from;
     let condition = loop {
         let Some(before) = at.checked_sub(1) else {
             break None;
@@ -525,6 +570,10 @@ fn tested(source: &str, texts: &Texts, test: usize, from: usize) -> Vec<std::ops
             break None;
         }
         match bytes[at] {
+            b'=' if csharp && depth == 0 && !head && bytes.get(at + 1) == Some(&b'>') => {
+                return only(from..from + end_at(&source[from..], b",;)]}"));
+            }
+            b'}' if csharp && depth == 0 => break None,
             b')' | b']' | b'}' => depth += 1,
             b'(' if depth == 0 => {
                 let before = source[..at].trim_end();
@@ -532,11 +581,26 @@ fn tested(source: &str, texts: &Texts, test: usize, from: usize) -> Vec<std::ops
                 if head && word != "for" {
                     break None;
                 }
+                if csharp {
+                    if matches!(word, "while" | "for") {
+                        break Some((word, at));
+                    }
+                    continue;
+                }
+                let Some(length) = brackets(&source[at..]) else {
+                    return Vec::new();
+                };
+                let level = &source[at + 1..at + length - 1];
+                let place = inner.start.saturating_sub(at + 1)..inner.end - at - 1;
+                if let Some(end) = lost(level, place, negated) {
+                    return only(from..at + 1 + end);
+                }
                 let grouped = ["", "return", "assert", "yield", "throw"].contains(&word);
                 if !grouped {
                     break Some((word, at));
                 }
                 negated ^= before.ends_with('!');
+                inner = at..at + length;
             }
             b'(' | b'[' | b'{' if depth > 0 => depth -= 1,
             b'[' | b'{' => break None,
@@ -546,6 +610,9 @@ fn tested(source: &str, texts: &Texts, test: usize, from: usize) -> Vec<std::ops
     };
     let whole = |text: &str| source.len() - text.len();
     let Some((word, open)) = condition else {
+        if csharp {
+            return only(from..from + block_end(&source[from..]));
+        }
         return only(from..from + statement_end(&source[from..]));
     };
     let Some(length) = brackets(&source[open..]) else {
@@ -558,13 +625,13 @@ fn tested(source: &str, texts: &Texts, test: usize, from: usize) -> Vec<std::ops
     let body = &source[open + length..];
     let under = statement(body, 0);
     let behind = &body[under..];
-    if !negated {
+    if csharp || !negated {
         return only(from..whole(behind));
     }
     let mut seen = only(from..whole(body));
     let other = behind[blank(behind)..].strip_prefix("else");
     let other = other.filter(|other| !other.starts_with(is_word) && word == "if");
-    if word == "while" || leaves(&body[..under]) {
+    if word == "while" || leaves(&body[..under], 0) {
         seen.push(whole(behind)..whole(behind) + block_end(behind));
     } else if let Some(other) = other {
         seen.push(whole(other)..whole(other) + statement(other, 0));
@@ -572,8 +639,33 @@ fn tested(source: &str, texts: &Texts, test: usize, from: usize) -> Vec<std::ops
     seen
 }
 
-/// Whether nothing runs behind a statement of Java: `return;`, `{ log(); throw e; }`.
-fn leaves(text: &str) -> bool {
+/// Where a name that `value instanceof Row row` declares ends inside of a condition, if the condition
+/// as a whole does not declare it: `a && b` does where both hold, `a || b` where both fail. `place`
+/// is the part of the condition with the test, `negated` tells that the name is seen where it fails.
+fn lost(condition: &str, place: std::ops::Range<usize>, negated: bool) -> Option<usize> {
+    let signs = operators(condition)?;
+    let mut others = signs.iter().filter(|(_, sign)| *sign == "||");
+    if !negated {
+        let behind = signs
+            .iter()
+            .find(|(at, sign)| *sign == "||" && *at >= place.end);
+        let end = behind.map_or(condition.len(), |(at, _)| *at);
+        return others.next().map(|_| end);
+    }
+    let from = others
+        .clone()
+        .rfind(|(at, _)| *at < place.start)
+        .map_or(0, |(at, _)| *at);
+    let to = others
+        .find(|(at, _)| *at >= place.end)
+        .map_or(condition.len(), |(at, _)| *at);
+    let both = |(at, sign): &(usize, &str)| *sign == "&&" && (from..to).contains(at);
+    signs.iter().any(both).then_some(place.end)
+}
+
+/// Whether nothing runs behind a statement of Java: `return;`, `{ log(); throw e; }`,
+/// `if (a) return; else throw e;`.
+fn leaves(text: &str, depth: usize) -> bool {
     let mut last = text.trim();
     if let Some(inner) = last
         .strip_prefix('{')
@@ -589,6 +681,19 @@ fn leaves(text: &str) -> bool {
         }
     }
     let word = &last[..last.find(|ch| !is_word(ch)).unwrap_or(last.len())];
+    if depth < DEPTH && last.starts_with('{') {
+        return leaves(last, depth + 1);
+    }
+    if depth < DEPTH && word == "if" {
+        let head = word.len() + blank(&last[word.len()..]);
+        let Some(length) = brackets(&last[head..]) else {
+            return false;
+        };
+        let body = &last[head + length..];
+        let (under, behind) = body.split_at(statement(body, 0));
+        let other = behind[blank(behind)..].strip_prefix("else");
+        return other.is_some_and(|other| leaves(other, depth + 1)) && leaves(under, depth + 1);
+    }
     matches!(word, "break" | "continue" | "return" | "throw" | "yield")
 }
 
@@ -659,11 +764,16 @@ fn statement(text: &str, depth: usize) -> usize {
 
 /// The length of the text up to the `;` that ends the statement.
 fn statement_end(text: &str) -> usize {
+    end_at(text, b";}")
+}
+
+/// The length of the text up to one of the marks outside of brackets, texts and comments.
+fn end_at(text: &str, marks: &[u8]) -> usize {
     let bytes = text.as_bytes();
     let mut at = 0;
     while at < bytes.len() {
         at += match bytes[at] {
-            b';' | b'}' => return at,
+            byte if marks.contains(&byte) => return at,
             b'/' => blank(&text[at..]).max(1),
             b'"' | b'\'' => string(&text[at..]).unwrap_or(1),
             b'(' | b'[' | b'{' => brackets(&text[at..]).unwrap_or(1),
@@ -675,18 +785,7 @@ fn statement_end(text: &str) -> usize {
 
 /// The length of the text up to the bracket that closes the block around it.
 fn block_end(text: &str) -> usize {
-    let bytes = text.as_bytes();
-    let mut at = 0;
-    while at < bytes.len() {
-        at += match bytes[at] {
-            b'}' => return at,
-            b'/' => blank(&text[at..]).max(1),
-            b'"' | b'\'' => string(&text[at..]).unwrap_or(1),
-            b'(' | b'[' | b'{' => brackets(&text[at..]).unwrap_or(1),
-            _ => 1,
-        };
-    }
-    at
+    end_at(text, b"}")
 }
 
 /// Adds one file-level identity with a line `start<TAB>end<TAB>first<TAB>last<TAB>class` per
@@ -731,12 +830,14 @@ struct Declared<'t> {
     byte: u32,
     /// Pairs of brackets, none for a declaration with another type.
     brackets: usize,
+    /// `int? count`
+    optional: bool,
     /// `Row` of `Row<Cell>[] rows`.
     element: &'t str,
 }
 
-/// The arrays of a file by name: `int[] a`, `int a[]`, `int... a`. Bindings keep the type of the
-/// element alone.
+/// The arrays of a file by name: `int[] a`, `int a[]`, `int... a`, and what C# declares as
+/// `int? a`. Bindings keep the type of the element alone.
 struct Arrays<'t>(FastMap<&'t str, Vec<Declared<'t>>>);
 
 impl<'t> Arrays<'t> {
@@ -782,6 +883,7 @@ impl<'t> Arrays<'t> {
                     scope: place(start, name),
                     byte: u32::try_from(start).unwrap_or(NO_BYTE),
                     brackets,
+                    optional: false,
                     element: ["String", "Object", "boolean", "char", "double", "int"]
                         .into_iter()
                         .find(|known| *known == element)
@@ -825,11 +927,29 @@ impl<'t> Arrays<'t> {
                     scope: place(start, name),
                     byte: u32::try_from(start).unwrap_or(NO_BYTE),
                     brackets,
+                    optional: false,
                     element: match element {
                         "" => "?",
                         _ if csharp => csharp_type(element),
                         _ => element,
                     },
+                });
+            }
+        }
+        for at in texts.marks(source, "?").filter(|_| csharp) {
+            let element = last_word(&source[..at]);
+            let rest = source[at + 1..].trim_start();
+            let name = &rest[..rest.find(|ch| !is_word(ch)).unwrap_or(rest.len())];
+            let next = rest[name.len()..].trim_start();
+            let declares = next.starts_with(['=', ';', ',', ')', '{']) && !next.starts_with("==");
+            if declares && !element.is_empty() && !name.is_empty() {
+                let start = source.len() - rest.len();
+                names.entry(name).or_default().push(Declared {
+                    scope: place(start, name),
+                    byte: u32::try_from(start).unwrap_or(NO_BYTE),
+                    brackets: 0,
+                    optional: true,
+                    element,
                 });
             }
         }
@@ -841,17 +961,18 @@ impl<'t> Arrays<'t> {
                     scope: binding.scope,
                     byte: binding.value_byte,
                     brackets: 0,
+                    optional: false,
                     element: "?",
                 });
             }
         }
         for declared in names.values_mut() {
-            declared.sort_unstable_by_key(|it| (it.scope, it.byte, it.brackets));
+            declared.sort_unstable_by_key(|it| (it.scope, it.byte, it.brackets, it.optional));
         }
         Self(names)
     }
 
-    /// The declaration that a name means at a place, if it makes the name an array: the last one
+    /// The declaration that a name means at a place, if its binding misses a part: the last one
     /// before it in the innermost scope that has one.
     fn at(
         &self,
@@ -876,7 +997,7 @@ impl<'t> Arrays<'t> {
                     .filter(|_| symbol.is_none_or(|it| it.kind().is_type())),
             };
             if let Some(found) = found {
-                return (found.brackets > 0).then_some(found);
+                return (found.brackets > 0 || found.optional).then_some(found);
             }
             around = symbol?.parent;
         }
@@ -894,7 +1015,13 @@ impl<'t> Arrays<'t> {
         if form.contains('|') {
             let sides = form.split('|');
             let sides: Vec<String> = sides
-                .map(|side| self.settle(symbols, scope, byte, side))
+                .map(|side| match side.strip_suffix("??") {
+                    Some(left) => match self.settle(symbols, scope, byte, left) {
+                        left if left == "?" => left,
+                        left => left + "??",
+                    },
+                    None => self.settle(symbols, scope, byte, side),
+                })
                 .collect();
             return if sides.iter().any(|side| side == "?") {
                 "?".to_owned()
@@ -919,6 +1046,11 @@ impl<'t> Arrays<'t> {
         let array = self.at(symbols, scope, byte, name);
         match array {
             None if read == 0 => form.to_owned(),
+            Some(array) if array.optional => match (read, behind) {
+                (0, "") => format!("{form}?"),
+                (0, _) => form.to_owned(),
+                _ => "?".to_owned(),
+            },
             Some(array) if array.brackets == read && behind.is_empty() && array.element != "?" => {
                 format!("={}", array.element)
             }
@@ -933,16 +1065,25 @@ impl<'t> Arrays<'t> {
     }
 
     /// Gives the fields of a file that are arrays their whole type, `type:Row[]`, which other files
-    /// read. C# keeps it anyway.
-    fn type_fields(&self, fields: &mut [Fields]) {
+    /// read. C# keeps it anyway, but not that of `int? count`.
+    fn type_fields(&self, fields: &mut [Fields], csharp: bool) {
         for group in fields {
             for (name, kind) in group.names.iter().zip(&mut group.types) {
                 let declared = name.text().and_then(|name| self.0.get(name));
                 let array = declared.into_iter().flatten().find(|it| {
-                    it.scope == Some(group.owner) && it.brackets > 0 && it.element != "?"
+                    it.scope == Some(group.owner)
+                        && if csharp {
+                            it.optional && NUMBERS.contains(&it.element)
+                        } else {
+                            it.brackets > 0 && it.element != "?"
+                        }
                 });
                 if let Some(array) = array.filter(|_| !kind.starts_with(facts::FULL_TYPE_PREFIX)) {
-                    let pairs = "[]".repeat(array.brackets);
+                    let pairs = if array.optional {
+                        "?".to_owned()
+                    } else {
+                        "[]".repeat(array.brackets)
+                    };
                     *kind = format!("{}{}{pairs}", facts::FULL_TYPE_PREFIX, array.element);
                 }
             }
@@ -1362,10 +1503,12 @@ fn operation(text: &str, reader: Reader) -> Option<String> {
         return unknown();
     }
     if let Some(&(at, _)) = signs.iter().find(|(_, sign)| *sign == "??") {
-        return Some(either(
-            reader.part(&text[..at]),
-            reader.part(&text[at + 2..]),
-        ));
+        let mut left = reader.part(&text[..at]);
+        // `count ?? 1` is never nothing, whatever `count` is.
+        if left.starts_with('@') && !left.contains('|') {
+            left.push_str("??");
+        }
+        return Some(either(left, reader.part(&text[at + 2..])));
     }
     let decides = |sign: &str| {
         matches!(
@@ -1406,6 +1549,11 @@ fn operation(text: &str, reader: Reader) -> Option<String> {
     if joins && (everywhere && parts.iter().any(is_text) || parts.first().is_some_and(is_text)) {
         return Some("=String".to_owned());
     }
+    if parts.iter().all(|part| part.starts_with("=#")) {
+        // Past the range of `int` the language decides whether the result wraps around.
+        let small = folded(&signs, &parts).filter(|value| i32::try_from(*value).is_ok());
+        return small.map(|value| format!("=#{value}")).or_else(unknown);
+    }
     let open = parts.iter().any(|part| part == "?");
     if open && !parts.iter().any(|part| part.starts_with('@')) {
         return unknown();
@@ -1413,13 +1561,73 @@ fn operation(text: &str, reader: Reader) -> Option<String> {
     Some(format!("+{}", parts.join("+")))
 }
 
+/// The value of an operation on numbers in the text.
+fn folded(signs: &[(usize, &str)], parts: &[String]) -> Option<i128> {
+    let mut values = parts
+        .iter()
+        .map(|part| part.strip_prefix("=#")?.parse::<i128>().ok());
+    let (mut sum, mut product) = (0_i128, values.next()??);
+    for ((_, sign), value) in signs.iter().zip(values) {
+        let value = value?;
+        match *sign {
+            "*" => product = product.checked_mul(value)?,
+            "/" => product = product.checked_div(value)?,
+            "%" => product = product.checked_rem(value)?,
+            _ => {
+                sum = sum.checked_add(product)?;
+                product = if *sign == "-" {
+                    value.checked_neg()?
+                } else {
+                    value
+                };
+            }
+        }
+    }
+    sum.checked_add(product)
+}
+
+/// The value of `-5`, `0xFF`, `0b1` and `1_000`.
+fn whole_number(text: &str) -> Option<i128> {
+    let digits = text.trim_start_matches(['-', '+', ' ']);
+    let signs = text[..text.len() - digits.len()].matches('-').count();
+    let digits = digits.replace('_', "").to_ascii_lowercase();
+    let value = if let Some(hex) = digits.strip_prefix("0x") {
+        i128::from_str_radix(hex, 16)
+    } else if let Some(bits) = digits.strip_prefix("0b") {
+        i128::from_str_radix(bits, 2)
+    } else {
+        digits.parse()
+    };
+    let value = value.ok()?;
+    if signs % 2 == 1 {
+        value.checked_neg()
+    } else {
+        Some(value)
+    }
+}
+
+/// The type of a number in the text of C# or Kotlin that states none itself.
+pub(crate) fn number_type(value: i128, csharp: bool) -> &'static str {
+    if i32::try_from(value).is_ok() {
+        "int"
+    } else if csharp && u32::try_from(value).is_ok() {
+        "uint"
+    } else if !csharp || i64::try_from(value).is_ok() {
+        "long"
+    } else {
+        "ulong"
+    }
+}
+
+/// `=int` for a number of C# whose value does not count any more.
+fn without_value(form: String) -> String {
+    let value = form.strip_prefix("=#").and_then(|value| value.parse().ok());
+    value.map_or(form, |value| format!("={}", number_type(value, true)))
+}
+
 /// The form of one of two values. `c ? 1 : 2` is no constant any more.
 fn either(left: String, right: String) -> String {
-    let value = |form: String| match form.as_str() {
-        "=small" | "=constant" => "=int".to_owned(),
-        _ => form,
-    };
-    let (left, right) = (value(left), value(right));
+    let (left, right) = (without_value(left), without_value(right));
     if left == right || right == "?" {
         right
     } else if left == "?" || left.contains(':') || right.contains(':') {
@@ -1502,6 +1710,11 @@ fn steps(value: &str, behind: &str) -> String {
 /// The form of an expression of Kotlin.
 pub(crate) fn kotlin_form(argument: &str) -> String {
     Reader::new(FileType::Kotlin).read(argument)
+}
+
+/// The form of the receiver of a call in C#.
+pub(crate) fn csharp_receiver(receiver: &str) -> String {
+    Reader::new(FileType::CSharp).read(receiver)
 }
 
 /// The forms that Kotlin, Scala and Groovy write differently, in the words of [`form`].
@@ -1707,14 +1920,13 @@ fn csharp_form(argument: &str, reader: Reader) -> String {
             .and_then(|list| items(&list[1..list.len() - 1]))
             .map(|list| {
                 list.first()
-                    .map_or("?".to_owned(), |first| reader.part(first))
+                    .map_or("?".to_owned(), |first| without_value(reader.part(first)))
             });
         return element.map_or("?".to_owned(), |element| {
             match element
                 .strip_prefix('=')
                 .filter(|name| !name.contains(['[', '|']))
             {
-                Some("small" | "constant") => "=int[]".to_owned(),
                 Some(name) => format!("={name}[]"),
                 None => "=?[]".to_owned(),
             }
@@ -1736,10 +1948,7 @@ fn csharp_form(argument: &str, reader: Reader) -> String {
     {
         return known("ulong");
     }
-    if text.starts_with(|ch: char| ch.is_ascii_digit())
-        && text.ends_with(['m', 'M', 'u', 'U'])
-        && !text.starts_with("0x")
-    {
+    if text.starts_with(|ch: char| ch.is_ascii_digit()) && text.ends_with(['m', 'M', 'u', 'U']) {
         return known(if text.ends_with(['m', 'M']) {
             "decimal"
         } else {
@@ -1761,7 +1970,19 @@ pub(crate) fn csharp_type(name: &str) -> &str {
     match name {
         "string" => "String",
         "object" | "dynamic" => "Object",
-        "bool" => "boolean",
+        "bool" | "Boolean" => "boolean",
+        "SByte" => "sbyte",
+        "Byte" => "byte",
+        "Int16" => "short",
+        "UInt16" => "ushort",
+        "Int32" => "int",
+        "UInt32" => "uint",
+        "Int64" => "long",
+        "UInt64" => "ulong",
+        "Single" => "float",
+        "Double" => "double",
+        "Decimal" => "decimal",
+        "Char" => "char",
         _ => name,
     }
 }
@@ -1822,17 +2043,13 @@ fn primary(text: &str, reader: Reader) -> String {
         }) {
             return unknown();
         }
-        // C# and Kotlin give a constant the type that is asked for, if it fits: `small` always does.
+        // C# and Kotlin give a constant the type that is asked for, if its value fits.
         let constant = matches!(reader.file_type, FileType::CSharp | FileType::Kotlin);
-        let plain = digits
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || byte == b'_');
+        if let Some(value) = constant.then(|| whole_number(text)).flatten() {
+            return known(&format!("#{value}"));
+        }
         return known(match digits.chars().next_back() {
             Some('u' | 'U') if !hex => return unknown(),
-            _ if constant && plain && digits.len() == text.len() && digits.len() < 3 => "small",
-            _ if constant && (plain || hex && !digits.ends_with(['l', 'L', 'u', 'U'])) => {
-                "constant"
-            }
             Some('l' | 'L') => "long",
             Some('f' | 'F') if !hex => "float",
             Some('d' | 'D') if !hex => "double",
@@ -1993,10 +2210,10 @@ mod tests {
                 "f(new Row { Name = 1 }, new Row<A>(1), new(), new[] { 1 })",
                 "=Row,=Row,?,=int[]",
             ),
-            ("f(name: 1, out var a, ref b, await c)", "name:=small,?,?,?"),
+            ("f(name: 1, out var a, ref b, await c)", "name:=#1,?,?,?"),
             (
                 "f(a as b.Row<C>, a ?? b, !a, a.b)",
-                "=Row,@a|@b,=boolean,@a.b",
+                "=Row,@a??|@b,=boolean,@a.b",
             ),
             (
                 "f(new Row(a => a.b = 1), \"is it? no!\", new { A = 1 }, (Row?)null, b!)",
@@ -2009,6 +2226,10 @@ mod tests {
             (
                 "f(new object[] { a }, new string[2], new bool[1][])",
                 "=Object[],=String[],=boolean[][]",
+            ),
+            (
+                "f(-5, 0xFF, 5_000_000_000, 2 + 3 * 4, c ? 1 : 2, 0xFFu, 99999 * 99999)",
+                "=#-5,=#255,=#5000000000,=#14,=int,=uint,?",
             ),
         ] {
             let forms = opening(call, "f")
@@ -2027,7 +2248,7 @@ mod tests {
             ),
             (
                 "f(\"a $b\", name = \"x\", rows = listOf(1, 2), { it }, 5)",
-                "=String,name:=String,rows:=List,->,=small",
+                "=String,name:=String,rows:=List,->,=#5",
             ),
             ("f(a as Row<B>, a ?: b, a?.c, *d, a!!)", "=Row,?,?,?,@a"),
             (
@@ -2036,11 +2257,11 @@ mod tests {
             ),
             (
                 "f(classOf[Row], x => x + 1, s\"$a\", a = 1)",
-                "=Class,->,=String,a:=small",
+                "=Class,->,=String,a:=#1",
             ),
             (
                 "f(n + 'x', n + 'xy', c ? 'ab' : 'cd', n + \"x\", n / 2, n - 2, a <=> b)",
-                "?,+@n+=String,=String,+@n+=String,?,+@n+=small,?",
+                "?,+@n+=String,=String,+@n+=String,?,+@n+=#2,?",
             ),
             (
                 "f(\"k => v\", a.map(x => y), (x, y) => z, a >= b)",
@@ -2261,7 +2482,7 @@ mod tests {
                     }
                     let _ = (
                         statement(text, 0),
-                        leaves(text),
+                        leaves(text, 0),
                         blank(text),
                         verbatim(text),
                     );

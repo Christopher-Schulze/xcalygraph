@@ -22,6 +22,7 @@ enum Open {
     Type(String),
     /// An interface with its name; empty for an abstract one or one without a name.
     Interface(String),
+    Abstract,
 }
 
 #[derive(Default)]
@@ -33,6 +34,9 @@ struct Procedure {
     variables: FastMap<String, Form>,
     /// Inside an interface block: declared here, written elsewhere.
     declared: bool,
+    /// The interface is the one of a procedure outside of modules, not of an argument, a function
+    /// of C or an abstract one.
+    external: bool,
 }
 
 /// Adds two file-level identities. `FortranDeclarations`, one line per declaration, seen by other
@@ -204,7 +208,7 @@ impl Reader {
                 return;
             }
             "abstract" if second == "interface" => {
-                self.open.push(Open::Interface(String::new()));
+                self.open.push(Open::Abstract);
                 return;
             }
             "type" if is_type_head(text) => {
@@ -218,8 +222,14 @@ impl Reader {
         }
         if let Some(procedure) = procedure(line, text) {
             let mut procedure = procedure;
+            procedure.declared = matches!(self.open.last(), Some(Open::Abstract));
             if let Some(Open::Interface(name)) = self.open.last() {
                 procedure.declared = true;
+                procedure.external = !text.starts_with("module ")
+                    && !text.contains("bind")
+                    && !self.open.iter().any(|open| {
+                        matches!(open, Open::Procedure(around) if around.arguments.contains(&procedure.name))
+                    });
                 if !name.is_empty() {
                     self.lines.push(format!("I\t{name}\t{}", procedure.name));
                 }
@@ -258,7 +268,11 @@ impl Reader {
                 format!("{name}={form}")
             })
             .collect();
-        let mark = if procedure.declared { "declared" } else { "" };
+        let mark = match (procedure.declared, procedure.external) {
+            (_, true) => "external",
+            (true, false) => "declared",
+            (false, false) => "",
+        };
         self.lines.push(format!(
             "P\t{}\t{}\t{mark}\t{}",
             procedure.line,
@@ -376,7 +390,7 @@ impl Reader {
                     self.module.insert(name, form);
                 }
             }
-            Some(Open::Interface(_)) => {}
+            Some(Open::Interface(_) | Open::Abstract) => {}
         }
     }
 
@@ -786,6 +800,7 @@ fn procedure(line: u32, text: &str) -> Option<Procedure> {
         arguments,
         variables,
         declared: false,
+        external: false,
     })
 }
 

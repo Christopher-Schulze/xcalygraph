@@ -6,8 +6,9 @@ use super::engine::Spans;
 use super::fast::lexer::{Tok, Token};
 use super::fast::lua::is_keyword;
 use super::fast::lua_tokens;
+use super::lang::lua::calls_method;
 use super::token_text::TokenText;
-use crate::domain::facts::{self, Facts, RefKind, SymKind, Symbol};
+use crate::domain::facts::{self, Facts, RefKind, SourceIdentityKind, SymKind, Symbol};
 use crate::domain::hash::{FastMap, FastSet};
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
@@ -25,8 +26,24 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
             .strip_suffix('=')
             .is_some_and(|left| left.trim_end().ends_with(']'))
     });
-    if computed {
-        Values::new(source).methods(&Scopes::new(spans), facts);
+    let functions = |text: &[u8]| memchr::memmem::find(source.as_bytes(), text).is_some();
+    let set = functions(b"rawset");
+    let made: FastSet<String> = facts
+        .source_identity(SourceIdentityKind::LuaTables, 0)
+        .filter(|_| functions(b"= function") || functions(b"=function"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let (table, rest) = line.split_once('\t')?;
+            rest.starts_with("m\t").then(|| table.to_owned())
+        })
+        .collect();
+    if computed || set || !made.is_empty() {
+        let (values, scopes) = (Values::new(source), Scopes::new(spans));
+        values.methods(&scopes, facts);
+        if !made.is_empty() {
+            values.class_functions(&made, &scopes, facts);
+        }
     }
 }
 
@@ -39,13 +56,7 @@ fn mark_methods(source: &str, facts: &mut Facts) {
         else {
             continue;
         };
-        let method = source
-            .as_bytes()
-            .get(..reference.byte as usize)
-            .map(<[u8]>::trim_ascii_end)
-            // `::again:: open(1)` stands behind a label.
-            .is_some_and(|before| before.ends_with(b":") && !before.ends_with(b"::"));
-        if !method {
+        if !calls_method(source.as_bytes(), reference.byte as usize) {
             continue;
         }
         let prefix = facts::LUA_LOCAL_PREFIX;
@@ -686,7 +697,8 @@ impl<'t> Values<'t> {
         }
     }
 
-    /// Adds a method per name of `Date[c] = function(self) .. end`.
+    /// Adds a method per name of `Date[c] = function(self) .. end` and
+    /// `rawset(Date, c, function(self) .. end)`.
     fn methods(&self, scopes: &Scopes<'_>, facts: &mut Facts) {
         let count = self.count();
         // The table that the file gives to others: `return Date`.
@@ -697,65 +709,134 @@ impl<'t> Values<'t> {
             .filter(|&word| self.words.at(word) == "return" && self.is_name(last))
             .map(|_| self.words.at(last));
         for at in 0..count {
-            if self.words.at(at) != "function"
-                || at < 5
-                || self.words.at(at - 1) != "="
-                || self.words.at(at - 2) != "]"
-            {
-                continue;
-            }
-            let Some(table) = self
-                .opens
-                .get(&(at - 2))
-                .and_then(|open| open.checked_sub(1))
-            else {
+            let Some((table, key, function)) = self.computed(at) else {
                 continue;
             };
-            let member = table
-                .checked_sub(1)
-                .is_some_and(|before| matches!(self.words.at(before), "." | ":"));
-            if !self.is_name(table) || member {
-                continue;
-            }
             let mut found = Vec::new();
-            let key = Place {
-                at: table + 2,
-                call: None,
-            };
-            self.values(key, DEPTH, &mut found);
-            let (start, close) = (self.words.tokens[table], self.end(at + 1));
-            let (Some(close), Some(end)) = (
-                self.words.tokens.get(close),
-                self.words.tokens.get(self.end(at)),
-            ) else {
-                continue;
-            };
-            let head = &self.words.text[self.words.tokens[at].start as usize..close.end as usize];
-            let head = facts::clip_space(head, 160);
+            self.values(
+                Place {
+                    at: key,
+                    call: None,
+                },
+                DEPTH,
+                &mut found,
+            );
             let owner = self.words.at(table);
             let mut known: FastSet<&str> = FastSet::default();
             for value in found {
                 let Value::Text(name) = value else {
                     continue;
                 };
-                if !is_identifier(name) || !known.insert(name) {
-                    continue;
+                if is_identifier(name) && known.insert(name) {
+                    let mut symbol = self.declared(owner, name, table, function, scopes);
+                    if returned != Some(owner) {
+                        symbol.flags = facts::FLAG_LUA_OTHER_TABLE;
+                    }
+                    facts.symbols.push(symbol);
                 }
-                facts.symbols.push(Symbol {
-                    kind: Some(SymKind::Method),
-                    name: name.into(),
-                    parent: scopes.at(start.start as usize),
-                    line: start.line,
-                    end_line: end.line,
-                    signature: facts::clip_space(&format!("{owner}.{name} = {head}"), 160).into(),
-                    exported: true,
-                    flags: if returned == Some(owner) {
-                        0
-                    } else {
-                        facts::FLAG_LUA_OTHER_TABLE
-                    },
-                    ..Symbol::default()
-                });
+            }
+        }
+    }
+
+    /// Table, key and function of the assignment whose `function` or `rawset` stands here.
+    fn computed(&self, at: usize) -> Option<(usize, usize, usize)> {
+        let plain = |name: usize| {
+            let member = name
+                .checked_sub(1)
+                .is_some_and(|before| matches!(self.words.at(before), "." | ":"));
+            self.is_name(name) && !member
+        };
+        match self.words.at(at) {
+            "function" if at > 4 && self.words.at(at - 1) == "=" => {
+                let open = *self.opens.get(&(at - 2))?;
+                let table = open.checked_sub(1).filter(|&table| plain(table))?;
+                (self.words.at(open) == "[").then_some((table, open + 1, at))
+            }
+            "rawset" if self.words.at(at + 1) == "(" => {
+                let items = self.items(at + 1);
+                let &[table, key, function] = items.values.as_slice() else {
+                    return None;
+                };
+                let stated = plain(table)
+                    && self.words.at(table + 1) == ","
+                    && self.words.at(function) == "function";
+                stated.then_some((table, key, function))
+            }
+            _ => None,
+        }
+    }
+
+    /// The function `owner.name` that starts at the token `function`; the declaration at `first`.
+    fn declared(
+        &self,
+        owner: &str,
+        name: &str,
+        first: usize,
+        function: usize,
+        scopes: &Scopes<'_>,
+    ) -> Symbol {
+        let start = self.words.tokens[first];
+        let from = self.words.tokens[function].start as usize;
+        let ended = |at: usize| self.words.tokens.get(at).copied().unwrap_or(start);
+        let to = (ended(self.end(function + 1)).end as usize).max(from);
+        let head = facts::clip_space(&self.words.text[from..to], 160);
+        let kind = if self.words.at(function + 2) == "self" {
+            SymKind::Method
+        } else {
+            SymKind::Fn
+        };
+        Symbol {
+            kind: Some(kind),
+            name: name.into(),
+            parent: scopes.at(start.start as usize),
+            line: start.line,
+            end_line: ended(self.end(function)).line,
+            signature: facts::clip_space(&format!("{owner}.{name} = {head}"), 160).into(),
+            exported: true,
+            ..Symbol::default()
+        }
+    }
+
+    /// Adds the functions of `Row = class{ open = function(self) .. end }` and
+    /// `class.Row{ open = function(self) .. end }` for the tables that calls make.
+    fn class_functions(&self, made: &FastSet<String>, scopes: &Scopes<'_>, facts: &mut Facts) {
+        for open in 2..self.count() {
+            if self.words.at(open) != "{" {
+                continue;
+            }
+            let callee = open - 1 - usize::from(self.words.at(open - 1) == "(");
+            let Some(first) = Some(callee)
+                .filter(|&callee| self.is_name(callee))
+                .and_then(|callee| self.target(callee))
+            else {
+                continue;
+            };
+            let before = first.checked_sub(1);
+            let owner = match before.map(|before| self.words.at(before)) {
+                Some("=") => first.checked_sub(2),
+                // A statement: `class.Row{ .. }`
+                None | Some(";" | "do" | "then" | "end") => Some(callee),
+                _ if before.is_some_and(|before| {
+                    self.words.tokens[before].line < self.words.tokens[first].line
+                }) =>
+                {
+                    Some(callee)
+                }
+                _ => None,
+            };
+            let Some(owner) = owner
+                .filter(|&owner| self.is_name(owner))
+                .map(|owner| self.words.at(owner))
+                .filter(|owner| made.contains(*owner))
+            else {
+                continue;
+            };
+            for &key in &self.items(open).keys {
+                if self.words.at(key - 1) != "[" && self.words.at(key + 2) == "function" {
+                    let mut symbol = self.declared(owner, self.words.at(key), key, key + 2, scopes);
+                    symbol.flags = facts::FLAG_LUA_OTHER_TABLE;
+                    facts.symbols.push(symbol);
+                }
             }
         }
     }

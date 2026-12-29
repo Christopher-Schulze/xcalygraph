@@ -58,15 +58,31 @@ pub enum Around {
     Edge,
 }
 
-/// The place of `line` among symbols given by their first and last line. What this says about
-/// another file belongs to the surface, so [`surface_hash`] covers it for the imports of Zig.
-pub fn around_line(symbols: impl Iterator<Item = (u32, u32)>, line: u32) -> Around {
-    let mut found = Around::Outside;
-    let mut innermost = 0;
-    for (index, (first, last)) in (0_u32..).zip(symbols) {
-        if first <= line && line <= last && first >= innermost {
-            innermost = first;
-            found = if first < line && line < last {
+/// The place of each of `lines` among symbols given by their first and last line. What this says
+/// about another file belongs to the surface, so [`surface_hash`] covers it for the imports of Zig.
+pub fn around_lines(symbols: impl Iterator<Item = (u32, u32)>, lines: &[u32]) -> Vec<Around> {
+    let mut found = vec![Around::Outside; lines.len()];
+    if lines.is_empty() {
+        return found;
+    }
+    let mut starts: Vec<(u32, u32, u32)> = (0_u32..)
+        .zip(symbols)
+        .map(|(index, (first, last))| (first, index, last))
+        .collect();
+    starts.sort_unstable();
+    let mut order: Vec<usize> = (0..lines.len()).collect();
+    order.sort_unstable_by_key(|&at| lines[at]);
+    let mut starts = starts.into_iter().peekable();
+    // The symbols that began, the innermost last; one that ended holds no further line.
+    let mut open: Vec<(u32, u32, u32)> = Vec::new();
+    for at in order {
+        let line = lines[at];
+        while let Some(symbol) = starts.next_if(|&(first, _, _)| first <= line) {
+            open.push(symbol);
+        }
+        while open.pop_if(|&mut (_, _, last)| last < line).is_some() {}
+        if let Some(&(first, index, last)) = open.last() {
+            found[at] = if first < line && line < last {
                 Around::Inside(index)
             } else {
                 Around::Edge
@@ -170,8 +186,8 @@ fn handed_on(facts: &crate::domain::facts::Facts) -> FastSet<(Option<u32>, &str)
 /// Content hash of everything resolution may learn about a file from another file
 /// (TASK 217): surface symbols, imports, package, manifest strings, source identities,
 /// fields, enum payloads, declared returns, declared and module-level bindings, the locals that
-/// lead to a result, coverage, and the references other files read: supertypes, implementations, contracts, `#[path]`
-/// modules and the calls in a macro body, and for Elixir the symbol around each import.
+/// lead to a result, coverage, and the references other files read: supertypes,
+/// implementations, contracts, `#[path]` modules and the calls in a macro body, and for Elixir the symbol around each import.
 /// Symbol lines are excluded: they do not change resolution identity, and the edited file
 /// itself is re-resolved. Body text, search terms and inferred local bindings are excluded by
 /// construction.
@@ -196,21 +212,15 @@ pub fn surface_hash(facts: &crate::domain::facts::Facts, file_type: Option<FileT
         hasher.write_u8(symbol.flags);
     }
     // Zig files read the type around a name of another file (`pub const State = Self.State;`).
-    let zig = file_type == Some(FileType::Zig);
-    let first_symbol = zig
-        .then(|| surface.symbols.iter().map(|symbol| symbol.line).min())
-        .flatten();
-    for import in surface.imports {
-        // Most imports stand in front of all symbols.
-        let around = if first_symbol.is_some_and(|first| first <= import.line) {
-            let lines = surface.symbols.iter();
-            around_line(
-                lines.map(|symbol| (symbol.line, symbol.end_line)),
-                import.line,
-            )
-        } else {
-            Around::Outside
-        };
+    let lines: Vec<u32> = if file_type == Some(FileType::Zig) {
+        surface.imports.iter().map(|import| import.line).collect()
+    } else {
+        Vec::new()
+    };
+    let symbols = surface.symbols.iter();
+    let around = around_lines(symbols.map(|symbol| (symbol.line, symbol.end_line)), &lines);
+    let around = around.into_iter().chain(std::iter::repeat(Around::Outside));
+    for (import, around) in surface.imports.iter().zip(around) {
         hasher.write_u32(match around {
             Around::Outside => 0,
             Around::Edge => 1,
@@ -437,16 +447,21 @@ mod tests {
         assert_eq!(with_end(7), with_end(9));
         assert_ne!(with_end(7), with_end(5));
         assert_ne!(with_end(5), with_end(4));
-        let lines = [(1, 9), (3, 6), (4, 4)];
-        for (line, expected) in [
-            (2, Around::Inside(0)),
-            (4, Around::Edge),
-            (5, Around::Inside(1)),
-            (6, Around::Edge),
-            (10, Around::Outside),
-        ] {
-            assert_eq!(around_line(lines.into_iter(), line), expected, "{line}");
-        }
+        let symbols = [(1, 9), (3, 6), (4, 4), (7, 8)];
+        assert_eq!(
+            around_lines(symbols.into_iter(), &[10, 5, 2, 4, 6, 7, 1, 2]),
+            [
+                Around::Outside,
+                Around::Inside(1),
+                Around::Inside(0),
+                Around::Edge,
+                Around::Edge,
+                Around::Edge,
+                Around::Edge,
+                Around::Inside(0),
+            ]
+        );
+        assert_eq!(around_lines([].into_iter(), &[1]), [Around::Outside]);
     }
 
     #[test]

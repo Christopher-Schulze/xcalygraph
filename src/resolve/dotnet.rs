@@ -310,9 +310,18 @@ impl Index<'_> {
         let Some(facts) = self.facts(file) else {
             return Vec::new();
         };
+        let csharp = self.file_type(file) == Some(FileType::CSharp);
+        let everywhere = self.global_usings.iter().filter(|(source, _)| {
+            csharp
+                && *source != file
+                && self
+                    .dotnet_projects
+                    .shares_usings(self.input, *source, file)
+        });
         facts
             .imports
             .iter()
+            .chain(everywhere.map(|(_, import)| *import))
             .filter_map(|import| match self.file_type(file) {
                 // `Imports Shop.Rows` names a namespace or a class.
                 Some(FileType::VbNet) => Some(import.spec.as_str()),

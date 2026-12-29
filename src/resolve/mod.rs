@@ -106,10 +106,11 @@ use crate::domain::role::Role;
 use modules::ModuleMap;
 use surface::Surface;
 
+pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 308;
+pub const RESOLVE_VERSION: u32 = 309;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -235,6 +236,8 @@ struct Index<'a> {
     lua_methods: std::sync::OnceLock<HashMap<&'a str, Ids>>,
     /// Lua members that are functions of another name, per file and member.
     lua_members: std::sync::OnceLock<HashMap<(u32, &'a str), Vec<LuaMember<'a>>>>,
+    /// What the Lua files say about their tables.
+    lua_tables: std::sync::OnceLock<LuaTables<'a>>,
     by_cics: std::sync::OnceLock<HashMap<String, Ids>>,
     powershell: std::sync::OnceLock<powershell::PowerShell<'a>>,
 
@@ -491,6 +494,7 @@ fn input_parts(
     files: &[FileRecord],
     facts: &mut [Option<Box<Facts>>],
 ) -> (Vec<Mutex<Vec<Ref>>>, modules::ModuleMap) {
+    declare_made(files, facts);
     let modules = modules::assign(files, facts);
     let refs: Vec<Mutex<Vec<Ref>>> = facts
         .iter_mut()
@@ -991,6 +995,7 @@ impl<'a> Index<'a> {
             config_keys: std::sync::OnceLock::new(),
             lua_methods: std::sync::OnceLock::new(),
             lua_members: std::sync::OnceLock::new(),
+            lua_tables: std::sync::OnceLock::new(),
             by_cics: std::sync::OnceLock::new(),
             powershell: std::sync::OnceLock::new(),
 
@@ -2069,7 +2074,8 @@ impl<'a> Index<'a> {
         found
     }
 
-    /// Named types that an alias of Rust, TypeScript or a language of the C family stands for.
+    /// Named types that an alias of Rust, Swift, TypeScript or a language of the C family stands
+    /// for.
     fn alias_targets(&self, symbol: u32) -> Ids {
         let record = &self.symbols[symbol as usize];
         if self.file_type(record.file) == Some(FileType::Dart) {
@@ -2079,6 +2085,12 @@ impl<'a> Index<'a> {
             return Ids::new();
         }
         let typescript = match self.file_type(record.file) {
+            Some(FileType::Swift) => {
+                let Some(_guard) = DepthGuard::enter() else {
+                    return Ids::new();
+                };
+                return self.swift_alias_targets(symbol);
+            }
             Some(FileType::Rust) => false,
             Some(FileType::TypeScript) => true,
             // `typedef struct row row_t, *row_p;`
@@ -2254,8 +2266,14 @@ impl<'a> Index<'a> {
             // C++ nested and local classes can share a simple name (`Handler` inside a test
             // function versus `WriteBatch::Handler`): only methods owned by this type match.
             let wanted_owner = self.type_chain_name(type_symbol);
+            // What a class in a function has stands in its body.
+            let inside = self.is_local_class(type_symbol);
             return methods
                 .into_iter()
+                .filter(|&method| {
+                    let class = self.symbols[method as usize].parent;
+                    class == type_symbol || !inside && !self.is_local_class(class)
+                })
                 .filter(|&method| self.owner_name(method) == wanted_owner)
                 .collect();
         }
@@ -2474,6 +2492,25 @@ impl<'a> Index<'a> {
                 .collect();
             return (!types.is_empty()).then_some((types, Confidence::Exact));
         }
+        if self.file_type(file) == Some(FileType::Swift)
+            && let Some((home, rest)) = self.swift_module_path(file, scope, name)
+        {
+            return self.resolve_type(home, None, None, rest);
+        }
+        if self.file_type(file) == Some(FileType::Swift)
+            && scope.is_some()
+            && self
+                .types_by_name
+                .get(name)
+                .is_some_and(|named| named.len() > 1)
+        {
+            // What the types around a place declare hides the types of the module, also in an
+            // extension of another file.
+            let nested = self.swift_nested(&self.swift_around(file, scope), name);
+            if !nested.is_empty() {
+                return Some((nested, Confidence::Exact));
+            }
+        }
         if name.starts_with('\\') && self.file_type(file) == Some(FileType::Php) {
             let mut types = self.php_absolute(file, name);
             types.retain(|symbol| self.symbols[*symbol as usize].kind.is_type());
@@ -2520,8 +2557,13 @@ impl<'a> Index<'a> {
             let Some(record) = self.symbols.get(symbol as usize) else {
                 return true;
             };
-            if record.parent == NONE || !self.symbols[record.parent as usize].kind.is_type() {
+            if record.parent == NONE {
                 return true;
+            }
+            let around = self.symbols[record.parent as usize].kind;
+            if !around.is_type() {
+                // A class in a function has its name there alone.
+                return !around.is_callable() || scope_types.contains(&record.parent);
             }
             if scope_types.contains(&record.parent) {
                 return true;
@@ -2763,6 +2805,9 @@ impl<'a> Index<'a> {
         let Some((mut outers, _)) = self.resolve_type(file, imports, scope, outer) else {
             return Ids::new();
         };
+        if self.file_type(file) == Some(FileType::Swift) {
+            return self.swift_nested(&outers, name);
+        }
         if cfamily::is_cfamily(self.file_type(file)) {
             let aliases: Vec<u32> = outers
                 .iter()
@@ -2782,11 +2827,7 @@ impl<'a> Index<'a> {
             .copied()
             .filter(|&s| {
                 let symbol = &self.symbols[s as usize];
-                symbol.kind.is_type()
-                    && (outers.contains(&symbol.parent)
-                        || symbol.parent == NONE
-                            && self.file_type(symbol.file) == Some(FileType::Swift)
-                            && self.swift_nested_in(s, &outers))
+                symbol.kind.is_type() && outers.contains(&symbol.parent)
             })
             .collect()
     }
@@ -2901,8 +2942,12 @@ impl<'a> Index<'a> {
             }
         }
         if found.is_empty() && self.file_type(file) == Some(FileType::Lua) {
-            let function = self.lua_assigned(file, Some(table), &reference.name)?;
-            return Some(pick(&[function], Confidence::Exact));
+            if let Some(function) = self.lua_assigned(file, Some(table), &reference.name) {
+                return Some(pick(&[function], Confidence::Exact));
+            }
+            let found = self.lua_class_member(file, table, &reference.name, LUA_DEPTH);
+            return (!found.is_empty())
+                .then(|| pick_members(self, found, Confidence::Inferred, reference.arity));
         }
         (!found.is_empty()).then(|| pick_members(self, found, Confidence::Exact, reference.arity))
     }
@@ -3972,17 +4017,12 @@ impl<'a> Index<'a> {
                     outcome = Outcome::Unresolved;
                 }
             }
-            // The written type `Row.Cell`, or `Shop.Row` with the module in front.
+            // The written type `Row.Cell`.
             if file_type == Some(FileType::Swift)
                 && reference.kind == RefKind::Type
                 && let Some(qualifier) = reference.qualifier.as_deref()
             {
-                let module = self.modules.get(&format!("swift:{qualifier}")).is_some();
-                let written = if module {
-                    reference.name.to_string()
-                } else {
-                    format!("{qualifier}.{}", reference.name)
-                };
+                let written = format!("{qualifier}.{}", reference.name);
                 outcome = self
                     .resolve_type(file, Some(imports), reference.scope, &written)
                     .map_or(Outcome::Unresolved, |(types, confidence)| {
@@ -4241,6 +4281,20 @@ impl<'a> Index<'a> {
                 && let Some(chosen) = self.fortran_call(file, reference, line, &outcome)
             {
                 outcome = chosen;
+            }
+            // `map(keys, rows)`: only the arguments of a call tell a deprecated name from the
+            // function of Julia.
+            #[cfg(feature = "lang-julia")]
+            if file_type == Some(FileType::Julia)
+                && reference.kind == RefKind::Value
+                && let Outcome::Targets(targets, _) = &outcome
+                && targets.iter().any(|&(target, _)| {
+                    let symbol = self.symbols.get(target as usize);
+                    symbol
+                        .is_some_and(|symbol| symbol.signature.contains(julia_methods::DEPRECATED))
+                })
+            {
+                outcome = Outcome::Unresolved;
             }
             #[cfg(feature = "lang-julia")]
             let mut followed = julia_methods::Followed::default();
@@ -6399,7 +6453,7 @@ impl<'a> Index<'a> {
             } else {
                 import.spec.to_string()
             };
-            let Some(target) = self.lua_module_file(&module) else {
+            let Some(target) = self.lua_module_file(file, &module) else {
                 continue;
             };
             found.extend(
@@ -6419,34 +6473,196 @@ impl<'a> Index<'a> {
 
     /// `d:hour()` behind `local d = Date()` or `local d = xml.new()`: `made` is `@pl.Date/)hour`,
     /// what was called and the method. A table that makes objects declares their methods beside it.
-    fn lua_object_member(&self, file: u32, made: &str, name: &str) -> Ids {
+    fn lua_object_member(&self, file: u32, made: &str, name: &str, depth: usize) -> Ids {
         let Some((made, _)) = made.split_once(')') else {
             return Ids::new();
         };
-        // `(#3=Row)`: the function says which table its objects have.
-        let (made, class) = match made.split_once('=') {
-            Some((maker, class)) if !made.starts_with('@') => (maker, Some(class)),
-            _ => (made, None),
+        // What a method of the object gave back can be a text or a file.
+        let (made, kept) = match made.strip_suffix('~') {
+            Some(made) => (made, true),
+            None => (made, false),
         };
-        if let Some(class) = class {
-            let found = self.lua_methods_of(file, Some(class), name);
+        let Some(depth) = depth
+            .checked_sub(1)
+            .filter(|_| !(kept && lua_standard_method(name)))
+        else {
+            return Ids::new();
+        };
+        if let Some((spec, member)) = made
+            .strip_prefix('@')
+            .and_then(|path| path.rsplit_once('/'))
+        {
+            let Some(target) = self.lua_module_file(file, spec) else {
+                return Ids::new();
+            };
+            let tables = self.lua_tables();
+            // `function stringio.open(s) return setmetatable({}, Reader) end`
+            if let Some(object) = tables.gives.get(&(target, member)) {
+                let object = object.strip_prefix('(').unwrap_or(object);
+                let found = self.lua_object_member(target, object, name, depth);
+                if !found.is_empty() {
+                    return found;
+                }
+            }
+            if !member.is_empty() {
+                let found = self.lua_class_member(target, member, name, depth);
+                if !found.is_empty() || tables.known.contains_key(&(target, member)) {
+                    return found;
+                }
+            } else if let Some(&table) = tables.returned.get(&target) {
+                // `setmetatable(shop, { __call = function() return Row() end })`
+                let calls = tables.known.get(&(target, table)).map(|known| &known.calls);
+                for &call in calls.into_iter().flatten() {
+                    let object = call.strip_prefix('(').unwrap_or(call);
+                    let found = self.lua_object_member(target, object, name, depth);
+                    if !found.is_empty() {
+                        return found;
+                    }
+                }
+                let found = self.lua_class_member(target, table, name, depth);
+                if !found.is_empty() {
+                    return found;
+                }
+            }
+            return self.lua_methods_of(target, None, name);
+        }
+        // `(#3=Row)`: the function says which table its objects have.
+        let (maker, class) = match made.split_once('=') {
+            Some((maker, class)) => (maker, Some(class)),
+            None => (made, None),
+        };
+        let first = maker.split('.').next().filter(|_| !maker.starts_with('#'));
+        let last = maker
+            .rsplit('.')
+            .next()
+            .filter(|&last| first.is_some_and(|it| it != last));
+        for table in [class, last, first].into_iter().flatten() {
+            let found = self.lua_class_member(file, table, name, depth);
             if !found.is_empty() {
                 return found;
             }
         }
-        let (target, table) = match made
-            .strip_prefix('@')
-            .and_then(|path| path.rsplit_once('/'))
-        {
-            Some((spec, _)) => (self.lua_module_file(spec), None),
-            None if made.starts_with('#') => (Some(file), None),
-            None => (Some(file), made.split('.').next()),
-        };
         // `local file = open_file(name)`: what a function of this file gives back can be a file.
-        if made.starts_with('#') && lua_standard_method(name) {
+        if !maker.starts_with('#') || lua_standard_method(name) {
             return Ids::new();
         }
-        target.map_or_else(Ids::new, |target| self.lua_methods_of(target, table, name))
+        self.lua_methods_of(file, None, name)
+    }
+
+    /// The function of this name in a table, in the tables that were handed over when it was made,
+    /// or among those that its maker writes into every table (`made.is_a = is_a`).
+    fn lua_class_member(&self, file: u32, table: &str, name: &str, depth: usize) -> Ids {
+        let own = self.lua_methods_of(file, Some(table), name);
+        let (true, Some(depth)) = (own.is_empty(), depth.checked_sub(1)) else {
+            return own;
+        };
+        let Some(known) = self.lua_tables().known.get(&(file, table)) else {
+            return own;
+        };
+        for &parent in &known.parents {
+            let found = match parent
+                .strip_prefix('@')
+                .and_then(|path| path.rsplit_once('/'))
+            {
+                Some((spec, member)) => {
+                    let Some(target) = self.lua_module_file(file, spec) else {
+                        continue;
+                    };
+                    let returned = self.lua_tables().returned.get(&target).copied();
+                    let table = if member.is_empty() {
+                        returned
+                    } else {
+                        Some(member)
+                    };
+                    table.map_or_else(Ids::new, |table| {
+                        self.lua_class_member(target, table, name, depth)
+                    })
+                }
+                None => self.lua_class_member(file, parent, name, depth),
+            };
+            if !found.is_empty() {
+                return found;
+            }
+        }
+        for &maker in &known.makers {
+            let maker = maker.split('=').next().unwrap_or(maker);
+            let found = if let Some((spec, _)) = maker
+                .strip_prefix('@')
+                .and_then(|path| path.rsplit_once('/'))
+            {
+                self.lua_module_file(file, spec)
+                    .map_or_else(Ids::new, |target| self.lua_methods_of(target, None, name))
+            } else if let Some(function) = maker
+                .strip_prefix('#')
+                .and_then(|index| index.parse::<u32>().ok())
+            {
+                let function = self.base[file as usize] + function;
+                let mut found = self.lua_methods_of(file, None, name);
+                found.retain(|id| self.symbols[*id as usize].parent == function);
+                found
+            } else {
+                Ids::new()
+            };
+            if !found.is_empty() {
+                return found;
+            }
+        }
+        own
+    }
+
+    fn lua_tables(&self) -> &LuaTables<'a> {
+        self.lua_tables.get_or_init(|| {
+            let mut tables = LuaTables::default();
+            for (file, surface) in self.input.surfaces.iter().enumerate() {
+                let Some(surface) = surface else { continue };
+                if self.file_type(file as u32) != Some(FileType::Lua) {
+                    continue;
+                }
+                let (file, base) = (file as u32, self.base[file]);
+                for (local, symbol) in surface.symbols.iter().enumerate() {
+                    if !symbol.kind().is_callable() {
+                        continue;
+                    }
+                    // `local rows = { open = function() end }` or `function rows.open()`
+                    let owner = lua_owner(&symbol.signature, &symbol.name).map(|(owner, _)| owner);
+                    let around = symbol
+                        .parent
+                        .map(|parent| &surface.symbols[parent as usize]);
+                    let table = owner.or_else(|| {
+                        let table = around.filter(|around| around.kind() == SymKind::Const)?;
+                        Some(table.name.as_str())
+                    });
+                    if let Some(table) = table {
+                        let functions = tables.functions.entry((file, table)).or_default();
+                        functions.push(base + local as u32);
+                    }
+                }
+                let lines = surface.source_identity(SourceIdentityKind::LuaTables, 0);
+                for line in lines.unwrap_or_default().lines() {
+                    let mut parts = line.split('\t');
+                    let (Some(table), Some(kind), Some(value)) =
+                        (parts.next(), parts.next(), parts.next())
+                    else {
+                        continue;
+                    };
+                    if kind == "r" {
+                        tables.returned.insert(file, table);
+                        continue;
+                    }
+                    if kind == "g" {
+                        tables.gives.insert((file, table), value);
+                        continue;
+                    }
+                    let known = tables.known.entry((file, table)).or_default();
+                    match kind {
+                        "m" => known.makers.push(value),
+                        "p" => known.parents.push(value),
+                        _ => known.calls.push(value),
+                    }
+                }
+            }
+            tables
+        })
     }
 
     /// The members of this name in a table of the file, without one in any of its tables.
@@ -6538,7 +6754,7 @@ impl<'a> Index<'a> {
             (file, table, member) = match value.strip_prefix('@') {
                 Some(path) => {
                     let (spec, member) = path.rsplit_once('/')?;
-                    (self.lua_module_file(spec)?, None, member)
+                    (self.lua_module_file(file, spec)?, None, member)
                 }
                 None => {
                     let (table, member) = value.rsplit_once('.')?;
@@ -6567,6 +6783,20 @@ impl<'a> Index<'a> {
         None
     }
 
+    /// `Set.values(row)` of the table that a module returns, when another table or the maker of the
+    /// table has the function, and a function that the module writes into a table it gets.
+    fn lua_inherited(&self, target: u32, name: &str) -> Outcome {
+        let returned = self.lua_tables().returned.get(&target);
+        let mut found = returned.map_or_else(Ids::new, |table| {
+            self.lua_class_member(target, table, name, LUA_DEPTH)
+        });
+        if found.is_empty() {
+            found = self.lua_methods_of(target, None, name);
+            found.retain(|id| self.symbols[*id as usize].parent != NONE);
+        }
+        pick_members(self, found, Confidence::Inferred, facts::NO_ARITY)
+    }
+
     /// A call whose receiver or name is a local; see [`facts::LUA_LOCAL_PREFIX`].
     fn lua_call(&self, file: u32, imports: &Imports, reference: &Ref, payload: &str) -> Outcome {
         let (known, elsewhere) = if let Some(receiver) = payload.strip_prefix('?') {
@@ -6574,11 +6804,30 @@ impl<'a> Index<'a> {
                 qualifier: Some(Name::from(receiver)),
                 ..reference.clone()
             };
-            (self.resolve_ref(file, imports, &written), false)
+            let known = self.resolve_ref(file, imports, &written);
+            // `shop.Row:open()` with `shop.Row = class(Base)` in this file
+            if let Some((_, table)) = receiver.rsplit_once('.')
+                && receiver.split('.').all(is_identifier)
+                && !matches!(known, Outcome::Targets(..) | Outcome::Ambiguous)
+            {
+                let found = self.lua_class_member(file, table, &reference.name, LUA_DEPTH);
+                if !found.is_empty() {
+                    return pick_members(self, found, Confidence::Inferred, reference.arity);
+                }
+            }
+            (known, false)
         } else if let Some(value) = payload.strip_prefix(':') {
-            // The object of another module has the methods of that module.
+            if let Some(called) = value.strip_prefix('&') {
+                return self.lua_parameter_method(file, &reference.name, called);
+            }
+            // The object of another module has the methods of that module; what one of its methods
+            // gave back can be anything of the project.
+            let own = value
+                .strip_prefix("(@")
+                .and_then(|made| made.split_once("~)")?.0.rsplit_once('/'))
+                .is_some_and(|(spec, _)| self.lua_module_file(file, spec).is_some());
             let known = self.lua_local_call(file, reference, value);
-            (known, value.contains('@'))
+            (known, value.contains('@') && !own)
         } else {
             return self.lua_local_call(file, reference, payload);
         };
@@ -6591,16 +6840,58 @@ impl<'a> Index<'a> {
 
     /// The method of this name when the project has only one; those of tests belong to their file.
     fn lua_only_method(&self, file: u32, name: &str) -> Option<u32> {
-        if lua_standard_method(name) {
-            return None;
+        match self.lua_named_methods(file, name).as_slice() {
+            &[method] => Some(method),
+            _ => None,
         }
-        let methods = self.lua_methods().get(name)?;
-        let mut seen = methods
-            .iter()
+    }
+
+    fn lua_named_methods(&self, file: u32, name: &str) -> Ids {
+        let methods = self.lua_methods().get(name);
+        methods
+            .into_iter()
+            .flatten()
             .copied()
-            .filter(|&id| self.symbols[id as usize].file == file || !self.is_test(id));
-        let method = seen.next()?;
-        seen.next().is_none().then_some(method)
+            .filter(|_| !lua_standard_method(name))
+            .filter(|&id| self.symbols[id as usize].file == file || !self.is_test(id))
+            .take(LUA_ALTERNATIVES)
+            .collect()
+    }
+
+    /// `row:open()` on a parameter: the table that has every method which the function calls on it.
+    /// Several are left only when they stand in the file of the call.
+    fn lua_parameter_method(&self, file: u32, name: &str, called: &str) -> Outcome {
+        let methods = self.lua_named_methods(file, name);
+        if methods.len() < 2 || methods.len() == LUA_ALTERNATIVES {
+            return if methods.len() == 1 {
+                lua_any_of(&methods)
+            } else {
+                Outcome::Unresolved
+            };
+        }
+        let has = |id: &u32| {
+            let symbol = &self.symbols[*id as usize];
+            let Some((table, _)) = lua_owner(&symbol.signature, &symbol.name) else {
+                return true;
+            };
+            called.split(',').all(|other| {
+                other == name
+                    || lua_standard_method(other)
+                    || !self.lua_methods().contains_key(other)
+                    || !self
+                        .lua_class_member(symbol.file, table, other, LUA_DEPTH)
+                        .is_empty()
+            })
+        };
+        let left: Ids = methods.iter().copied().filter(|id| has(id)).collect();
+        let here = left
+            .iter()
+            .all(|&id| self.symbols[id as usize].file == file);
+        if left.len() == 1 || here && left.len() <= 4 && !left.is_empty() {
+            lua_any_of(&left)
+        } else {
+            Outcome::Unresolved
+        }
     }
 
     fn lua_methods(&self) -> &HashMap<&'a str, Ids> {
@@ -6635,8 +6926,17 @@ impl<'a> Index<'a> {
             if alias.is_empty() {
                 continue;
             }
-            let result = if let Some(made) = alias.strip_prefix('(') {
-                let found = self.lua_object_member(file, made, &reference.name);
+            let result = if let Some(table) = alias
+                .strip_prefix('[')
+                .and_then(|table| table.strip_suffix(']'))
+            {
+                // `actions[name](row)` runs one of the functions of the table.
+                let functions = self.lua_tables().functions.get(&(file, table));
+                functions
+                    .filter(|_| reference.kind == RefKind::Call)
+                    .map_or(Outcome::Unresolved, |functions| lua_any_of(functions))
+            } else if let Some(made) = alias.strip_prefix('(') {
+                let found = self.lua_object_member(file, made, &reference.name, LUA_DEPTH);
                 pick_members(self, found, Confidence::Inferred, facts::NO_ARITY)
             } else if let Some(index) = alias.strip_prefix('#') {
                 let Ok(index) = index.parse::<u32>() else {
@@ -6656,7 +6956,7 @@ impl<'a> Index<'a> {
             } else if let Some((spec, member)) =
                 alias.strip_prefix('@').and_then(|s| s.rsplit_once('/'))
             {
-                let Some(target) = self.lua_module_file(spec) else {
+                let Some(target) = self.lua_module_file(file, spec) else {
                     continue;
                 };
                 if member.is_empty() {
@@ -6679,7 +6979,12 @@ impl<'a> Index<'a> {
                 {
                     pick(&[function], confidence)
                 } else if found.is_empty() {
-                    self.lua_imported_member(target, None, member, reference)
+                    let outcome = self.lua_imported_member(target, None, member, reference);
+                    if matches!(outcome, Outcome::Targets(..) | Outcome::Ambiguous) {
+                        outcome
+                    } else {
+                        self.lua_inherited(target, member)
+                    }
                 } else {
                     pick_members(self, found, confidence, reference.arity)
                 }
@@ -7490,6 +7795,35 @@ impl<'a> Index<'a> {
                 None => Outcome::Unresolved,
             };
         }
+        // `Token.Same(1)` beside `Token<T>` of another namespace.
+        if self.file_type(file) == Some(FileType::CSharp)
+            && qualifier.starts_with(char::is_uppercase)
+            && is_identifier(qualifier)
+            && self
+                .binding(
+                    file,
+                    reference.scope,
+                    qualifier,
+                    reference.line,
+                    reference.byte,
+                )
+                .is_none()
+            && self
+                .types_by_name
+                .get(qualifier)
+                .is_some_and(|named| named.len() > 1)
+            && let found = self
+                .resolve_type(file, Some(imports), reference.scope, qualifier)
+                .map_or(
+                    NONE,
+                    |(types, _)| if types.len() == 1 { types[0] } else { NONE },
+                )
+            && let Some(class) = self.plain_class(file, imports, found, qualifier)
+            && let members = self.members(class, name)
+            && !members.is_empty()
+        {
+            return pick_members(self, members, Confidence::Exact, reference.arity);
+        }
         if rust
             && reference.kind == RefKind::Type
             && let Some(found) =
@@ -7813,9 +8147,15 @@ impl<'a> Index<'a> {
                         return pick_members(self, members, Confidence::Exact, reference.arity);
                     }
                 }
-                let targets: Vec<(u32, Confidence)> = types
+                let mut members: Ids = types
                     .iter()
                     .flat_map(|&type_symbol| self.members(type_symbol, name))
+                    .collect();
+                if members.len() > 1 && self.file_type(file) == Some(FileType::Ruby) {
+                    self.ruby_own_kind(file, reference, &mut members);
+                }
+                let targets: Vec<(u32, Confidence)> = members
+                    .into_iter()
                     .map(|member| (member, Confidence::Inferred))
                     .collect();
                 if !targets.is_empty() {
@@ -7942,6 +8282,9 @@ impl<'a> Index<'a> {
                 let mut targets = Vec::new();
                 for &type_symbol in &types {
                     let mut members = self.members(type_symbol, name);
+                    if members.len() > 1 && self.file_type(file) == Some(FileType::Ruby) {
+                        self.ruby_own_kind(file, reference, &mut members);
+                    }
                     if self.file_type(file) == Some(FileType::Cpp) && name.starts_with("operator") {
                         members.retain(|member| {
                             !self.symbols[*member as usize].signature.contains("delete")
@@ -8059,6 +8402,9 @@ impl<'a> Index<'a> {
                                 continue;
                             }
                             let mut members = self.members_direct(implementation, name);
+                            if virtual_member {
+                                self.cpp_retain_overrides(&direct, &mut members);
+                            }
                             // `run(row)` of an interface is no `run(row, 1)` of a class.
                             if matches!(
                                 self.file_type(file),
@@ -8143,6 +8489,13 @@ impl<'a> Index<'a> {
                         return exact(*only);
                     }
                 }
+                if self.file_type(file) == Some(FileType::Ruby) {
+                    let (mut behind, _) = self.ruby_handed(&types, name);
+                    behind.retain(|&mut method| self.ruby_takes(method, reference.arity));
+                    if !behind.is_empty() {
+                        return pick_members(self, behind, Confidence::Inferred, reference.arity);
+                    }
+                }
                 // A Ruby class with `method_missing` hands on what it does not have: the call goes
                 // to an object nobody names.
                 let hands_on = self.file_type(file) == Some(FileType::Ruby)
@@ -8208,6 +8561,8 @@ impl<'a> Index<'a> {
         let found = self.unique_fallback(imports, name, reach, file, reference.scope, |s| {
             let symbol = &self.symbols[s as usize];
             symbol.kind == SymKind::Method
+                && !(cfamily::is_cfamily(self.file_type(file))
+                    && self.is_local_class(symbol.parent))
                 && (!ruby
                     || (symbol.file == file
                         || symbol.parent != NONE && self.ruby_loads(file, symbol.file))
@@ -8264,9 +8619,15 @@ impl<'a> Index<'a> {
     fn header(&self, symbol: u32) -> &str {
         let declared = &self.symbols[symbol as usize];
         let index = symbol - self.base[declared.file as usize];
-        self.surface(declared.file)
+        let header = self
+            .surface(declared.file)
             .and_then(|surface| surface.source_identity(SourceIdentityKind::Parameters, index))
-            .unwrap_or(&declared.signature)
+            .unwrap_or(&declared.signature);
+        if self.file_type(declared.file) == Some(FileType::CSharp) {
+            crate::extract::call_arguments::behind_attributes(header)
+        } else {
+            header
+        }
     }
 
     /// Whether the parameters of a method take this many arguments, as far as it shows them.
@@ -8591,7 +8952,11 @@ impl<'a> Index<'a> {
             };
             match bound {
                 Some(found) => Some(found),
-                None if binding.type_name == facts::HIDING_BINDING => None,
+                None if binding.type_name == facts::HIDING_BINDING
+                    || binding.name == facts::HIDING_BINDING =>
+                {
+                    None
+                }
                 None if chain.len() > 1
                     && let Some((callee, _)) = chains::call_binding(&binding.type_name)
                     && let Some(Ok(types)) =
@@ -9037,7 +9402,7 @@ impl<'a> Index<'a> {
         }
         if self.file_type(file) == Some(FileType::Php) {
             // A new value that nobody states.
-            if binding.type_name == facts::HIDING_BINDING {
+            if binding.type_name == facts::HIDING_BINDING || binding.name == facts::HIDING_BINDING {
                 return None;
             }
             if php::is_check(binding) {
@@ -9194,7 +9559,22 @@ impl<'a> Index<'a> {
                     .flatten()
                     .map(|(types, _)| (types, Confidence::Inferred))
             };
-            let Outcome::Targets(callees, _) = self.resolve_ref(file, imports, &reference) else {
+            let mut outcome = self.resolve_ref(file, imports, &reference);
+            // Ruby `settings.save` in a module: a method of the class that includes it.
+            let ruby =
+                self.file_type(file) == Some(FileType::Ruby) && reference.qualifier.is_none();
+            if ruby && matches!(outcome, Outcome::Ambiguous | Outcome::Unresolved) {
+                outcome = self.ruby_mixed(file, &reference).unwrap_or(outcome);
+            }
+            if ruby
+                && let Outcome::Targets(callees, _) = &mut outcome
+                && let Some(at) = callees
+                    .iter()
+                    .position(|(callee, _)| self.returns.contains_key(callee))
+            {
+                callees.swap(0, at);
+            }
+            let Outcome::Targets(callees, _) = outcome else {
                 if self.is_ecmascript(file)
                     && let Some(steps) = reference
                         .qualifier
@@ -9460,7 +9840,18 @@ impl<'a> Index<'a> {
                 return Some(test);
             }
         }
-        best.map(|(binding, _)| binding)
+        let best = best.map(|(binding, _)| binding)?;
+        if self.file_type(file) == Some(FileType::Php)
+            && byte != facts::NO_BYTE
+            && let Some(hiding) = self.php_hiding(file, facts, scope, name, byte)
+            && !hiding
+                .visibility
+                .as_ref()
+                .is_some_and(|range| range.contains(&best.value_byte))
+        {
+            return Some(hiding);
+        }
+        Some(best)
     }
 
     /// Type of the constant or variable `name` around `scope`: `val store = Store()` in an object
@@ -9825,6 +10216,16 @@ impl<'a> Index<'a> {
                 }
                 // `extend Shop::Dsl` in a Ruby block has the module as qualifier, no type.
                 if self.file_type(file) == Some(FileType::Ruby) && reference.scope.is_none() {
+                    // `Shop::Row.include(Rows)`
+                    let owner = reference
+                        .qualifier
+                        .as_deref()
+                        .and_then(|owner| owner.strip_prefix(facts::RUBY_MIXED_INTO))
+                        .and_then(|owner| self.ruby_constant(file, None, owner));
+                    let module = self.ruby_constant(file, None, &reference.name);
+                    if let (Some(owner), Some(module)) = (owner, module) {
+                        pairs.push((owner[0], module[0], Confidence::Exact, reference.line));
+                    }
                     continue;
                 }
                 // `class C implements Outer.I` names the implementing type by scope; Rust
@@ -11015,6 +11416,39 @@ fn lua_standard_method(name: &str) -> bool {
     )
 }
 
+/// Steps from table to table when a member is looked for.
+const LUA_DEPTH: usize = 6;
+/// So many methods of one name say nothing about a receiver.
+const LUA_ALTERNATIVES: usize = 32;
+
+/// Every one of a few functions can run, none for sure.
+fn lua_any_of(functions: &[u32]) -> Outcome {
+    if functions.is_empty() || functions.len() > 2 * LUA_ALTERNATIVES {
+        return Outcome::Unresolved;
+    }
+    let targets = functions.iter().map(|&id| (id, Confidence::Inferred));
+    Outcome::Targets(targets.collect(), Confidence::Inferred)
+}
+
+/// See [`SourceIdentityKind::LuaTables`].
+#[derive(Default)]
+struct LuaTables<'a> {
+    known: HashMap<(u32, &'a str), LuaTable<'a>>,
+    /// The table that a file returns.
+    returned: HashMap<u32, &'a str>,
+    /// The object that a function gives back, per file and name of the function.
+    gives: HashMap<(u32, &'a str), &'a str>,
+    /// The functions that a file states for a table.
+    functions: HashMap<(u32, &'a str), Ids>,
+}
+
+#[derive(Default)]
+struct LuaTable<'a> {
+    makers: Vec<&'a str>,
+    parents: Vec<&'a str>,
+    calls: Vec<&'a str>,
+}
+
 /// `Map.keys = tablex.keys`; see [`SourceIdentityKind::LuaMembers`].
 struct LuaMember<'a> {
     returned: bool,
@@ -11126,10 +11560,13 @@ fn parameter_count_with_keyword_boundary(
             .get(index)
             .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_')
     };
+    // `Row` of `public RowSet Row(int size)` is the second one.
+    let whole =
+        |position: usize| (position == 0 || !word(position - 1)) && !word(position + name.len());
     let start = signature
         .match_indices(name)
         .map(|(position, _)| position)
-        .find(|&position| position == 0 || !word(position - 1))?;
+        .find(|&position| whole(position))?;
     let mut rest = signature[start + name.len()..].trim_start();
     if rest.starts_with('<') {
         let mut depth = 0;

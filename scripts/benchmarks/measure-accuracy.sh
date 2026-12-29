@@ -6,7 +6,7 @@
 #   later run reads the edges of the current source and scores them. The main languages compare
 #   calls and types with a compiler index (measure-edge-oracle.sh), which is kept the same way.
 #   Values: scripts/benchmarks/accuracy.tsv. A lower share or a new wrong relation fails the run;
-#   --record updates the table only after comparison. Include counts of unjudged claims and
+#   --record updates the table, and its copy in docs/documentation.md, only after comparison. Include counts of unjudged claims and
 #   files read across the corpus (the extracted roles of src/domain/role.rs).
 # Requires: .cache/edge-baseline/roots.tsv, python3, Cargo, and the tools of a reference that is
 #   not kept yet.
@@ -106,7 +106,13 @@ find_corpus() {
 
 # Runs a measurement and names its directory in `evidence`.
 measure() {
-  bash "$@" > "${work}/reference.out" 2> "${work}/reference.err" ||
+  # Package managers and test suites of these languages leave files behind. The sockets of .NET need
+  # a shorter path than this one.
+  local temporary="${TMPDIR:-/tmp}"
+  case "$1" in
+    *-lua-*|*-ocaml-*|*-ruby-*|*-swift-*) temporary="${work}/temporary"; mkdir -p "${temporary}" ;;
+  esac
+  TMPDIR="${temporary}" bash "$@" > "${work}/reference.out" 2> "${work}/reference.err" ||
     { tail -5 "${work}/reference.err" >&2; return 1; }
   evidence="$(sed -n 's/^evidence: //p' "${work}/reference.err" | tail -1)"
   [[ "${evidence}" == "${REPO_ROOT}"/.cache/*-oracle/run.* && -d "${evidence}" ]] ||
@@ -249,8 +255,10 @@ PYTHON
   done
 done <<<"${REFERENCES}"
 
-python3 -I - "${work}/measured.tsv" "${TABLE}" "${record}" <<'PYTHON'
+python3 -I - "${work}/measured.tsv" "${TABLE}" "${record}" "${UNSEEN}" <<'PYTHON'
+import datetime
 import pathlib
+import re
 import sys
 
 HEAD = "language\tcorpus\tpairs\tfound\texact_right\texact_wrong\tinferred_right\tinferred_wrong\tunjudged\tfiles_read"
@@ -294,4 +302,19 @@ if record:
     if any(len(row) != 8 for row in rows.values()):
         sys.exit("measure-accuracy.sh: run all languages to populate the new columns")
     table.write_text("\n".join([HEAD, *("\t".join([*key, *map(str, rows[key])]) for key in sorted(rows))]) + "\n", encoding="utf-8")
+    # The documentation shows the same table.
+    unseen = {line.split("\t")[0] for line in open(sys.argv[4], encoding="utf-8")}
+    shown = [f"| {language} | {corpus}{' †' if corpus in unseen else ''} | {found}/{pairs} | {right}/{wrong} | {maybe}/{astray} | {unknown} | {files} |"
+             for (language, corpus), (pairs, found, right, wrong, maybe, astray, unknown, files) in sorted(rows.items())]
+    version = {name: re.search(rf"{name}_VERSION: u32 = (\d+)", pathlib.Path(path).read_text(encoding="utf-8"))[1]
+               for name, path in (("EXTRACTION", "src/extract/mod.rs"), ("RESOLVE", "src/resolve/mod.rs"))}
+    page = pathlib.Path("docs/documentation.md")
+    text = page.read_text(encoding="utf-8")
+    text, tables = re.subn(r"(?<=\| Language \| Project \| Found/total \| Exact \| Inferred \| Unjudged \| Files \|\n\|---\|---\|---:\|---:\|---:\|---:\|---:\|\n)(?:\|.*\n)+",
+                           lambda _: "\n".join(shown) + "\n", text)
+    text, stamps = re.subn(r"(?m)^Measured [\d-]+ with extraction \d+ and resolution \d+\.",
+                           f"Measured {datetime.date.today()} with extraction {version['EXTRACTION']} and resolution {version['RESOLVE']}.", text)
+    if (tables, stamps) != (1, 1):
+        sys.exit("measure-accuracy.sh: no accuracy table in docs/documentation.md")
+    page.write_text(text, encoding="utf-8")
 PYTHON

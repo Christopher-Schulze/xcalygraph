@@ -1600,7 +1600,11 @@ fn changed_targets(index: &Index, filter: &Filter, changes: &[Change]) -> Vec<Ta
         }
         let hit = innermost_hits(index, filter, &symbols, &change.diff.ranges);
         for &node in &hit {
-            let definition = &current.symbols[(node - record.first_symbol) as usize];
+            // The index has more: Ruby methods that a constant of another file names.
+            let Some(definition) = current.symbols.get((node - record.first_symbol) as usize)
+            else {
+                continue;
+            };
             let note = if definition.ambiguous && filter.exact {
                 ""
             } else if definition.ambiguous {

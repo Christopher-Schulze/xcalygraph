@@ -369,6 +369,26 @@ impl Index<'_> {
             .to_string()
     }
 
+    /// Whether a class stands in a function, where alone it has its name.
+    pub(super) fn is_local_class(&self, class: u32) -> bool {
+        let around = self.symbols.get(class as usize).map(|class| class.parent);
+        around
+            .and_then(|around| self.symbols.get(around as usize))
+            .is_some_and(|around| around.kind.is_callable())
+    }
+
+    /// Leaves out what overrides none of the called methods: `Compare(InternalKey)` beside
+    /// `Compare(Slice) override` runs for no call through the base.
+    pub(super) fn cpp_retain_overrides(&self, called: &[u32], members: &mut Ids) {
+        let types = |symbol: u32| {
+            let symbol = &self.symbols[symbol as usize];
+            parameter_types(&symbol.signature, &symbol.name)
+        };
+        let called: Option<Vec<Vec<String>>> = called.iter().map(|&base| types(base)).collect();
+        let Some(called) = called else { return };
+        members.retain(|&mut member| types(member).is_none_or(|own| called.contains(&own)));
+    }
+
     /// Owner name without template arguments: `SkipList<Key, C>::Iterator` and
     /// `SkipList::Iterator` are the same nested owner for declaration/definition pairing.
     fn normalized_owner(owner: &str) -> String {
@@ -461,11 +481,81 @@ impl Index<'_> {
                     Some(FileType::Cpp | FileType::Ruby)
                 ) && (symbol.parent != super::NONE
                     || self.file_type(symbol.file) != Some(FileType::Ruby))
+                    && !self.is_local_class(symbol.parent)
                     && has_qualified_suffix(&symbol.qualified.replace("::", "."), &written)
             })
             .collect();
         (!found.is_empty()).then_some(found)
     }
+}
+
+/// The parameter types of a C++ function as comparable words, without the names of parameters,
+/// default values and namespaces; nothing for a signature that was cut.
+fn parameter_types(signature: &str, name: &str) -> Option<Vec<String>> {
+    let open = signature
+        .match_indices(name)
+        .map(|(at, _)| at + name.len())
+        .find(|&at| signature[at..].trim_start().starts_with('('))?;
+    let list = signature[open..].trim_start().strip_prefix('(')?;
+    let (mut depth, mut start, mut found) = (0_usize, 0, Vec::new());
+    for (at, ch) in list.char_indices() {
+        match ch {
+            '(' | '<' | '[' | '{' => depth += 1,
+            ')' if depth == 0 => {
+                if !list[start..at].trim().is_empty() {
+                    found.push(type_words(&list[start..at]));
+                }
+                return Some(found);
+            }
+            ')' | '>' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                found.push(type_words(&list[start..at]));
+                start = at + 1;
+            }
+            '…' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `const Slice &` of `const leveldb::Slice& key = Slice()`.
+fn type_words(parameter: &str) -> String {
+    const PARTS: [&str; 14] = [
+        "const", "volatile", "struct", "class", "enum", "unsigned", "signed", "int", "long",
+        "short", "char", "bool", "float", "double",
+    ];
+    let text = parameter.split('=').next().unwrap_or(parameter);
+    let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let mut words: Vec<&str> = Vec::new();
+    let mut rest = text.trim();
+    while let Some(first) = rest.chars().next() {
+        let end = if is_word(first) {
+            rest.find(|ch| !is_word(ch)).unwrap_or(rest.len())
+        } else {
+            first.len_utf8()
+        };
+        let (word, behind) = rest.split_at(end);
+        rest = behind.trim_start();
+        if let Some(inner) = rest.strip_prefix("::").filter(|_| is_word(first)) {
+            rest = inner.trim_start();
+        } else if word != ":" {
+            words.push(word);
+        }
+    }
+    // The last of two names is the one of the parameter: `Slice key`, `int count`, `Row* row`.
+    let named = words.last().is_some_and(|last| {
+        last.starts_with(is_word)
+            && !PARTS.contains(last)
+            && words[..words.len() - 1].iter().any(|word| {
+                word.starts_with(is_word)
+                    && !matches!(*word, "const" | "volatile" | "struct" | "class" | "enum")
+            })
+    });
+    if named {
+        words.pop();
+    }
+    words.join(" ")
 }
 
 /// File name without directory and extension: `src/db.c` and `include/db.h` pair as `db`.

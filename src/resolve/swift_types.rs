@@ -5,9 +5,11 @@
 use super::chains::{Step, indexed_steps};
 use super::swift_overloads::{element, opening, parameters, plain_type, type_variables};
 use super::{Ids, Imports, Index, NONE, Outcome, Targets, is_identifier, scope_chain};
-use crate::domain::facts::{self, FULL_TYPE_PREFIX, Ref, SymKind};
+use crate::domain::facts::{self, Binding, FULL_TYPE_PREFIX, Ref, SymKind};
 use crate::domain::filetype::FileType;
 use crate::domain::graph::Confidence;
+use crate::extract::engine::without_type_arguments;
+use std::borrow::Cow;
 
 /// Protocols of every list, whose extensions its values have.
 const LISTS: &[&str] = &[
@@ -225,24 +227,31 @@ impl Index<'_> {
                     && self.swift_bounds(file, scope, name).is_some())
     }
 
+    /// The binding that a function or protocol has for a constraint of `name`, one of
+    /// `facts::SWIFT_WHERE` and `facts::SWIFT_ASSOCIATED` in front.
+    fn swift_constraint(&self, symbol: u32, form: &str, name: &str) -> Option<&Binding> {
+        let file = self.symbols[symbol as usize].file;
+        let name = format!("{form}{name}");
+        let bindings = &self.facts(file)?.bindings;
+        let own = symbol - self.base[file as usize];
+        super::named_indices(&self.named[file as usize].bindings, bindings.len(), &name)
+            .map(|index| &bindings[index])
+            .find(|binding| binding.scope == Some(own) && *binding.name == *name)
+    }
+
     fn swift_declared_bounds(&self, symbol: u32, name: &str) -> Option<Vec<(String, u32)>> {
         let record = &self.symbols[symbol as usize];
         let bound = |written: &str| -> Vec<(String, u32)> {
             written
                 .split('&')
-                .map(|one| base(plain_type(one).0).to_owned())
+                .map(|one| base(plain_type(one).0).into_owned())
                 .filter(|one| !one.is_empty())
                 .map(|one| (one, record.file))
                 .collect()
         };
         if record.kind == SymKind::Iface {
-            let associated = format!("{}{name}", facts::SWIFT_ASSOCIATED);
-            let bindings = &self.facts(record.file)?.bindings;
-            let order = &self.named[record.file as usize].bindings;
-            let own = symbol - self.base[record.file as usize];
-            return super::named_indices(order, bindings.len(), &associated)
-                .map(|index| &bindings[index])
-                .find(|binding| binding.scope == Some(own) && *binding.name == *associated)
+            return self
+                .swift_constraint(symbol, facts::SWIFT_ASSOCIATED, name)
                 .map(|binding| bound(&binding.type_name));
         }
         let signature = record.signature.as_str();
@@ -257,6 +266,15 @@ impl Index<'_> {
         let mut bounds = type_variables(signature, &record.name)
             .split(',')
             .find_map(named)?;
+        if signature.ends_with('…') {
+            let clause = self.swift_constraint(symbol, facts::SWIFT_WHERE, name);
+            bounds.extend(
+                clause
+                    .into_iter()
+                    .flat_map(|clause| bound(&clause.type_name)),
+            );
+            return Some(bounds);
+        }
         let clause = signature
             .rsplit_once(" where ")
             .map_or("", |(_, clause)| clause);
@@ -305,6 +323,23 @@ impl Index<'_> {
         let variable = self
             .swift_bounds(file, reference.scope, &reference.name)
             .is_some();
+        // What the types around a place declare hides the types of the module, also in an
+        // extension of another file.
+        let several = self.types_by_name.get(reference.name.as_str());
+        if !variable
+            && reference.qualifier.is_none()
+            && several.is_some_and(|named| named.len() > 1)
+        {
+            let around = self.swift_around(file, reference.scope);
+            let nested = self.swift_nested(&around, &reference.name);
+            if !nested.is_empty() {
+                *targets = nested
+                    .into_iter()
+                    .map(|class| (class, Confidence::Exact))
+                    .collect();
+                return;
+            }
+        }
         targets.retain(|&mut (target, _)| {
             !types(target) || !variable && self.swift_visible_type(file, reference.scope, target)
         });
@@ -437,12 +472,12 @@ impl Index<'_> {
         let (text, _) = plain_type(&value.text);
         let name = base(text);
         let variable = value.scope.is_some_and(|scope| {
-            self.swift_associated(name, scope + self.base[value.file as usize])
+            self.swift_associated(&name, scope + self.base[value.file as usize])
         });
         if variable {
             return None;
         }
-        self.resolve_type(value.file, None, value.scope, name)
+        self.resolve_type(value.file, None, value.scope, &name)
             .map(|(types, _)| types)
     }
 
@@ -659,13 +694,33 @@ impl Index<'_> {
         if step.name == facts::STEP_INDEX {
             return Some(same(list_element(text)?.to_owned()));
         }
-        if let Some(member) = list_element(text).and_then(|item| list_member(item, step.name)) {
+        // A dictionary gives pairs of a key and a value.
+        let pairs = text.starts_with('[') && element(text).is_none();
+        let member = list_element(text)
+            .and_then(|item| list_member(item, step.name))
+            .filter(|member| !pairs || member == "Int")
+            .or_else(|| sequence_member(text, step.name));
+        if let Some(member) = member {
             return Some(same(member));
         }
-        if step.call {
-            return self.swift_results(&self.swift_methods(value, step.name));
+        if step.call
+            && let Some(result) = self.swift_results(&self.swift_methods(value, step.name))
+        {
+            return Some(result);
         }
         let types = self.swift_written_types(value)?;
+        // `Row.Cell(1)`, `Row.Cell.first`
+        if let Some(&nested) = self.swift_nested(&types, step.name).first() {
+            return self.swift_named(nested);
+        }
+        if step.call {
+            // `Token.space(" ")` is a value of its enum.
+            let cases = self.swift_type_members(&types, step.name);
+            let case = cases
+                .into_iter()
+                .find(|&case| self.swift_takes_values(case, step.name))?;
+            return self.swift_constant(case);
+        }
         let field = types
             .iter()
             .flat_map(|&class| self.declaring_types(class))
@@ -676,6 +731,82 @@ impl Index<'_> {
         // `Rule.first` of `extension Rule { static let first = Rule(1) }`
         let constant = *self.swift_type_members(&types, step.name).first()?;
         self.swift_constant(constant)
+    }
+
+    /// The types `name` that types declare themselves, that they inherit, or that the type of an
+    /// alias has; the nearest one hides the others.
+    pub(super) fn swift_nested(&self, outers: &[u32], name: &str) -> Ids {
+        let Some(named) = self.types_by_name.get(name) else {
+            return Ids::new();
+        };
+        outers
+            .iter()
+            .flat_map(|&outer| self.declaring_types(outer))
+            .map(|outer| -> Ids {
+                let inside = named.iter().copied().filter(|&symbol| {
+                    let parent = self.symbols[symbol as usize].parent;
+                    parent == outer || parent == NONE && self.swift_nested_in(symbol, &[outer])
+                });
+                inside.collect()
+            })
+            .find(|found| !found.is_empty())
+            .unwrap_or_default()
+    }
+
+    /// What a `typealias` stands for: `Row` of `typealias Line = Row<Int>`, both protocols of
+    /// `Row & Cell`; nothing for a list, tuple or function.
+    pub(super) fn swift_alias_targets(&self, alias: u32) -> Ids {
+        let record = &self.symbols[alias as usize];
+        let Some((_, written)) = record.signature.split_once('=') else {
+            return Ids::new();
+        };
+        let written = written.split(" where ").next().unwrap_or(written);
+        if written.contains("->") {
+            return Ids::new();
+        }
+        let scope =
+            (record.parent != NONE).then(|| record.parent - self.base[record.file as usize]);
+        written
+            .split('&')
+            .map(|one| base(plain_type(one).0))
+            .filter(|one| one.split('.').all(is_identifier))
+            .filter_map(|one| self.resolve_type(record.file, None, scope, &one))
+            .flat_map(|(types, _)| types)
+            .filter(|&target| target != alias)
+            .collect()
+    }
+
+    /// A type that is written with its module in front: a file of the module and the rest of the
+    /// path. A type of that name hides the module.
+    pub(super) fn swift_module_path<'t>(
+        &self,
+        file: u32,
+        scope: Option<u32>,
+        path: &'t str,
+    ) -> Option<(u32, &'t str)> {
+        let (module, rest) = path.split_once('.')?;
+        let known = self.modules.get(&format!("swift:{module}"))?;
+        let home = *self.modules.files_of(known).first()?;
+        self.resolve_type(file, None, scope, module)
+            .is_none()
+            .then_some((home, rest))
+    }
+
+    /// Whether an extension of the project adds a member `name` to a list, range or other
+    /// sequence of the standard library, which has no static members of its own; nothing for any
+    /// other type.
+    pub(super) fn swift_adds(&self, text: &str, name: &str) -> Option<bool> {
+        let extended = protocols(text);
+        if extended != LISTS {
+            return None;
+        }
+        let own = base(text);
+        let mut named = self.by_name.get(name).into_iter().flatten();
+        Some(named.any(|&symbol| {
+            let owner = self.owner_name(symbol);
+            self.symbols[symbol as usize].parent == NONE
+                && (*owner == *own || extended.contains(&owner.as_str()))
+        }))
     }
 
     /// The methods `name` of a value: those of its type in the project, or what extensions add to
@@ -696,7 +827,7 @@ impl Index<'_> {
                         let symbol = &self.symbols[method as usize];
                         symbol.kind == SymKind::Method && symbol.parent == NONE && {
                             let owner = self.owner_name(method);
-                            owner == own || protocols.contains(&owner.as_str())
+                            *owner == *own || protocols.contains(&owner.as_str())
                         }
                     })
                     .collect()
@@ -753,16 +884,20 @@ impl Index<'_> {
 }
 
 /// `Row` of `Row<Cell>` and `Row.Type`, `Array` of `[Row]`.
-fn base(text: &str) -> &str {
+fn base(text: &str) -> Cow<'_, str> {
     if text.starts_with('[') {
-        return if element(text).is_some() {
+        return Cow::Borrowed(if element(text).is_some() {
             "Array"
         } else {
             "Dictionary"
-        };
+        });
     }
-    let name = text.split('<').next().unwrap_or(text);
-    name.strip_suffix(".Type").unwrap_or(name)
+    let name = text.strip_suffix(".Type").unwrap_or(text);
+    // `Row<Int>.Cell` is no `Row`.
+    if name.contains(">.") {
+        return Cow::Owned(without_type_arguments(name));
+    }
+    Cow::Borrowed(name.split('<').next().unwrap_or(name))
 }
 
 /// What an index or `first` gives: `Row` of `[Row]`, `ArraySlice<Row>`, `Set<Row>` and
@@ -786,7 +921,7 @@ fn list_element(text: &str) -> Option<&str> {
 fn list_member(item: &str, name: &str) -> Option<String> {
     Some(match name {
         "first" | "last" | "max" | "min" | "popLast" | "randomElement" | "removeFirst"
-        | "removeLast" => item.to_owned(),
+        | "remove" | "removeLast" => item.to_owned(),
         "count" | "endIndex" | "firstIndex" | "lastIndex" | "startIndex" => "Int".to_owned(),
         "dropFirst" | "dropLast" | "prefix" | "suffix" => format!("ArraySlice<{item}>"),
         "filter" | "reversed" | "shuffled" | "sorted" => format!("[{item}]"),
@@ -794,9 +929,23 @@ fn list_member(item: &str, name: &str) -> Option<String> {
     })
 }
 
+/// The type of a member of a list or range whose elements nothing states.
+fn sequence_member(text: &str, name: &str) -> Option<String> {
+    let own = base(text);
+    match name {
+        "compactMap" | "flatMap" | "map" if protocols(text) == LISTS => Some("Array".to_owned()),
+        "dropFirst" | "dropLast" | "prefix" | "suffix"
+            if matches!(&*own, "ArraySlice" | "Range" | "Substring") =>
+        {
+            Some(text.to_owned())
+        }
+        _ => None,
+    }
+}
+
 /// Protocols of a type of the standard library that a project extends for its values.
 fn protocols(text: &str) -> &'static [&'static str] {
-    match base(text) {
+    match &*base(text) {
         "Array" | "ArraySlice" | "ClosedRange" | "CountableRange" | "Dictionary" | "Range"
         | "Set" => LISTS,
         "String" | "Substring" => TEXTS,

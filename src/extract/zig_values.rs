@@ -122,17 +122,30 @@ pub(super) fn add(path: &str, source: &str, spans: &Spans, facts: &mut Facts) {
         }
     }
     // The grammar takes the type of `const row: Row = .init()` for the name.
+    let found: FastSet<(u32, Name)> = bindings
+        .iter()
+        .map(|found| (found.line, found.name))
+        .collect();
     facts.bindings.retain(|known| {
-        !known.type_name.starts_with('.')
-            && !bindings
-                .iter()
-                .any(|found| found.name == known.name && found.line == known.line)
+        !known.type_name.starts_with('.') && !found.contains(&(known.line, known.name))
     });
     facts.bindings.extend(bindings);
     if owners.is_empty() {
         return;
     }
     let symbols = &facts.symbols;
+    // `Tree.Node`: a file can have several types of one name.
+    let path_of = |at: u32| {
+        let mut path = symbols[at as usize].name.to_string();
+        let mut around = symbols[at as usize].parent;
+        while let Some(outer) = around.and_then(|outer| symbols.get(outer as usize))
+            && outer.kind().is_type()
+        {
+            path = format!("{}.{path}", outer.name);
+            around = outer.parent;
+        }
+        path
+    };
     let own = |scope: Option<u32>, byte: u32, path: &str| {
         let (head, rest) = path.split_at(path.find('.').unwrap_or(path.len()));
         let named = owners.get(head)?;
@@ -154,7 +167,7 @@ pub(super) fn add(path: &str, source: &str, spans: &Spans, facts: &mut Facts) {
         let word = match owner {
             // The resolver takes `Self` for the innermost type.
             Owner::Type(at) if class == Some(at) => "Self",
-            Owner::Type(at) => symbols[at as usize].name.as_str(),
+            Owner::Type(at) => return Some(format!("{}{rest}", path_of(at))),
             Owner::File if head != "Self" || class.is_none() || class == whole => return None,
             Owner::File => {
                 whole.map_or(facts::ZIG_OWN_FILE, |at| symbols[at as usize].name.as_str())
@@ -163,6 +176,7 @@ pub(super) fn add(path: &str, source: &str, spans: &Spans, facts: &mut Facts) {
         };
         (word != head).then(|| format!("{word}{rest}"))
     };
+    outer_fields(&mut facts.fields, spans, &owners, path_of);
     for binding in &mut facts.bindings {
         if let Some(path) = own(
             binding.scope,
@@ -177,6 +191,36 @@ pub(super) fn add(path: &str, source: &str, spans: &Spans, facts: &mut Facts) {
             && let Some(path) = own(reference.scope, reference.byte, qualifier.as_str())
         {
             reference.qualifier = Some(path.into());
+        }
+    }
+}
+
+/// Fields that name their type or one around it by `@This()`: `queue: *Self` in a `Reader` inside
+/// of the queue. The resolver reads a field without the place it stands at.
+fn outer_fields(
+    fields: &mut [Fields],
+    spans: &Spans,
+    owners: &FastMap<&str, Vec<Reach>>,
+    path_of: impl Fn(u32) -> String,
+) {
+    for group in fields {
+        let Some(&(start, _)) = spans.get(group.owner as usize) else {
+            continue;
+        };
+        for written in &mut group.types {
+            let (head, rest) = written.split_at(written.find('.').unwrap_or(written.len()));
+            let Some(named) = owners.get(head) else {
+                continue;
+            };
+            // The braces of the type stand behind its start, so its own name comes first.
+            let next = named.partition_point(|reach| reach.start <= start);
+            let own = named
+                .get(next)
+                .map(|reach| reach.owner)
+                .filter(|owner| matches!(owner, Owner::Type(at) if *at == group.owner));
+            if let Some(Owner::Type(at)) = own.or_else(|| innermost(named, start)) {
+                *written = format!("{}{rest}", path_of(at));
+            }
         }
     }
 }
@@ -245,6 +289,7 @@ fn path_type(path: &str) -> Option<String> {
 impl Words<'_> {
     /// Result types: `fn load() !?*Row` gives a `Row`.
     fn functions(&self, spans: &Spans, facts: &mut Facts) {
+        let mut results: Vec<Binding> = Vec::new();
         for (index, &(start, _)) in spans.iter().enumerate() {
             let Some(symbol) = facts.symbols.get(index) else {
                 break;
@@ -271,21 +316,21 @@ impl Words<'_> {
             let Some((written, _)) = self.written_type(result) else {
                 continue;
             };
-            let scope = u32::try_from(index).ok();
-            let line = symbol.line;
-            facts
-                .bindings
-                .retain(|known| known.scope != scope || !known.name.is_empty());
-            facts.bindings.push(Binding {
-                scope,
+            results.push(Binding {
+                scope: u32::try_from(index).ok(),
                 name: String::new().into(),
                 type_name: written.into(),
-                line,
+                line: symbol.line,
                 visibility: None,
                 value_byte: NO_BYTE,
                 declared: true,
             });
         }
+        let known: FastSet<Option<u32>> = results.iter().map(|result| result.scope).collect();
+        facts
+            .bindings
+            .retain(|binding| !binding.name.is_empty() || !known.contains(&binding.scope));
+        facts.bindings.extend(results);
     }
 
     /// `pub const Names = Map([]const u8);` names one form of a type that a function returns.

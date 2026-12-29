@@ -302,7 +302,10 @@ impl<'a> Index<'a> {
                 confidence,
             )
         } else {
-            self.resolve_type(file, Some(imports), scope, name)?
+            // A test file has the names of the package from the file that includes it.
+            self.resolve_type(file, Some(imports), scope, name)
+                .filter(|(_, confidence)| *confidence == Confidence::Exact)
+                .or_else(|| self.julia_package_type(file, Some(imports), name))?
         };
         if confidence != Confidence::Exact || types.len() != 1 {
             return None;

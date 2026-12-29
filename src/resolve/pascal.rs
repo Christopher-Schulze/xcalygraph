@@ -6,6 +6,8 @@ use super::*;
 
 /// Between arguments and parameters.
 const NEXT: char = ';';
+/// In front of the types of the elements of `[One, Two]`, `?` for one that is not read.
+const LIST: &str = "#list,";
 /// Between the parts of a path.
 const STEP: char = '|';
 /// More overloads than an answer names.
@@ -49,6 +51,8 @@ struct Type<'a> {
     aliases: HashMap<&'a str, &'a str>,
     /// It only promises its methods, a class has them itself or from the class above it.
     interface: bool,
+    /// A value, never `nil`.
+    record: bool,
     /// Names of the type parameters.
     generics: Vec<&'a str>,
     parents: Vec<&'a str>,
@@ -187,6 +191,7 @@ impl<'a> Index<'a> {
                         outer,
                         aliases: HashMap::default(),
                         interface: matches!(name, "interface" | "dispinterface"),
+                        record: matches!(name, "record" | "object"),
                         generics,
                         parents: list(third),
                         routines: HashMap::default(),
@@ -778,10 +783,13 @@ impl<'a> Pascal<'a> {
             let at = Some(class)
                 .filter(|class| !class.is_empty())
                 .and_then(|class| self.find_type(file, class));
-            match type_name.strip_prefix("#array,") {
-                Some(element) => {
-                    let (home, element) = self.seen_in(file, at, element);
-                    (home, format!("#array,{element}"))
+            match type_name.strip_prefix(LIST) {
+                Some(elements) => {
+                    let elements = elements.split(',');
+                    let elements: Vec<String> = elements
+                        .map(|element| self.seen_in(file, at, element).1)
+                        .collect();
+                    (file, format!("{LIST}{}", elements.join(",")))
                 }
                 None => self.seen_in(file, at, type_name),
             }
@@ -998,13 +1006,14 @@ impl<'a> Pascal<'a> {
                         Some(argument) => {
                             let wanted = parameter.trim_end_matches('?');
                             let (home, wanted) = self.seen_in(*home, *at, wanted);
+                            // `[1, 2]` is a set of numbers and an array.
+                            certain &=
+                                !argument.1.starts_with(LIST) || !self.is_number_set(home, &wanted);
                             self.fit(argument, (home, &wanted))
                         }
                         None => Some(OPEN),
                     };
-                    // The elements of `[One, Two]` are not read.
-                    let read = argument.as_ref().is_none_or(|(_, text)| text != "#array");
-                    certain &= read && fit != Some(OPEN);
+                    certain &= fit != Some(OPEN);
                     sum += fit.unwrap_or(0);
                     fit.is_some()
                 });
@@ -1056,14 +1065,15 @@ impl<'a> Pascal<'a> {
         })
     }
 
-    /// `[One, Two]` goes to an open array and to a set; the type of the first element, if it is
-    /// known, tells whether to this one.
-    fn list_fit(
-        &self,
-        from: u32,
-        element: Option<&str>,
-        (home, wanted): (u32, &str),
-    ) -> Option<u32> {
+    /// `set of Byte`
+    fn is_number_set(&self, home: u32, name: &str) -> bool {
+        let (_, meant) = self.meant(home, name);
+        let item = meant.strip_prefix("set of ");
+        item.is_some_and(|item| basic(item).is_some())
+    }
+
+    /// `[One, Two]` goes to an open array and to a set, as well as its worst element does.
+    fn list_fit(&self, from: u32, elements: &str, (home, wanted): (u32, &str)) -> Option<u32> {
         let (base, arguments) = generic(wanted);
         let item = ["array of ", "set of "]
             .iter()
@@ -1074,16 +1084,19 @@ impl<'a> Pascal<'a> {
                 || self.is_enumeration(home, wanted);
             return (!other).then_some(OPEN);
         };
-        match element {
+        let mut worst = SAME;
+        for element in elements.split(',') {
             // `array of const` takes anything.
-            Some(element) if item != "const" => {
-                match self.fit(&(from, element.to_owned()), (home, item))? {
-                    OPEN => Some(OPEN),
-                    _ => Some(NEAR),
-                }
-            }
-            _ => Some(NEAR),
+            let fit = match element {
+                "?" | "" => OPEN,
+                _ if item == "const" => NEAR,
+                _ => self.fit(&(from, element.to_owned()), (home, item))?,
+            };
+            worst = worst.min(fit);
         }
+        // The best one for whole numbers is a set of small ones as well as an array of `Integer`.
+        let set = wanted.starts_with("set of ") && worst == NEAR;
+        Some(if set { NEAR + 2 } else { worst })
     }
 
     /// Nothing if the argument cannot go to the parameter.
@@ -1094,11 +1107,15 @@ impl<'a> Pascal<'a> {
         let (wanted_home, wanted) = self.meant(home, parameter);
         let named = self.is_enumeration(wanted_home, &wanted);
         if let Some(literal) = argument.strip_prefix('#') {
-            if let Some(element) = literal.strip_prefix("array") {
-                let element = element.strip_prefix(',');
-                return self.list_fit(*from, element, (wanted_home, &wanted));
+            if let Some(elements) = argument.strip_prefix(LIST) {
+                return self.list_fit(*from, elements, (wanted_home, &wanted));
             }
-            return if named {
+            // A record is never `nil`.
+            let record = literal == "nil"
+                && self
+                    .find_type(wanted_home, &wanted)
+                    .is_some_and(|class| self.types[class].record);
+            return if named || record {
                 None
             } else {
                 literal_fit(literal, &wanted)
@@ -1279,7 +1296,8 @@ fn literal_fit(literal: &str, wanted: &str) -> Option<u32> {
         ("integer", Some(Basic::Integer("int32"))) => Some(NEAR + 2),
         ("integer", Some(Basic::Integer("int64"))) => Some(NEAR + 1),
         ("integer", Some(Basic::Integer(_))) => Some(NEAR),
-        ("integer" | "float", Some(Basic::Float(_))) => Some(FAR),
+        ("integer" | "float" | "number", Some(Basic::Float(_))) => Some(FAR),
+        ("number", Some(Basic::Integer(_))) => Some(FAR),
         ("string", Some(Basic::Text("string"))) | ("char", Some(Basic::Char)) => Some(NEAR + 1),
         ("string", Some(Basic::Text(_))) => Some(NEAR),
         ("char", Some(Basic::Text(_))) => Some(FAR),

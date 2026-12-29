@@ -217,6 +217,14 @@ impl Index<'_> {
 
     /// Cases, static members and initializers `name` of the types, extensions included.
     pub(super) fn swift_type_members(&self, types: &[u32], name: &str) -> Ids {
+        // An alias has the cases of its enum.
+        let types: Ids = types
+            .iter()
+            .flat_map(|&class| match self.symbols[class as usize].kind {
+                SymKind::Alias => self.declaring_types(class),
+                _ => smallvec::smallvec![class],
+            })
+            .collect();
         let mut found: Ids = types
             .iter()
             .flat_map(|&class| self.members(class, name))
@@ -232,10 +240,11 @@ impl Index<'_> {
                     record.kind == SymKind::Const && types.contains(&record.parent)
                 }),
         );
-        // The case of a nested enum has the outer type for an owner.
+        // The case of a nested enum has the outer type for an owner; what an extension adds has
+        // no parent.
         found.retain(|&mut symbol| {
             let record = &self.symbols[symbol as usize];
-            record.kind != SymKind::Const || types.contains(&record.parent)
+            record.kind != SymKind::Const || record.parent == NONE || types.contains(&record.parent)
         });
         found.sort_unstable();
         found.dedup();

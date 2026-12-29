@@ -10,6 +10,20 @@ pub(super) fn is_check(binding: &Binding) -> bool {
     range.is_some_and(|range| range.start > binding.value_byte)
 }
 
+/// The first index of `range` that `holds` is false for; it is true for all in front of it.
+fn partition(range: std::ops::Range<usize>, holds: impl Fn(usize) -> bool) -> usize {
+    let (mut low, mut high) = (range.start, range.end);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if holds(middle) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}
+
 impl<'a> Index<'a> {
     /// The declarations of `\App\Row`; of several applications in one tree those nearest to the
     /// file.
@@ -87,6 +101,21 @@ impl<'a> Index<'a> {
         scope: Option<u32>,
         check: &Binding,
     ) -> Option<(Ids, Confidence)> {
+        if let Some(class) = check.type_name.strip_prefix('|') {
+            // `$row = $row ?? new Row()`
+            let other = self.resolve_type(file, Some(imports), scope, class);
+            let Some((mut types, known)) = self.php_before(file, imports, scope, check) else {
+                return other.map(|(types, _)| (types, Confidence::Inferred));
+            };
+            let other = other.map(|(types, _)| types);
+            if other.as_ref() == Some(&types) {
+                return Some((types, known));
+            }
+            let mut more = other.unwrap_or_default();
+            more.retain(|class| !types.contains(class));
+            types.extend(more);
+            return Some((types, Confidence::Inferred));
+        }
         let mut named = Ids::new();
         for class in check.type_name.split('|') {
             if let Some((types, _)) = self.resolve_type(file, Some(imports), scope, class) {
@@ -119,6 +148,52 @@ impl<'a> Index<'a> {
         }
         named.extend(before);
         Some((named, Confidence::Inferred))
+    }
+
+    /// The function around `byte` that has a `name` of its own, apart from the one outside: found by
+    /// its bytes, never by all functions with the name. `keep_apart` in `php_values` writes one
+    /// binding per function: how many of them back the one around it stands, and the names.
+    pub(super) fn php_hiding(
+        &self,
+        file: u32,
+        facts: &'a Facts,
+        scope: Option<u32>,
+        name: &str,
+        byte: u32,
+    ) -> Option<&'a Binding> {
+        let hides = |binding: &Binding| {
+            let range = binding.visibility.as_ref();
+            range.is_some_and(|range| range.contains(&byte))
+                && binding.type_name.split(' ').skip(1).any(|own| own == name)
+        };
+        let order = &self.named[file as usize].bindings;
+        if order.is_empty() {
+            let functions = facts.bindings.iter();
+            return functions
+                .filter(|&binding| binding.name == facts::HIDING_BINDING && hides(binding))
+                .max_by_key(|binding| binding.value_byte);
+        }
+        let functions = same_key(order, facts::HIDING_BINDING);
+        let binding = |at: usize| &facts.bindings[functions[at].1 as usize];
+        let scopes = scope_chain(facts, scope).map(Some);
+        for wanted in scopes.chain(std::iter::once(None)) {
+            let count = functions.len();
+            let from = partition(0..count, |at| binding(at).scope < wanted);
+            let to = partition(from..count, |at| binding(at).scope == wanted);
+            let mut last = partition(from..to, |at| binding(at).value_byte <= byte);
+            while last > from {
+                let function = binding(last - 1);
+                if hides(function) {
+                    return Some(function);
+                }
+                let back = function.type_name.split(' ').next();
+                last = match back.and_then(|back| back.parse::<usize>().ok()) {
+                    Some(back) if back > 0 => last.saturating_sub(back),
+                    _ => from,
+                };
+            }
+        }
+        None
     }
 
     /// What a name was in front of a check or without its documentation.

@@ -63,7 +63,9 @@ enum Target {
 ///
 /// A reference is `from>to|base|Path.To`: the opens from one environment down to another one come
 /// first, then the base, `#symbol`, `/` for a module of another file or `!` for something else.
-/// Where the build chooses between definitions, all their symbols stand for one, `12,9`.
+/// Where the build chooses between definitions, all their symbols stand for one, `12,9`, with `?`
+/// if a build can have none of them. A module that only some builds have has a `?` behind its
+/// symbol or base.
 pub(super) fn post_parse(source: &[u8], root: Node, parsed: &mut Parsed, _: bool) {
     let Ok(text) = std::str::from_utf8(source) else {
         return;
@@ -94,6 +96,7 @@ pub(super) fn bind<'t>(
     part_bindings(text, parts, parsed);
     let mut names = Names::new(parsed);
     names.variants = Variants::new(text);
+    names.text = text;
     for step in &steps {
         if let Step::Define(place) = step {
             names.own.extend(
@@ -256,10 +259,19 @@ const STANDARD: [&str; 38] = [
 /// [@@@endif]`, also with `[%%if ..]`.
 #[derive(Default)]
 struct Variants {
-    /// Start, end, choice and branch.
-    parts: Vec<(usize, usize, usize, usize)>,
+    /// In the order of their start.
+    parts: Vec<Part>,
     /// Per choice the number of branches and whether one of them always holds.
     choices: Vec<(usize, bool)>,
+}
+
+struct Part {
+    start: usize,
+    end: usize,
+    choice: usize,
+    branch: usize,
+    /// The part around this one.
+    around: Option<usize>,
 }
 
 impl Variants {
@@ -268,8 +280,15 @@ impl Variants {
         if !text.contains("[@@@") && !text.contains("[%%") {
             return variants;
         }
+        let part = |(choice, branch, start), end| Part {
+            start,
+            end,
+            choice,
+            branch,
+            around: None,
+        };
         let mut open: Vec<(usize, usize, usize)> = Vec::new();
-        for (at, _) in text.match_indices('[') {
+        for at in brackets(text) {
             let rest = &text[at + 1..];
             let Some(rest) = rest.strip_prefix("@@@").or(rest.strip_prefix("%%")) else {
                 continue;
@@ -279,30 +298,52 @@ impl Variants {
                 open.push((variants.choices.len(), 0, at));
                 variants.choices.push((1, false));
             } else if word.starts_with("el") {
-                let Some((choice, branch, start)) = open.last_mut() else {
+                let Some(last) = open.last_mut() else {
                     continue;
                 };
-                variants.parts.push((*start, at, *choice, *branch));
-                *branch += 1;
-                *start = at;
-                let known = &mut variants.choices[*choice];
+                variants.parts.push(part(*last, at));
+                *last = (last.0, last.1 + 1, at);
+                let known = &mut variants.choices[last.0];
                 known.0 += 1;
                 known.1 |= word.starts_with("else") && !word.starts_with("elseif");
             } else if word.starts_with("endif")
-                && let Some((choice, branch, start)) = open.pop()
+                && let Some(last) = open.pop()
             {
-                variants.parts.push((start, at, choice, branch));
+                variants.parts.push(part(last, at));
             }
+        }
+        let parts = &mut variants.parts;
+        parts.sort_by_key(|part| part.start);
+        let mut around: Vec<usize> = Vec::new();
+        for index in 0..parts.len() {
+            while around
+                .last()
+                .is_some_and(|&last| parts[last].end <= parts[index].start)
+            {
+                around.pop();
+            }
+            parts[index].around = around.last().copied();
+            around.push(index);
         }
         variants
     }
 
-    /// The choices around a place, each with its branch.
+    /// The choices around a place, each with its branch, the innermost first.
     fn around(&self, at: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.parts
-            .iter()
-            .filter(move |&&(start, end, ..)| start <= at && at < end)
-            .map(|&(_, _, choice, branch)| (choice, branch))
+        let mut next = self
+            .parts
+            .partition_point(|part| part.start <= at)
+            .checked_sub(1);
+        std::iter::from_fn(move || {
+            while let Some(index) = next {
+                let part = &self.parts[index];
+                next = part.around;
+                if at < part.end {
+                    return Some((part.choice, part.branch));
+                }
+            }
+            None
+        })
     }
 
     /// Whether no build has both places.
@@ -311,6 +352,76 @@ impl Variants {
             self.around(other)
                 .any(|(same, next)| same == choice && next != branch)
         })
+    }
+
+    /// The choices around a definition that leave it open at another place, the innermost first.
+    fn open(&self, definition: usize, at: usize) -> Vec<(usize, usize)> {
+        self.around(definition)
+            .filter(|part| !self.around(at).any(|other| other == *part))
+            .collect()
+    }
+}
+
+/// The places of `[` outside of comments and texts.
+fn brackets(text: &str) -> Vec<usize> {
+    let bytes = text.as_bytes();
+    let byte = |at: usize| bytes.get(at).copied().unwrap_or_default();
+    let mut found = Vec::new();
+    let (mut at, mut comments) = (0, 0_usize);
+    while at < bytes.len() {
+        at = match bytes[at] {
+            // `(*)` is an operator.
+            b'(' if byte(at + 1) == b'*' && byte(at + 2) != b')' => {
+                comments += 1;
+                at + 2
+            }
+            b'*' if comments > 0 && byte(at + 1) == b')' => {
+                comments -= 1;
+                at + 2
+            }
+            b'"' => {
+                let mut end = at + 1;
+                while end < bytes.len() && bytes[end] != b'"' {
+                    end += 1 + usize::from(bytes[end] == b'\\');
+                }
+                end + 1
+            }
+            // `'"'` and `'\\''`; `'a` is a type.
+            b'\'' if byte(at + 1) == b'\\' => at + 3,
+            b'\'' if byte(at + 2) == b'\'' => at + 3,
+            // `{|text|}` and `{sql|text|sql}`
+            b'{' => {
+                let name = bytes[at + 1..]
+                    .iter()
+                    .take_while(|byte| byte.is_ascii_lowercase() || **byte == b'_')
+                    .count();
+                let open = at + 1 + name;
+                if byte(open) == b'|' {
+                    let close = format!("|{}}}", &text[at + 1..open]);
+                    let end = text[open + 1..].find(&close);
+                    end.map_or(text.len(), |end| open + 1 + end + close.len())
+                } else {
+                    at + 1
+                }
+            }
+            b'[' if comments == 0 => {
+                found.push(at);
+                at + 1
+            }
+            _ => at + 1,
+        };
+    }
+    found
+}
+
+/// Definitions of one name that a use can mean at most; behind them it is unknown.
+const MOST_VARIANTS: usize = 8;
+
+/// `from>to|base?|path`: the build may have something else than this module.
+fn unsure(reference: &str) -> String {
+    match reference.rsplit_once('|') {
+        Some((front, path)) if !front.ends_with(['!', '?']) => format!("{front}?|{path}"),
+        _ => reference.to_owned(),
     }
 }
 
@@ -322,6 +433,7 @@ struct Around {
     bound: usize,
     environment: u32,
     owner: Option<u32>,
+    within: usize,
     opened: bool,
     /// The scope is one of an expression, not of the items of a module.
     expression: bool,
@@ -349,10 +461,13 @@ struct Names<'t> {
     opened: bool,
     /// The module that the items belong to.
     owner: Option<u32>,
+    /// Its place: what stands beside a definition in every build that has the module is no choice.
+    within: usize,
     /// The current environment; 0 has no `open`.
     environment: u32,
     environments: u32,
     variants: Variants,
+    text: &'t str,
     lines: Vec<String>,
     uses: Vec<Use<'t>>,
 }
@@ -382,9 +497,11 @@ impl<'t> Names<'t> {
             items: false,
             opened: false,
             owner: None,
+            within: NOWHERE,
             environment: 0,
             environments: 1,
             variants: Variants::default(),
+            text: "",
             lines: Vec::new(),
             uses: Vec::new(),
         }
@@ -399,19 +516,40 @@ impl<'t> Names<'t> {
         self.bound.push((name, target, self.environment, at));
     }
 
-    /// The last binding of a name.
-    fn find(&self, name: &str) -> Option<(&Target, u32)> {
-        let &at = self.known.get(name)?.last()?;
-        let (_, target, environment, _) = &self.bound[at];
-        Some((target, *environment))
+    /// The last binding of a name that a build can have at a place, with its environment and
+    /// whether every build has it.
+    fn find(&self, name: &str, at: usize) -> Option<(&Target, u32, bool)> {
+        let known = self.known.get(name)?.iter().rev();
+        let mut bound = known.map(|&index| &self.bound[index]);
+        let (_, target, environment, place) =
+            bound.find(|(.., place)| !self.variants.exclude(*place, at))?;
+        let sure = self.variants.open(*place, at).is_empty();
+        Some((target, *environment, sure))
+    }
+
+    /// The byte of a part of the text.
+    fn byte_of(&self, part: &str) -> usize {
+        let at = (part.as_ptr() as usize).wrapping_sub(self.text.as_ptr() as usize);
+        if at < self.text.len() { at } else { NOWHERE }
+    }
+
+    /// A module for other files or places, which not every build has if it stands in a choice.
+    fn stated(&self, reference: String, at: usize) -> String {
+        if self.variants.around(at).next().is_some() {
+            unsure(&reference)
+        } else {
+            reference
+        }
     }
 
     /// The definitions that a value can mean at a place, the last one first, with the environment
-    /// of that one: several where the build chooses. Nothing for a local.
+    /// of that one: several where the build chooses, `?` if it can be none of them. Nothing for a
+    /// local.
     fn definitions(&self, name: &str, at: usize) -> Option<(String, u32)> {
         let mut found: Option<(String, u32)> = None;
-        // Per choice the branches with a definition.
+        // The branches that have a definition in every build.
         let mut covered: Vec<(usize, usize)> = Vec::new();
+        let mut certain = false;
         for &index in self.known.get(name)?.iter().rev() {
             let (_, target, environment, place) = &self.bound[index];
             if self.variants.exclude(*place, at) {
@@ -424,25 +562,19 @@ impl<'t> Names<'t> {
                 Some((symbols, _)) => symbols.push_str(&format!(",{symbol}")),
                 None => found = Some((symbol.to_string(), *environment)),
             }
-            let open: Vec<(usize, usize)> = self
-                .variants
-                .around(*place)
-                .filter(|part| !self.variants.around(at).any(|other| other == *part))
-                .collect();
-            for &part in &open {
+            certain = self.variants.open(*place, at).into_iter().all(|part| {
                 if !covered.contains(&part) {
                     covered.push(part);
                 }
-            }
-            // Every build has this definition or one of those behind it.
-            let complete = |choice: usize| {
-                let (branches, always) = self.variants.choices[choice];
-                let known = covered.iter().filter(|part| part.0 == choice).count();
-                always && known == branches
-            };
-            if open.is_empty() || open.iter().any(|&(choice, _)| complete(choice)) {
+                let (branches, always) = self.variants.choices[part.0];
+                always && covered.iter().filter(|known| known.0 == part.0).count() == branches
+            });
+            if certain || covered.len() == MOST_VARIANTS {
                 break;
             }
+        }
+        if !certain && let Some((symbols, _)) = &mut found {
+            symbols.push_str(",?");
         }
         found
     }
@@ -452,6 +584,7 @@ impl<'t> Names<'t> {
             bound: self.bound.len(),
             environment: self.environment,
             owner: self.owner,
+            within: self.within,
             opened: self.opened,
             expression: !std::mem::take(&mut self.items),
         });
@@ -470,6 +603,7 @@ impl<'t> Names<'t> {
                     }
                     self.environment = around.environment;
                     self.owner = around.owner;
+                    self.within = around.within;
                     self.opened = around.opened;
                 }
             }
@@ -479,17 +613,19 @@ impl<'t> Names<'t> {
                 let symbol = self.symbol(&place);
                 let target = symbol.map_or(Target::Local, Target::Symbol);
                 self.push_at(name, target, place.starts[0]);
-                if let Some((symbols, _)) = self.definitions(name, NOWHERE) {
+                if let Some((symbols, _)) = self.definitions(name, self.within) {
                     self.lines
                         .push(format!("V\t{}\t{name}\t{symbols}", self.module()));
                 }
             }
             Step::Open(path) => {
-                let reference = self.reference(path);
+                let at = path.map_or(NOWHERE, |path| self.byte_of(path));
+                let reference = self.stated(self.reference(path, at), at);
                 self.open(&reference);
             }
             Step::Include(path, shown) => {
-                let reference = self.reference(path);
+                let at = path.map_or(NOWHERE, |path| self.byte_of(path));
+                let reference = self.stated(self.reference(path, at), at);
                 if shown {
                     self.lines
                         .push(format!("I\t{}\t{reference}", self.module()));
@@ -501,27 +637,36 @@ impl<'t> Names<'t> {
                 self.enter();
                 self.items = true;
                 self.owner = self.symbol(&place);
+                self.within = place.starts[0];
             }
             Step::Module(place, shown) => {
                 let symbol = self.symbol(&place);
+                let at = place.starts[0];
                 if let Some(symbol) = symbol.filter(|_| shown) {
-                    self.lines
-                        .push(format!("M\t{}\t{}\t{symbol}", self.module(), place.name));
+                    let open = self.variants.around(at).next().is_some();
+                    let mark = if open { "?" } else { "" };
+                    self.lines.push(format!(
+                        "M\t{}\t{}\t{symbol}{mark}",
+                        self.module(),
+                        place.name
+                    ));
                 }
-                self.push(place.name, symbol.map_or(Target::Local, Target::Module));
+                self.push_at(place.name, symbol.map_or(Target::Local, Target::Module), at);
             }
             Step::Alias(name, path, shown) => {
-                let reference = self.reference(path);
+                let at = self.byte_of(name);
+                let reference = self.reference(path, at);
                 let target = if reference.ends_with("|!|") {
                     Target::Local
                 } else {
                     if shown {
+                        let stated = self.stated(reference.clone(), at);
                         self.lines
-                            .push(format!("A\t{}\t{name}\t{reference}", self.module()));
+                            .push(format!("A\t{}\t{name}\t{stated}", self.module()));
                     }
                     Target::Alias(reference)
                 };
-                self.push(name, target);
+                self.push_at(name, target, at);
             }
             Step::Value {
                 name,
@@ -560,20 +705,24 @@ impl<'t> Names<'t> {
 
     /// `from>to|base|Path` of a path of modules. The opens behind the module of the file that the
     /// path starts with come first.
-    fn reference(&self, path: Option<&str>) -> String {
+    fn reference(&self, path: Option<&str>, at: usize) -> String {
         let Some(path) = path else {
             return "0>0|!|".to_owned();
         };
         let path = path.replace(char::is_whitespace, "");
         let head = path.split('.').next().unwrap_or_default();
-        match self.find(head) {
-            Some((Target::Module(place), environment)) => {
-                format!("{}>{environment}|#{place}|{path}", self.environment)
+        let (reference, sure) = match self.find(head, at) {
+            Some((Target::Module(place), environment, sure)) => {
+                let front = format!("{}>{environment}", self.environment);
+                (format!("{front}|#{place}|{path}"), sure)
             }
-            Some((Target::Alias(target), _)) => format!("{target}{}", &path[head.len()..]),
-            Some(_) => "0>0|!|".to_owned(),
-            None => format!("{}>0|/|{path}", self.environment),
-        }
+            Some((Target::Alias(target), _, sure)) => {
+                (format!("{target}{}", &path[head.len()..]), sure)
+            }
+            Some(_) => return "0>0|!|".to_owned(),
+            None => (format!("{}>0|/|{path}", self.environment), true),
+        };
+        if sure { reference } else { unsure(&reference) }
     }
 
     /// Notes the use of the value `name`, behind a module path if it has one.
@@ -583,7 +732,7 @@ impl<'t> Names<'t> {
             return;
         }
         let reference = if path.is_some() {
-            let reference = self.reference(path);
+            let reference = self.reference(path, byte);
             if reference.ends_with("|!|") {
                 return;
             }
@@ -592,16 +741,17 @@ impl<'t> Names<'t> {
             if STANDARD.contains(&name) && !self.own.contains(&name) && !self.opened {
                 return;
             }
-            let (base, end) = match (self.definitions(name, byte), self.find(name)) {
+            let (base, end) = match (self.definitions(name, byte), self.find(name, byte)) {
                 (Some((symbols, environment)), _) => (format!("#{symbols}"), environment),
-                (None, Some((_, environment))) => ("!".to_owned(), environment),
+                (None, Some((_, environment, _))) => ("!".to_owned(), environment),
                 (None, None) => ("!".to_owned(), 0),
             };
             // `I64.(a + b)`: a module opened in between may define the operator.
             if STANDARD.contains(&name) && base == "!" && self.environment == end {
                 return;
             }
-            if self.environment == end {
+            // What stands in some builds alone leaves the modules opened in front of it.
+            if self.environment == end && !base.ends_with('?') {
                 format!("0>0|{base}|")
             } else {
                 format!("{}>{end}|{base}|", self.environment)
@@ -1180,6 +1330,35 @@ mod tests {
             "[@@@if a] [@@@if b] [@@@endif]",
         ] {
             assert!(Variants::new(text).parts.len() < 2, "{text}");
+        }
+        // Comments and texts choose nothing.
+        for (text, parts) in [
+            ("[@@@if a] (* (* [@@@endif] *) *) [@@@else_] [@@@endif]", 2),
+            ("[@@@if a] \"\\\"[@@@endif]\" '\"' [@@@endif]", 1),
+            ("[@@@if a] {|[@@@endif]|} {q|[@@@endif]|}|q} [@@@endif]", 1),
+            ("( *) '\\'' (*) [@@@if a] [@@@endif]", 1),
+        ] {
+            assert_eq!(Variants::new(text).parts.len(), parts, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_choice_inside_of_a_branch_leaves_the_branch_open() {
+        let source = "let a = 0\n[@@@if x]\n[@@@if y]\nlet a = 1\n[@@@endif]\n[@@@else_]\nlet a = 2\n[@@@endif]\nlet b = a\n[%%if z]\nlet c = 3\n[%%endif]\nlet d = c\n";
+        let mut names = Names::new(&Parsed::default());
+        names.variants = Variants::new(source);
+        for (symbol, text) in ["let a = 0", "let a = 1", "let a = 2", "let c = 3"]
+            .into_iter()
+            .enumerate()
+        {
+            let name = &text[4..5];
+            let at = source.find(text).unwrap_or(NOWHERE);
+            names.push_at(name, Target::Symbol(symbol as u32), at);
+        }
+        for (text, name, expected) in [("let b = a", "a", "2,1,0"), ("let d = c", "c", "3,?")] {
+            let place = source.find(text).unwrap_or_default();
+            let found = names.definitions(name, place).map(|found| found.0);
+            assert_eq!(found.as_deref(), Some(expected), "{text}");
         }
     }
 

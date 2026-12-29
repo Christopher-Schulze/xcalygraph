@@ -9,6 +9,7 @@ use crate::domain::facts::{
     self, Binding, Facts, FieldName, Fields, NO_ARITY, NO_BYTE, RefKind, SymKind, Symbol,
 };
 use crate::domain::hash::{FastMap, FastSet};
+use crate::domain::name::Name;
 
 struct Words<'t> {
     words: TokenText<'t>,
@@ -19,10 +20,16 @@ struct Words<'t> {
     ends: Ends,
     /// The statements in the body of a block that mix a module in.
     mixins: FastMap<u32, Vec<usize>>,
+    /// Where the file declares each constant first.
+    constants: FastMap<&'t str, usize>,
 }
 
 /// The methods of a class by its place and their name.
 type Methods<'t> = FastMap<(Option<u32>, &'t str), Vec<usize>>;
+
+/// The text in front of a variable in the name of a new method, the variable with its token, and
+/// what changes it.
+type MadeName<'t> = (&'t str, Option<(usize, &'t str)>, &'t str);
 
 /// No bracket closes this one.
 const OPEN: u32 = u32::MAX;
@@ -51,6 +58,19 @@ const MOST_MIXINS: usize = 16;
 /// Places of a file that make methods from a list, and the methods they make.
 const MOST_LISTS: usize = 256;
 const MOST_MADE: usize = 4096;
+/// Blocks around a name whose objects are kept, names on the way to a class.
+const MOST_LEVELS: usize = 8;
+const MOST_NAMES: usize = 16;
+/// Names of a constant that other files can read, as far as they are kept.
+const MOST_LISTED: usize = 64;
+/// Methods that one method hands its block to.
+const MOST_USES: usize = 4;
+/// A constant of another library with one of these names has it as its text: `Rack::GET`.
+const HTTP_METHODS: [&str; 12] = [
+    "CONNECT", "DELETE", "GET", "HEAD", "LINK", "OPTIONS", "PATCH", "POST", "PUT", "QUERY",
+    "TRACE", "UNLINK",
+];
+
 /// Ways out of one method, and its `rescue` clauses, that are compared.
 const MOST_RETURNS: usize = 256;
 /// Values of one name in one scope: every use of the name looks at each of them.
@@ -76,8 +96,8 @@ struct Block {
 enum Object {
     /// The one of the code around it: `rows.each do |row|`, `it "sells" do`.
     Same,
-    /// `get "/" do`: the called method decides.
-    Unknown,
+    /// `get "/" do`: the called method decides, here with what stands in front of it.
+    Unknown(String),
     /// `Shop.new do`
     Made(String),
     /// `Class.new(Shop) do`, empty without a class above.
@@ -90,6 +110,52 @@ enum Open {
     Word(Option<u32>),
     /// `while x`, whose `do` opens nothing.
     Loop,
+}
+
+/// What the methods of a class write in one of its variables.
+#[derive(Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Held {
+    types: Vec<String>,
+    /// Some value has a type that the file does not tell.
+    unsure: bool,
+}
+
+/// What the variable in the name of a new method runs over.
+enum Values<'t> {
+    Names(Vec<String>),
+    /// A constant that the file does not declare.
+    Constant(&'t str),
+    /// The methods of the object at a token.
+    Methods(usize),
+    Unknown,
+}
+
+/// `target.methods`, `Row.public_instance_methods`
+fn reflects(word: &str) -> bool {
+    word == "methods" || word.ends_with("_methods")
+}
+
+/// The binding of a method with the uses of its block.
+fn block_use(scope: Option<u32>, uses: &str, line: u32) -> Binding {
+    Binding {
+        scope,
+        name: facts::RUBY_BLOCK_USE.into(),
+        type_name: uses.into(),
+        line,
+        visibility: None,
+        value_byte: NO_BYTE,
+        declared: true,
+    }
+}
+
+/// `Auth::Basic` of `class Auth::Basic`
+fn written_name(symbol: &Symbol) -> &str {
+    symbol
+        .signature
+        .split_whitespace()
+        .nth(1)
+        .filter(|written| written.ends_with(symbol.name.as_str()))
+        .unwrap_or(symbol.name.as_str())
 }
 
 /// Methods of the language and of RSpec whose block stays on its object.
@@ -173,10 +239,21 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
         inside: Vec::new(),
         ends: Ends::default(),
         mixins: FastMap::default(),
+        constants: FastMap::default(),
     };
     words.ends = words.find_ends();
     (words.blocks, words.inside) = words.open_blocks();
     words.mixins = words.block_mixins();
+    for at in 0..words.tokens.len() {
+        let name = words.at(at);
+        if words.at(at + 1) == "="
+            && !matches!(words.at(at + 2), "=" | "~" | ">")
+            && name.starts_with(|ch: char| ch.is_ascii_uppercase())
+            && words.starts_statement(at)
+        {
+            words.constants.entry(name).or_insert(at);
+        }
+    }
     for index in 0..words.blocks.len() {
         // Those around it are known by now.
         let around = words.blocks[index].around.map(|around| {
@@ -213,7 +290,10 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     let scopes = Scopes::new(spans);
     words.hidden(&scopes, facts);
     words.calls(facts);
-    words.defined_methods(&scopes, facts);
+    words.name_lists(&scopes, facts);
+    words.defined_methods(spans, &scopes, facts);
+    words.aliases(&scopes, facts);
+    words.block_uses(spans, facts);
     words.supers(&scopes, facts);
     words.symbols(&scopes, facts);
     words.mixins(&scopes, facts);
@@ -232,6 +312,18 @@ fn is_constant(path: &str) -> bool {
 
 /// `Row` of `Row.new()`; the call or the value for anything else.
 fn type_of(path: &str) -> String {
+    // `Row.new.freeze` is the row.
+    let mut path = path;
+    while let Some(same) = ["freeze", "dup", "clone", "itself"]
+        .iter()
+        .find_map(|same| {
+            path.trim_end_matches("()")
+                .strip_suffix(*same)?
+                .strip_suffix('.')
+        })
+    {
+        path = same;
+    }
     if let Some(class) = path
         .strip_suffix(".new()")
         .filter(|class| is_constant(class))
@@ -369,7 +461,12 @@ impl Words<'_> {
                 _ => path.push_str(name),
             }
             index += 1;
-            if self.at(index) == "(" && self.joined(index - 1) {
+            let class = is_constant(&path) && name.contains(|ch: char| ch.is_ascii_lowercase());
+            if class && self.at(index) == "[" && self.joined(index - 1) {
+                // `Headers["a" => 1]` makes one, as `Hash[..]` does.
+                index = self.behind(index)?;
+                path.push_str(".new()");
+            } else if self.at(index) == "(" && self.joined(index - 1) {
                 index = self.behind(index)?;
                 path.push_str("()");
             } else if self.takes_arguments(index) {
@@ -628,6 +725,16 @@ impl Words<'_> {
             {
                 reference.qualifier = Some(format!("{class}{rest}").into());
             }
+            // `new.merge!(items)` in a method of the class itself.
+            if let Some(receiver) = &reference.qualifier
+                && let Some(rest) = receiver.strip_prefix("new")
+                && (rest.is_empty() || rest.starts_with(['.', '(']))
+                && let Some(method) = reference.scope
+                && let owner = facts.symbols[method as usize].owner
+                && !owner.is_empty()
+            {
+                reference.qualifier = Some(format!("{owner}.{receiver}").into());
+            }
             // `Shop::Row.new(1)` calls `Row`, as `Row(1)` and `new Row(1)` do elsewhere.
             if reference.name == "new"
                 && let Some(class) = &reference.qualifier
@@ -770,9 +877,14 @@ impl Words<'_> {
     /// `include Shop::Helpers`; a plain name comes from the parsers.
     fn mixins(&self, scopes: &Scopes<'_>, facts: &mut Facts) {
         for at in 0..self.tokens.len() {
-            if !matches!(self.at(at), "include" | "extend" | "prepend")
-                || !self.starts_statement(at)
-            {
+            if !matches!(self.at(at), "include" | "extend" | "prepend") {
+                continue;
+            }
+            if at > 1 && self.at(at - 1) == "." {
+                self.mixed_into(at, facts);
+                continue;
+            }
+            if !self.starts_statement(at) {
                 continue;
             }
             let mut index = at + 1 + usize::from(self.at(at + 1) == "(");
@@ -792,6 +904,42 @@ impl Words<'_> {
                 }
                 index = end + 1;
             }
+        }
+    }
+
+    /// `Shop::Row.include(Rows)`, and `config.include Rows` of `RSpec.configure do |config|`.
+    fn mixed_into(&self, at: usize, facts: &mut Facts) {
+        let first = at + 1 + usize::from(self.at(at + 1) == "(");
+        let (Some(owner), Some((module, _))) = (self.receiver(at - 1), self.path(first)) else {
+            return;
+        };
+        let token = self.tokens[at];
+        if !is_constant(&module) {
+            return;
+        }
+        if is_constant(owner) {
+            let owner = format!("{}{owner}", facts::RUBY_MIXED_INTO);
+            let mut mixin = value(&module, Some(owner.as_str()), None, token.line, token.start);
+            mixin.kind = RefKind::Implement;
+            facts.refs.push(mixin);
+            return;
+        }
+        let Some(block) = self.inside[at].map(|block| &self.blocks[block as usize]) else {
+            return;
+        };
+        let configures = self
+            .callee(block.open)
+            .is_some_and(|(_, name)| self.at(name) == "configure");
+        if configures && self.at(block.open + 1) == "|" && self.at(block.open + 2) == owner {
+            facts.bindings.push(Binding {
+                scope: None,
+                name: format!("{}{module}", facts::RUBY_TEST_HELPER).into(),
+                type_name: String::new().into(),
+                line: token.line,
+                visibility: None,
+                value_byte: NO_BYTE,
+                declared: true,
+            });
         }
     }
 
@@ -839,8 +987,8 @@ impl Words<'_> {
 
     /// `define_method(:open) { .. }` and `define_singleton_method(:open)` declare a method, in
     /// `%i[get put].each do |verb| define_method(verb)` one for each name.
-    fn defined_methods(&self, scopes: &Scopes<'_>, facts: &mut Facts) {
-        let (mut lists, mut made) = (0, 0);
+    fn defined_methods(&self, spans: &Spans, scopes: &Scopes<'_>, facts: &mut Facts) {
+        let (mut lists, mut made, mut forwards) = (0, 0, 0);
         for at in 0..self.tokens.len() {
             if !matches!(self.at(at), "define_method" | "define_singleton_method")
                 || at > 0 && self.at(at - 1) == "."
@@ -859,18 +1007,6 @@ impl Words<'_> {
             if variable.is_some() && (lists > MOST_LISTS || made >= MOST_MADE) {
                 continue;
             }
-            let mut names = match variable {
-                None => vec![before.to_owned()],
-                Some(variable) => self
-                    .values_of(variable, at, in_method)
-                    .into_iter()
-                    .map(|value| format!("{before}{value}{behind}"))
-                    .collect(),
-            };
-            names.sort_unstable();
-            names.dedup();
-            names.truncate(MOST_MADE);
-            made += names.len();
             let parent = self.class_at(scopes, start, facts);
             let mut symbol = line_symbol(
                 self.text,
@@ -885,23 +1021,85 @@ impl Words<'_> {
             if let Some(parent) = parent {
                 symbol.owner = facts.symbols[parent as usize].name;
             }
-            facts.symbols.extend(names.into_iter().map(|name| Symbol {
-                name: name.into(),
-                ..symbol.clone()
-            }));
+            let block = self.made_block(at);
+            let change = variable.map_or("", |(_, change)| change);
+            let how = facts::RubyMade {
+                before,
+                behind,
+                change,
+                block: &block,
+                signature: symbol.signature.as_str(),
+            };
+            let values = match variable {
+                None => Values::Names(vec![before.to_owned()]),
+                Some((variable, _)) => self.values_of(variable, at, in_method),
+            };
+            let mut names = match values {
+                Values::Names(names) if variable.is_none() => names,
+                Values::Names(names) => names.iter().filter_map(|name| how.name(name)).collect(),
+                Values::Constant(path) => {
+                    facts.bindings.push(Binding {
+                        scope: parent,
+                        name: format!("{}{path}", facts::RUBY_MADE).into(),
+                        type_name: how.text().into(),
+                        line: symbol.line,
+                        visibility: None,
+                        value_byte: NO_BYTE,
+                        declared: true,
+                    });
+                    continue;
+                }
+                Values::Methods(object) => {
+                    forwards += 1;
+                    if forwards > MOST_USES {
+                        continue;
+                    }
+                    for class in self.classes_of(object, spans) {
+                        facts.bindings.push(Binding {
+                            scope: parent,
+                            name: format!("{}{class}", facts::RUBY_FORWARD).into(),
+                            type_name: String::new().into(),
+                            line: symbol.line,
+                            visibility: None,
+                            value_byte: NO_BYTE,
+                            declared: true,
+                        });
+                    }
+                    continue;
+                }
+                Values::Unknown => continue,
+            };
+            names.sort_unstable();
+            names.dedup();
+            names.truncate(MOST_MADE);
+            made += names.len();
+            for name in names {
+                if !block.is_empty() {
+                    let scope = u32::try_from(facts.symbols.len()).ok();
+                    facts.bindings.push(block_use(scope, &block, symbol.line));
+                }
+                facts.symbols.push(Symbol {
+                    name: name.into(),
+                    ..symbol.clone()
+                });
+            }
         }
     }
 
-    /// The name of a new method: its text, or the text around a variable: `:open`, `name`,
-    /// `"#{name}="`.
-    fn made_name(&self, at: usize) -> Option<(&str, Option<usize>, &str)> {
+    /// The name of a new method: its text, or the text around a variable and what changes it:
+    /// `:open`, `name.downcase`, `"#{name}="`.
+    fn made_name(&self, at: usize) -> Option<MadeName<'_>> {
         if let Some(name) = self.literal(at) {
             return Some((name, None, ""));
         }
-        if self.is_word(at) {
-            // `name.downcase` is another name.
-            let same = self.at(at + 1) != "." || matches!(self.at(at + 2), "to_sym" | "to_s");
-            return same.then_some(("", Some(at), ""));
+        let variable = |at: usize| {
+            let changed = self.at(at + 1) == "." && self.is_word(at + 2);
+            let change = if changed { self.at(at + 2) } else { "" };
+            self.is_word(at)
+                .then_some((at, change, at + 1 + 2 * usize::from(changed)))
+        };
+        if let Some((at, change, _)) = variable(at) {
+            return Some(("", Some((at, change)), ""));
         }
         let text = self.at(at);
         let before = text
@@ -909,8 +1107,9 @@ impl Words<'_> {
             .unwrap_or(text)
             .strip_prefix('"')?
             .strip_suffix("#{")?;
-        let behind = self.at(at + 2).strip_prefix('}')?.strip_suffix('"')?;
-        (self.is_word(at + 1) && !before.contains("#{")).then_some((before, Some(at + 1), behind))
+        let (at, change, end) = variable(at + 1)?;
+        let behind = self.at(end).strip_prefix('}')?.strip_suffix('"')?;
+        (!before.contains("#{")).then_some((before, Some((at, change)), behind))
     }
 
     /// `:open`, `"open"`, `:open=` and the key of `open: 1`.
@@ -932,12 +1131,11 @@ impl Words<'_> {
         (!name.is_empty() && !name.contains(['#', '\\', ' '])).then_some(name)
     }
 
-    /// What the variable of the block or the method around `at` runs over, as far as the file
-    /// spells it out.
-    fn values_of(&self, variable: usize, at: usize, in_method: bool) -> Vec<&str> {
+    /// What the variable of the block or the method around `at` runs over.
+    fn values_of(&self, variable: usize, at: usize, in_method: bool) -> Values<'_> {
         let given = |name: &str| match in_method {
-            true => self.given_names(name, at),
-            false => Vec::new(),
+            true => Values::Names(self.given_names(name, at)),
+            false => Values::Unknown,
         };
         let name = self.at(variable);
         let mut around = self.inside[at];
@@ -948,36 +1146,501 @@ impl Words<'_> {
                 continue;
             }
             let Some(list) = block.open.checked_sub(3) else {
-                return Vec::new();
+                return Values::Unknown;
             };
             if !matches!(self.at(list + 2), "each" | "each_key") || self.at(list + 1) != "." {
-                return Vec::new();
+                return Values::Unknown;
             }
-            return match self.at(list) {
-                "]" | "}" => self
-                    .before(list)
-                    .map_or_else(Vec::new, |list| self.listed(list)),
-                name if self.is_word(list)
-                    && name.starts_with(|ch: char| ch.is_ascii_uppercase()) =>
-                {
-                    // `NAMES = %i[get put].freeze`
-                    let value = (0..self.tokens.len()).find(|&at| {
-                        self.at(at) == name
-                            && self.starts_statement(at)
-                            && self.at(at + 1) == "="
-                            && self.at(at + 2) != "="
-                    });
-                    value.map_or_else(Vec::new, |value| self.listed(value + 2))
-                }
-                name if self.is_word(list) => given(name),
-                _ => self.listed(list),
+            let first = match self.at(list) {
+                // `target.methods(false)`, `(target.methods - other)`
+                ")" => self.receiver_start(list + 1).or_else(|| self.before(list)),
+                "]" | "}" => self.before(list),
+                _ if self.is_word(list) => self.receiver_start(list + 1),
+                _ => return Values::Names(self.listed(list)),
             };
+            let Some(first) = first else {
+                return Values::Unknown;
+            };
+            // `(target.methods - Object.instance_methods).each`
+            let reflected = (first + 2..=list)
+                .take(LONGEST_CALL)
+                .find(|&at| reflects(self.at(at)) && self.at(at - 1) == ".");
+            if let Some(methods) = reflected {
+                return Values::Methods(methods - 2);
+            }
+            if matches!(self.at(list), "]" | "}") {
+                return Values::Names(self.listed(first));
+            }
+            let path =
+                &self.text[self.tokens[first].start as usize..self.tokens[list].end as usize];
+            if !is_constant(path) {
+                return match first == list {
+                    true => given(path),
+                    false => Values::Unknown,
+                };
+            }
+            // `NAMES = %i[get put].freeze`
+            let value = self.constants.get(path);
+            return value.map_or(Values::Constant(path), |&value| {
+                Values::Names(self.listed(value + 2))
+            });
         }
         given(name)
     }
 
+    /// The constants with a list of names, which methods of other files run over.
+    fn name_lists(&self, scopes: &Scopes<'_>, facts: &mut Facts) {
+        let mut places: Vec<usize> = self.constants.values().copied().collect();
+        places.sort_unstable();
+        for at in places {
+            let name = self.at(at);
+            let names = self.listed(at + 2);
+            let plain = |name: &String| {
+                name.chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '?' | '!' | '='))
+            };
+            if names.is_empty() || names.len() > MOST_LISTED || !names.iter().all(plain) {
+                continue;
+            }
+            let mut path = name.to_owned();
+            let mut around = scopes.at(self.tokens[at].start as usize);
+            while let Some(scope) = around {
+                let symbol = &facts.symbols[scope as usize];
+                if symbol.kind().is_type() {
+                    path = format!("{}::{path}", written_name(symbol));
+                }
+                around = symbol.parent;
+            }
+            facts.bindings.push(Binding {
+                scope: None,
+                name: format!("{}{path}", facts::RUBY_NAME_LIST).into(),
+                type_name: names.join(" ").into(),
+                line: self.tokens[at].line,
+                visibility: None,
+                value_byte: NO_BYTE,
+                declared: true,
+            });
+        }
+    }
+
+    /// The text of a constant in a list: `QUERY = "QUERY"` of the file, or the name of a method of
+    /// HTTP.
+    fn constant_text(&self, at: usize) -> Option<&str> {
+        let mut last = at;
+        while self.at(last + 1) == ":" && self.at(last + 2) == ":" && self.is_word(last + 3) {
+            last += 3;
+        }
+        let name = self.at(last);
+        if last == at {
+            return self.literal(self.constants.get(name)? + 2);
+        }
+        HTTP_METHODS.contains(&name).then_some(name)
+    }
+
+    /// `alias rows cells` and `alias_method :rows, :cells`: a second name, which takes what the
+    /// first one takes.
+    fn aliases(&self, scopes: &Scopes<'_>, facts: &mut Facts) {
+        // The heads of the methods, made for the first alias.
+        let mut heads: Option<FastMap<(Option<u32>, &str), Name>> = None;
+        for at in 0..self.tokens.len() {
+            let statement = self.at(at) == "alias";
+            if !statement && self.at(at) != "alias_method"
+                || !self.is_keyword(at)
+                || !self.starts_statement(at)
+            {
+                continue;
+            }
+            // `rows`, `:rows`, `:[]=`
+            let named = |at: usize| {
+                let symbol = self.at(at) == ":" && self.is_word(at + 1);
+                let name = self.at(at + usize::from(symbol));
+                let name = name.strip_prefix(':').unwrap_or(name);
+                let plain = !name.is_empty() && !name.starts_with(['$', '"', '\'', '\n', ',']);
+                plain.then_some((name, at + 1 + usize::from(symbol)))
+            };
+            let first = at + 1 + usize::from(!statement && self.at(at + 1) == "(");
+            let Some((name, end)) = named(first) else {
+                continue;
+            };
+            let second = end + usize::from(!statement && self.at(end) == ",");
+            let Some((old, _)) = named(second) else {
+                continue;
+            };
+            let token = self.tokens[at];
+            let start = token.start as usize;
+            let Some(parent) = self.class_at(scopes, start, facts) else {
+                continue;
+            };
+            let mut symbol = line_symbol(self.text, SymKind::Method, name, start, token.line, '#');
+            let heads = heads.get_or_insert_with(|| {
+                let methods = facts.symbols.iter();
+                let methods = methods.filter(|symbol| symbol.kind().is_callable());
+                methods
+                    .map(|method| ((method.parent, method.name.as_str()), method.signature))
+                    .collect()
+            });
+            if let Some(head) = heads.get(&(Some(parent), old)).and_then(|signature| {
+                let head = signature.as_str().strip_prefix("def ")?;
+                let rest = head
+                    .strip_prefix("self.")
+                    .unwrap_or(head)
+                    .strip_prefix(old)?;
+                Some(format!("def {name}{rest}"))
+            }) {
+                symbol.signature = head.into();
+            }
+            symbol.exported = true;
+            symbol.parent = Some(parent);
+            symbol.owner = facts.symbols[parent as usize].name;
+            let scope = u32::try_from(facts.symbols.len()).ok();
+            // What the first one does with a block, this one does.
+            facts.bindings.push(block_use(scope, old, token.line));
+            facts.symbols.push(symbol);
+            let place = self.tokens[second];
+            let mut call = value(old, None, scope, place.line, place.start);
+            call.kind = RefKind::Call;
+            facts.refs.push(call);
+        }
+    }
+
+    /// What each method with a block does with it: the methods that take it from there.
+    fn block_uses(&self, spans: &Spans, facts: &mut Facts) {
+        for (index, &(start, end)) in spans.iter().enumerate() {
+            let Some(symbol) = facts.symbols.get(index) else {
+                break;
+            };
+            if !symbol.kind().is_callable() {
+                continue;
+            }
+            let from = self
+                .tokens
+                .partition_point(|token| (token.start as usize) < start);
+            let to = self
+                .tokens
+                .partition_point(|token| (token.end as usize) <= end);
+            let open = from + if self.at(from + 2) == "." { 4 } else { 2 };
+            if self.at(from) != "def" || self.at(open) != "(" {
+                continue;
+            }
+            let Some(body) = self.behind(open) else {
+                continue;
+            };
+            let uses = self.uses_of_block(open + 1..body - 1, body..to);
+            if !uses.is_empty() {
+                let scope = u32::try_from(index).ok();
+                facts.bindings.push(block_use(scope, &uses, symbol.line));
+            }
+        }
+    }
+
+    /// The same for the block of `define_method(name) do |path, &block|`.
+    fn made_block(&self, at: usize) -> String {
+        let end = self.line_end(at);
+        let open = (at..end)
+            .take(LONGEST_CALL)
+            .find(|&open| self.block_at(open).is_some());
+        let Some(block) = open.and_then(|open| self.block_at(open)) else {
+            return String::new();
+        };
+        let (open, close) = (self.blocks[block].open, self.blocks[block].close);
+        if self.at(open + 1) != "|" {
+            return String::new();
+        }
+        let mut parameters = (open + 2..close).take(LONGEST_CALL);
+        let Some(body) = parameters.find(|&end| self.at(end) == "|") else {
+            return String::new();
+        };
+        self.uses_of_block(open + 2..body, body + 1..close)
+    }
+
+    /// `route` and `Endpoint.new` of `def get(path, &block) route(path, &block) .. end`: who takes
+    /// the block of the parameters in the body. `&` alone hands on the block without a name.
+    fn uses_of_block(
+        &self,
+        parameters: std::ops::Range<usize>,
+        body: std::ops::Range<usize>,
+    ) -> String {
+        let mut names: Vec<&str> = Vec::new();
+        let mut unnamed = false;
+        for at in parameters.take(LONGEST_CALL) {
+            let next = self.at(at + 1);
+            if self.at(at) == "&" {
+                unnamed |= !self.is_word(at + 1);
+                names.extend(self.is_word(at + 1).then_some(next));
+            } else if self.is_word(at)
+                && matches!(next, "," | ")" | "|" | "=" | "\n")
+                && names.len() < MOST_NAMES
+            {
+                // `def nest(block) instance_eval(&block) end`
+                let name = self.at(at);
+                let taken = body.clone().take(LONGEST_CALL).any(|at| {
+                    self.at(at) == name
+                        && (self.at(at - 1) == "&"
+                            || self.at(at - 1) == ","
+                                && self.call_around(at).as_deref() == Some("define_method"))
+                });
+                names.extend(taken.then_some(name));
+            }
+        }
+        if names.is_empty() && !unnamed {
+            return String::new();
+        }
+        let mut uses: Vec<String> = Vec::new();
+        for at in body.take(LONGEST_CALL * 4) {
+            let named = names.contains(&self.at(at)) && !matches!(self.at(at - 1), "." | ":");
+            let bare = unnamed
+                && self.at(at) == "&"
+                && matches!(self.at(at + 1), ")" | "\n")
+                && self.at(at - 1) != "&";
+            if !(named || bare) || self.at(at + 1) == "=" {
+                continue;
+            }
+            if let Some(callee) = self.call_around(at)
+                && !uses.contains(&callee)
+            {
+                uses.push(callee);
+            }
+        }
+        uses.sort_by_key(|callee| !facts::RUBY_RUNS.iter().any(|runs| callee.ends_with(*runs)));
+        uses.truncate(MOST_USES);
+        uses.join(" ")
+    }
+
+    /// The call whose arguments hold a token: `self.class.new` of `self.class.new(1, &block)`.
+    fn call_around(&self, at: usize) -> Option<String> {
+        let mut first = at;
+        for _ in 0..LONGEST_RECEIVER {
+            let mut before = first.checked_sub(1)?;
+            // The arguments go on behind the end of a line.
+            while before > 0
+                && self.at(before) == "\n"
+                && matches!(self.at(before - 1), "\n" | "," | "(")
+            {
+                before -= 1;
+            }
+            match self.at(before) {
+                "(" => {
+                    let start = self.receiver_start(before)?;
+                    return self.path_text(start, before);
+                }
+                ")" | "]" | "}" => first = self.before(before)?,
+                _ if self.starts_statement(first) || self.at(before) == "=" => {
+                    // `define_method :open, block`
+                    let mut end = first;
+                    while self.is_word(end) && self.at(end + 1) == "." && self.is_word(end + 2) {
+                        end += 2;
+                    }
+                    let called = end < at && !KEYWORDS.contains(&self.at(first));
+                    return called.then(|| self.path_text(first, end + 1)).flatten();
+                }
+                _ => first = before,
+            }
+        }
+        None
+    }
+
+    /// `foo().bar` of `foo(1)&.bar`, nothing for more than names and calls.
+    fn path_text(&self, start: usize, end: usize) -> Option<String> {
+        let mut path = String::new();
+        let mut at = start;
+        while at < end {
+            match self.at(at) {
+                "(" => {
+                    path.push_str("()");
+                    at = self.behind(at)?;
+                    continue;
+                }
+                "&" | "\n" => {}
+                text @ ("." | ":") => path.push_str(text),
+                text if self.is_word(at) => path.push_str(text),
+                _ => return None,
+            }
+            at += 1;
+        }
+        (!path.is_empty()).then_some(path)
+    }
+
+    /// The classes that the file gives to the name at `object`: over the variables, the parameters
+    /// and the results of its methods.
+    fn classes_of(&self, object: usize, spans: &Spans) -> Vec<String> {
+        let mut classes: Vec<String> = Vec::new();
+        if !self.is_word(object) || self.at(object) == "self" {
+            return classes;
+        }
+        let mut names: Vec<&str> = Vec::new();
+        let path = self.receiver(object + 1).unwrap_or_default();
+        if is_constant(path) {
+            classes.push(path.to_owned());
+            return classes;
+        }
+        if path.trim_start_matches("self.").contains('.') {
+            return classes;
+        }
+        names.push(self.at(object).trim_start_matches('@'));
+        let mut next = 0;
+        while let Some(&name) = names.get(next)
+            && next < MOST_NAMES
+        {
+            next += 1;
+            for value in self.values_given(name, spans) {
+                self.follow(value, &mut names, &mut classes);
+            }
+        }
+        classes.truncate(MOST_USES);
+        classes
+    }
+
+    /// Where the file says what `name` is: assigned, given as an argument, or the last statement of
+    /// the method `name`.
+    fn values_given(&self, name: &str, spans: &Spans) -> Vec<usize> {
+        let mut values = Vec::new();
+        let mut taken = 0;
+        for at in 0..self.tokens.len() {
+            if self.at(at) == "def" && self.is_keyword(at) {
+                let method = at + if self.at(at + 2) == "." { 3 } else { 1 };
+                if self.at(method) == name {
+                    values.extend(self.last_statement(at, spans));
+                }
+                let place = (self.at(method + 1) == "(" && taken < MOST_NAMES)
+                    .then(|| self.argument_place(method + 1, name))
+                    .flatten();
+                if let Some(place) = place {
+                    taken += 1;
+                    let calls = (0..self.tokens.len()).filter(|&call| {
+                        self.at(call) == self.at(method)
+                            && call != method
+                            && self.at(call + 1) == "("
+                    });
+                    values.extend(
+                        calls
+                            .take(MOST_NAMES)
+                            .filter_map(|call| self.argument(call + 1, place)),
+                    );
+                }
+                continue;
+            }
+            let own = self.at(at).trim_start_matches('@') == name && self.is_word(at);
+            if !own || at > 0 && self.at(at - 1) == "." && self.at(at.saturating_sub(2)) != "self" {
+                continue;
+            }
+            if self.at(at + 1) == "=" && !matches!(self.at(at + 2), "=" | "~" | ">") {
+                values.push(at + 2);
+            } else if self.at(at + 1) == "|" && self.at(at + 2) == "|" && self.at(at + 3) == "=" {
+                values.push(at + 4);
+            }
+        }
+        values.truncate(MOST_LISTS);
+        values
+    }
+
+    /// The place of a parameter among those of the bracket at `open`.
+    fn argument_place(&self, open: usize, name: &str) -> Option<usize> {
+        let close = self.behind(open)? - 1;
+        let mut place = 0;
+        for at in (open + 1..close).take(LONGEST_CALL) {
+            match self.at(at) {
+                "," => place += 1,
+                word if word == name && matches!(self.at(at - 1), "(" | "," | "\n") => {
+                    return Some(place);
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// The start of an argument in the bracket at `open`.
+    fn argument(&self, open: usize, place: usize) -> Option<usize> {
+        let close = self.behind(open)? - 1;
+        let (mut at, mut left) = (open + 1, place);
+        while at < close && left > 0 {
+            match self.at(at) {
+                "(" | "[" | "{" => {
+                    at = self.behind(at)?;
+                    continue;
+                }
+                "," => left -= 1,
+                _ => {}
+            }
+            at += 1;
+        }
+        (left == 0 && at < close).then_some(at)
+    }
+
+    /// The value of the last statement of the method at `def`.
+    fn last_statement(&self, def: usize, spans: &Spans) -> Option<usize> {
+        let start = self.tokens[def].start as usize;
+        let &(_, end) = spans.iter().find(|&&(other, _)| other == start)?;
+        let to = self
+            .tokens
+            .partition_point(|token| (token.end as usize) <= end);
+        self.ending(def, to).map(|(_, start, _)| start)
+    }
+
+    /// Reads an expression for the classes and the names it can be: both sides of `a ? b : c` and
+    /// of `a || b`, and the class above `Class.new(b)`.
+    fn follow<'w>(&'w self, start: usize, names: &mut Vec<&'w str>, classes: &mut Vec<String>) {
+        let start = (start..self.tokens.len())
+            .find(|&at| self.at(at) != "\n")
+            .unwrap_or(start);
+        let mut arms = vec![start];
+        let mut at = start;
+        for _ in 0..LONGEST_CALL {
+            if self.ends_statement(at) || self.at(at) == "," {
+                break;
+            }
+            at = match self.at(at) {
+                "(" | "[" | "{" => match self.behind(at) {
+                    Some(behind) => behind,
+                    None => break,
+                },
+                "?" => {
+                    arms = vec![at + 1];
+                    at + 1
+                }
+                ":" if self.at(at + 1) == ":" => at + 3,
+                ":" if !self.joined(at) => {
+                    arms.push(at + 1);
+                    at + 1
+                }
+                "|" if self.at(at + 1) == "|" => {
+                    arms.push(at + 2);
+                    at + 2
+                }
+                _ => at + 1,
+            };
+        }
+        for arm in arms {
+            let made = self.at(arm) == "Class"
+                && self.at(arm + 1) == "."
+                && self.at(arm + 2) == "new"
+                && self.at(arm + 3) == "(";
+            let arm = arm + if made { 4 } else { 0 };
+            let Some((path, _)) = self.path(arm) else {
+                continue;
+            };
+            if is_constant(&path) {
+                if !classes.contains(&path) {
+                    classes.push(path);
+                }
+                continue;
+            }
+            // `self.target`, `@target`, `target()`
+            let word = if self.at(arm) == "self" && self.at(arm + 1) == "." {
+                arm + 2
+            } else {
+                arm
+            };
+            let name = self.at(word).trim_start_matches('@');
+            let alone = !path.trim_start_matches("self.").contains('.');
+            if alone && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+
     /// `%i[get put]`, `[:get, "put"]`, `{ get: 1, put: 2 }`
-    fn listed(&self, start: usize) -> Vec<&str> {
+    fn listed(&self, start: usize) -> Vec<String> {
         let first = self.at(start);
         if let Some(words) = first
             .strip_prefix("%i")
@@ -986,7 +1649,8 @@ impl Words<'_> {
             let mut words = words.chars();
             words.next();
             words.next_back();
-            return words.as_str().split_whitespace().collect();
+            let words = words.as_str().split_whitespace();
+            return words.map(str::to_owned).collect();
         }
         let Some(end) = matches!(first, "[" | "{")
             .then(|| self.behind(start))
@@ -995,13 +1659,22 @@ impl Words<'_> {
             return Vec::new();
         };
         let mut names = Vec::new();
+        let mut constants = 0;
         let mut item = start + 1;
         while item < end {
             if self.at(item) == "\n" {
                 item += 1;
                 continue;
             }
-            names.extend(self.literal(item));
+            let constant = self
+                .at(item)
+                .starts_with(|ch: char| ch.is_ascii_uppercase());
+            constants += usize::from(constant);
+            let name = match self.literal(item) {
+                None if constant && constants <= MOST_LISTED => self.constant_text(item),
+                name => name,
+            };
+            names.extend(name.map(str::to_owned));
             while item < end && self.at(item) != "," {
                 item = match self.at(item) {
                     "(" | "[" | "{" => self.behind(item).unwrap_or(end),
@@ -1015,7 +1688,7 @@ impl Words<'_> {
 
     /// What the statements of the file give the parameter `name` of the method around `at`:
     /// `flag :open, :closed` for `def self.flag(*keys)`.
-    fn given_names(&self, name: &str, at: usize) -> Vec<&str> {
+    fn given_names(&self, name: &str, at: usize) -> Vec<String> {
         let Some(def) = (0..at)
             .rev()
             .find(|&def| self.at(def) == "def" && self.is_keyword(def))
@@ -1037,7 +1710,7 @@ impl Words<'_> {
             while !self.is_word(item)
                 && let Some(name) = self.literal(item)
             {
-                names.push(name);
+                names.push(name.to_owned());
                 item += 1 + usize::from(self.at(item) == ":");
                 if !all || self.at(item) != "," {
                     break;
@@ -1200,9 +1873,15 @@ impl Words<'_> {
                     declared: false,
                 });
             }
-            let Some(result) = self.result(from, to) else {
+            let Some(mut result) = self.result(from, to) else {
                 continue;
             };
+            // `new(1)` in a method of the class itself.
+            if result == "new()" {
+                "self".clone_into(&mut result);
+            } else if result.starts_with("new().") && !symbol.owner.is_empty() {
+                result = format!("{}.{result}", symbol.owner);
+            }
             facts.bindings.push(Binding {
                 scope,
                 name: String::new().into(),
@@ -1215,7 +1894,8 @@ impl Words<'_> {
         }
     }
 
-    fn result(&self, from: usize, to: usize) -> Option<String> {
+    /// The start of the body, of the value of its last statement and what is behind that.
+    fn ending(&self, from: usize, to: usize) -> Option<(usize, usize, usize)> {
         // `def self.open(path)`
         let mut body = from + 2;
         if self.at(body) == "." {
@@ -1225,9 +1905,9 @@ impl Words<'_> {
             body = self.behind(body)?;
         }
         if self.at(body) == "=" {
-            return self.value(body + 1);
+            return Some((body, body + 1, to));
         }
-        let mut last = to - 1;
+        let mut last = to.checked_sub(1)?;
         if self.at(last) != "end" {
             return None;
         }
@@ -1286,6 +1966,11 @@ impl Words<'_> {
         {
             start += 4;
         }
+        Some((body, start, last))
+    }
+
+    fn result(&self, from: usize, to: usize) -> Option<String> {
+        let (body, start, last) = self.ending(from, to)?;
         let result = if self.at(start) == "self" && start + 1 >= last {
             "self".to_owned()
         } else {
@@ -1309,7 +1994,7 @@ impl Words<'_> {
 
     fn assignments(&self, scopes: &Scopes<'_>, facts: &mut Facts) {
         // Instance variables of a class: one type, whatever method sets it.
-        let mut held: FastMap<(u32, &str), Option<String>> = FastMap::default();
+        let mut held: FastMap<(u32, &str), Held> = FastMap::default();
         let mut readers: FastSet<(u32, &str)> = FastSet::default();
         let mut found: Vec<Binding> = Vec::new();
         // Parameters without a type, and the block of those that a block takes.
@@ -1403,13 +2088,14 @@ impl Words<'_> {
                     // A path that begins with a local of the method means nothing outside of it.
                     let written = written
                         .filter(|written| written.starts_with(|ch: char| ch.is_ascii_uppercase()));
-                    held.entry((class, word))
-                        .and_modify(|known| {
-                            if *known != written {
-                                *known = None;
-                            }
-                        })
-                        .or_insert(written);
+                    let known = held.entry((class, word)).or_default();
+                    known.unsure |= written.is_none();
+                    if let Some(written) = written
+                        && known.types.len() < 2
+                        && !known.types.contains(&written)
+                    {
+                        known.types.push(written);
+                    }
                     continue;
                 }
                 if let Some(written) = written {
@@ -1489,7 +2175,8 @@ impl Words<'_> {
         let mut held: Vec<_> = held.into_iter().collect();
         held.sort_unstable();
         for ((class, name), written) in held {
-            let Some(written) = written else {
+            let unsure = written.unsure;
+            let [written] = written.types.as_slice() else {
                 continue;
             };
             facts.bindings.push(Binding {
@@ -1501,12 +2188,13 @@ impl Words<'_> {
                 value_byte: NO_BYTE,
                 declared: false,
             });
-            if is_constant(&written)
+            if is_constant(written)
+                && !unsure
                 && name
                     .strip_prefix('@')
                     .is_some_and(|name| readers.contains(&(class, name)))
             {
-                add_field(facts, class, &name[1..], written);
+                add_field(facts, class, &name[1..], written.clone());
             }
         }
     }
@@ -1737,7 +2425,7 @@ impl Words<'_> {
                 "Struct" | "Proc" | "Thread" => Object::Same,
                 _ if hands => Object::Same,
                 _ if is_constant(class) => Object::Made(class.to_owned()),
-                _ => Object::Unknown,
+                _ => Object::Unknown(String::new()),
             };
         }
         let foreign = block
@@ -1751,24 +2439,47 @@ impl Words<'_> {
         {
             Object::Same
         } else {
-            Object::Unknown
+            Object::Unknown(self.path_text(start, name + 1).unwrap_or_default())
         }
     }
 
     /// The object of the block, inside of the class that starts at `class`: the byte behind the
-    /// start of a class that a block makes, and the class of the object.
-    fn object_around(&self, block: u32, class: usize) -> Option<(u32, &str)> {
+    /// start of a class that a block makes, and the objects around as `RUBY_BLOCK_PREFIX` has them.
+    fn object_around(&self, block: u32, class: usize) -> Option<(u32, String)> {
         let start = |index: u32| self.tokens[self.blocks[index as usize].open].start;
-        let block = &self.blocks[block as usize];
-        let foreign = block
-            .foreign
-            .filter(|&index| start(index) as usize >= class)?;
-        let object = match &self.blocks[foreign as usize].object {
-            Object::Same | Object::Unknown => "",
-            Object::Made(class) | Object::Class(class) => class.as_str(),
-        };
-        let made = block.class.filter(|&index| start(index) as usize >= class);
-        Some((made.map_or(0, |index| start(index) + 1), object))
+        let inside = |index: &u32| start(*index) as usize >= class;
+        let mut around = self.blocks[block as usize].foreign.filter(inside);
+        let mut objects = String::new();
+        for level in 0..MOST_LEVELS {
+            let Some(index) = around else {
+                if level == 0 {
+                    return None;
+                }
+                break;
+            };
+            if level > 0 {
+                objects.push('<');
+            }
+            let block = &self.blocks[index as usize];
+            match &block.object {
+                Object::Same => {}
+                Object::Unknown(callee) => {
+                    objects.push('&');
+                    objects.push_str(callee);
+                }
+                Object::Made(class) => objects.push_str(class),
+                Object::Class(class) => {
+                    objects.push_str(class);
+                    break;
+                }
+            }
+            around = block
+                .around
+                .and_then(|around| self.blocks[around as usize].foreign)
+                .filter(inside);
+        }
+        let made = self.blocks[block as usize].class.filter(inside);
+        Some((made.map_or(0, |index| start(index) + 1), objects))
     }
 
     fn block_bytes(&self, block: u32) -> std::ops::Range<u32> {
@@ -1873,7 +2584,7 @@ impl Words<'_> {
         }
     }
 
-    /// The names of `attr_reader :rows`, `alias size count` and `def_delegators :@rows, :size`:
+    /// The names of `attr_reader :rows` and `def_delegators :@rows, :size`:
     /// a method of such a name elsewhere is not the only one.
     fn other_names(&self, facts: &mut Facts) {
         let mut read = 0;
@@ -1884,18 +2595,13 @@ impl Words<'_> {
                 "attr"
                     | "attr_reader"
                     | "attr_accessor"
-                    | "alias_method"
                     | "def_delegator"
                     | "def_delegators"
                     | "def_instance_delegator"
                     | "def_instance_delegators"
                     | "delegate"
             );
-            if !(lists || word == "alias")
-                || at < read
-                || !self.is_keyword(at)
-                || !self.starts_statement(at)
-            {
+            if !lists || at < read || !self.is_keyword(at) || !self.starts_statement(at) {
                 continue;
             }
             let mut end = self.line_end(at);
@@ -1905,7 +2611,7 @@ impl Words<'_> {
             read = end;
             for name in at + 1..end {
                 let symbol = self.at(name - 1) == ":" && self.joined(name - 1);
-                if self.is_word(name) && (symbol || word == "alias" && name == at + 1) {
+                if self.is_word(name) && symbol {
                     facts.bindings.push(Binding {
                         scope: None,
                         name: format!("{}{}", facts::RUBY_OTHER_NAME, self.at(name)).into(),

@@ -74,15 +74,31 @@ function functions!(names, node)
     leaf(node) || foreach(child -> functions!(names, child), children(node))
 end
 
-"How many type parameters `X{K, V}(…)` names for the method of a type; 0 for `X(…)`."
-function named(method)
-    first = Base.unwrap_unionall(method.sig).parameters[1]
-    first isa DataType && first <: Type && first.parameters[1] isa Type || return 0
-    made, open = first.parameters[1], 0
-    while made isa UnionAll
-        made, open = made.body, open + 1
+"The methods of a function, or of a type with that many type parameters: `X{K, V}(…)` runs other
+ones than `X(…)`, and `methods(X)` gives those of `X(…)` alone."
+function called(value, curly)
+    value isa Type || return collect(methods(value))
+    given, variables = value, TypeVar[]
+    for _ in 1:curly
+        given isa UnionAll || return Method[]
+        variable = TypeVar(:X, given.var.lb, given.var.ub)
+        push!(variables, variable)
+        given = given{variable}
     end
-    made isa DataType ? length(made.parameters) - open : 0
+    signature = Tuple{Type{given},Vararg{Any}}
+    for variable in reverse(variables)
+        signature = UnionAll(variable, signature)
+    end
+    found = Base._methods_by_ftype(signature, -1, Base.get_world_counter())
+    # Methods of every type, such as `(::Type{T})(x) where T`, are none of this one.
+    own = Base.unwrap_unionall(value).name
+    ours(method) = begin
+        first = Base.unwrap_unionall(Base.unwrap_unionall(method.sig).parameters[1])
+        first isa DataType && first <: Type || return false
+        made = Base.unwrap_unionall(first.parameters[1])
+        made isa DataType && made.name === own
+    end
+    Method[match.method for match in found if ours(match.method)]
 end
 
 "Types without a constructor of their own: Julia puts the one it makes on the first field."
@@ -114,7 +130,7 @@ end
 function visit(node, path, lines, m, locals)
     if kind(node) == K"macrocall"
         name = first(children(node))
-        leaf(name) && lstrip(string(name.val), '@') == "deprecate" && return
+        lstrip(JuliaSyntax.sourcetext(name), '@') == "deprecate" && return
     end
     if kind(node) in (K"function", K"macro") || kind(node) == K"=" && kind(first(children(node))) in (K"call", K"where", K"::")
         inner = Set{Symbol}()
@@ -156,10 +172,9 @@ function visit(node, path, lines, m, locals)
             count = length(arguments)
             # `length(queue)` extends a function of Base: which method runs is open.
             if (value isa Function || value isa Type) && Base.moduleroot(parentmodule(value)) === PACKAGE
-                for method in methods(value)
+                for method in called(value, curly)
                     file = string(method.file)
                     inside(file) && isfile(file) || continue
-                    value isa Type && named(method) != curly && continue
                     takes = method.nargs - 1
                     (splat || (method.isva ? count >= takes - 1 : count == takes)) || continue
                     line = lines(first(JuliaSyntax.byte_range(callee)))

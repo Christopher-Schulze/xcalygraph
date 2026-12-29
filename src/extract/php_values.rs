@@ -14,13 +14,54 @@ use crate::domain::hash::{FastMap, FastSet};
 use crate::domain::name::Name;
 use std::ops::Range;
 
-struct Words<'t>(TokenText<'t>);
+struct Words<'t> {
+    inner: TokenText<'t>,
+    /// The other bracket of each bracket, found once.
+    partners: Vec<Option<u32>>,
+}
 
 impl<'t> std::ops::Deref for Words<'t> {
     type Target = TokenText<'t>;
 
     fn deref(&self) -> &TokenText<'t> {
-        &self.0
+        &self.inner
+    }
+}
+
+impl<'t> Words<'t> {
+    fn new(text: &'t str, tokens: Vec<Token>) -> Self {
+        let inner = TokenText { text, tokens };
+        let mut partners = vec![None; inner.tokens.len()];
+        let mut open: Vec<usize> = Vec::new();
+        for at in 0..partners.len() {
+            match inner.at(at) {
+                "(" | "[" | "{" => open.push(at),
+                ")" | "]" | "}" => {
+                    if let Some(start) = open.pop() {
+                        partners[start] = u32::try_from(at).ok();
+                        partners[at] = u32::try_from(start).ok();
+                    }
+                }
+                _ => {}
+            }
+        }
+        Words { inner, partners }
+    }
+
+    fn partner(&self, bracket: usize) -> Option<usize> {
+        let partner = self.partners.get(bracket).copied().flatten()?;
+        Some(partner as usize)
+    }
+
+    /// Index behind the bracket group that starts at `open`.
+    fn behind(&self, open: usize) -> Option<usize> {
+        let close = self.partner(open).filter(|&close| close > open)?;
+        Some(close + 1)
+    }
+
+    /// The bracket that the one at `close` closes.
+    fn opening(&self, close: usize) -> Option<usize> {
+        self.partner(close).filter(|&open| open < close)
     }
 }
 
@@ -29,6 +70,9 @@ struct Doc<'t> {
     text: &'t str,
     next: usize,
 }
+
+/// Binding type of `$row = $row ?? new Row()`: the value before or an object of the class behind it.
+const KEPT_OR: char = '|';
 
 /// Element types by what holds them: `$rows` of a function, `rows` of a class, `rows()`.
 type Elements = FastMap<(Option<u32>, String), Option<String>>;
@@ -76,7 +120,12 @@ impl OpenChecks {
     /// The `}` at `byte` ends what was checked inside of its block.
     fn close(&mut self, byte: u32, found: &mut [Binding]) {
         self.depth = self.depth.saturating_sub(1);
-        let depth = self.depth;
+        self.end_within(self.depth + 1, byte, found);
+    }
+
+    /// `case` at `byte` ends what was checked at this depth or deeper.
+    fn end_within(&mut self, depth: usize, byte: u32, found: &mut [Binding]) {
+        let depth = depth.saturating_sub(1);
         while self
             .loops
             .last()
@@ -108,7 +157,8 @@ impl OpenChecks {
         let loops = &self.loops;
         self.checks.retain(|&(index, _)| {
             let check = &mut found[index];
-            let hit = match check.name.strip_prefix(touch.name.as_str()) {
+            let rest = check.name.strip_prefix(touch.name.as_str());
+            let hit = match rest {
                 Some("") => !touch.fields,
                 Some(rest) => rest.starts_with('.'),
                 None => false,
@@ -119,7 +169,11 @@ impl OpenChecks {
                     let round = loops
                         .iter()
                         .map(|&(_, start)| start)
-                        .find(|&start| start > range.start);
+                        .find(|&start| start > range.start && !touch.leaves);
+                    if touch.bound && rest == Some("") && round.is_none() {
+                        // The binding of the new value hides the check where it holds.
+                        return true;
+                    }
                     range.end = range.end.min(round.unwrap_or(touch.end));
                     false
                 }
@@ -148,8 +202,22 @@ impl OpenChecks {
 struct Touch {
     name: String,
     fields: bool,
+    /// A binding states the new value.
+    bound: bool,
+    /// The code leaves the function with it.
+    leaves: bool,
     /// The byte from which it counts.
     end: u32,
+}
+
+/// A block of code in braces.
+struct Block {
+    open: usize,
+    close: usize,
+    looped: bool,
+    switched: bool,
+    /// The `:` of the branch of a `switch` that is read, and the next `case` or the end.
+    branch: Option<(usize, usize)>,
 }
 
 /// Names that get a value nobody states, by the place of their `$`.
@@ -203,10 +271,7 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
             _ => tokens.push(token),
         }
     }
-    let words = Words(TokenText {
-        text: source,
-        tokens,
-    });
+    let words = Words::new(source, tokens);
     let scopes = Scopes::new(spans);
     let mut elements = Elements::default();
     let mut found = words.documented(&docs, &scopes, spans, facts, &mut elements);
@@ -215,8 +280,11 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     let mut nameless = 0;
     let mut open = OpenChecks::default();
     let mut renewed: Vec<Binding> = Vec::new();
+    let mut blocks: Vec<Block> = Vec::new();
     for at in 0..words.tokens.len() {
         if let Some(new) = words.renewed(at) {
+            let (holds, leaves) = words.lasting(&blocks, new.from);
+            let leaves = leaves && words.stands_alone(at);
             // In front of what a comment on the statement says: `/** @var Row $a */ foreach`.
             let place = match open.loops.last() {
                 Some(&(_, start)) if new.looped => start,
@@ -227,17 +295,34 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
                 let touch = Touch {
                     name,
                     fields: false,
+                    bound: true,
+                    leaves,
                     end: new.end,
                 };
                 open.touched(words.tokens[dollar].start, &touch, &mut found);
                 if end == dollar + 2 {
-                    renewed.push(words.unknown(&scopes, dollar, place, new.from));
+                    let unknown = facts::HIDING_BINDING;
+                    renewed.extend(words.valued(&scopes, dollar, place, unknown, &holds));
                 }
             }
         }
         match words.at(at) {
             "for" | "foreach" | "while" | "do" => {
                 open.loops.push((open.depth, words.tokens[at].start));
+            }
+            // `if (..):` up to `else:`, `elseif (..):` or `endif`
+            ":" if words.opens(at) => open.depth += 1,
+            "endif" | "endfor" | "endforeach" | "endwhile" | "endswitch" => {
+                open.close(words.tokens[at].start, &mut found);
+            }
+            "else" | "elseif" if words.continues(at) => {
+                open.close(words.tokens[at].start, &mut found);
+            }
+            "case" | "default" if words.at(at + 1) != "=" && words.stands_alone(at) => {
+                if let Some(block) = blocks.last_mut().filter(|block| block.switched) {
+                    block.branch = words.branch(at, block.close);
+                }
+                open.end_within(open.depth, words.tokens[at].start, &mut found);
             }
             "function" | "fn" => open.deferred(words.tokens[at].start, &mut found),
             "self" | "static" | "parent" if !open.checks.is_empty() => {
@@ -249,21 +334,46 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
         }
         match words.at(at) {
             "$" if words.is_word(at + 1) => {
-                if !open.checks.is_empty()
-                    && let Some(touch) = words.touched(at, |name| open.has_field(name, &found))
-                {
-                    open.touched(words.tokens[at].start, &touch, &mut found);
+                let kept = words.is_set(at).then(|| words.kept(at)).flatten();
+                if matches!(kept, Some(None)) {
+                    continue;
                 }
-                let value = words.assignment(at, &scopes);
+                let value = match kept {
+                    None => words.assignment(at, &scopes),
+                    Some(_) => None,
+                };
+                let (mut holds, mut leaves) = (Vec::new(), false);
                 if value.is_none() && words.is_set(at) {
                     let from = words.start(words.expression_end(at + 3));
-                    let place = words.tokens[at.saturating_sub(1)].start;
-                    renewed.push(words.unknown(&scopes, at, place, from));
+                    (holds, leaves) = words.lasting(&blocks, from);
+                }
+                if !open.checks.is_empty()
+                    && let Some(mut touch) = words.touched(at, |name| open.has_field(name, &found))
+                {
+                    touch.leaves = leaves && words.stands_alone(at);
+                    open.touched(words.tokens[at].start, &touch, &mut found);
+                }
+                let place = words.tokens[at.saturating_sub(1)].start;
+                match kept.flatten() {
+                    Some(other) => {
+                        let written = format!("{KEPT_OR}{other}");
+                        found.extend(words.valued(&scopes, at, place, &written, &holds));
+                    }
+                    None => {
+                        let unknown = facts::HIDING_BINDING;
+                        renewed.extend(words.valued(&scopes, at, place, unknown, &holds));
+                    }
                 }
                 found.extend(value);
             }
-            "{" => open.depth += 1,
-            "}" => open.close(words.tokens[at].start, &mut found),
+            "{" => {
+                open.depth += 1;
+                blocks.push(words.block(at));
+            }
+            "}" => {
+                open.close(words.tokens[at].start, &mut found);
+                blocks.pop();
+            }
             "new" => {
                 if let Some(end) = words.nameless(at) {
                     nameless = nameless.max(end);
@@ -291,15 +401,11 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     }
     words.indexed(&scopes, facts, &elements, &mut found);
     words.long_chains(facts);
+    let place = |binding: &Binding| (binding.name, binding.line, binding.scope);
+    let mut known: FastSet<_> = facts.bindings.iter().map(place).collect();
     for binding in found {
         // A check stands beside the parameter or the assignment of its line.
-        let known = binding.visibility.is_none()
-            && facts.bindings.iter().any(|known| {
-                known.name == binding.name
-                    && known.line == binding.line
-                    && known.scope == binding.scope
-            });
-        if !known {
+        if known.insert(place(&binding)) || binding.visibility.is_some() {
             facts.bindings.push(binding);
         }
     }
@@ -344,10 +450,7 @@ pub(super) fn qualified(source: &str, spans: &Spans, facts: &mut Facts) {
         .into_iter()
         .filter(|token| !matches!(token.kind, Tok::LineComment | Tok::BlockComment))
         .collect();
-    let words = Words(TokenText {
-        text: source,
-        tokens,
-    });
+    let words = Words::new(source, tokens);
     words.qualified(&Scopes::new(spans), facts);
 }
 
@@ -831,17 +934,236 @@ impl Words<'_> {
             && !(at > 1 && self.at(at - 1) == ":" && self.at(at - 2) == ":")
     }
 
-    /// The name at `dollar` holds something unknown from the byte `from` on. `place` stands in
-    /// front of any value that another reader knows for the same statement.
-    fn unknown(&self, scopes: &Scopes<'_>, dollar: usize, place: u32, from: u32) -> Binding {
-        Binding {
+    /// The name at `dollar` has a new value in the ranges `holds`. `place` stands in front of any
+    /// value that another reader knows for the same statement.
+    fn valued(
+        &self,
+        scopes: &Scopes<'_>,
+        dollar: usize,
+        place: u32,
+        written: &str,
+        holds: &[Range<u32>],
+    ) -> Vec<Binding> {
+        let value = |range: &Range<u32>| Binding {
             scope: scopes.at(self.tokens[dollar].start as usize),
             name: format!("${}", self.at(dollar + 1)).into(),
-            type_name: facts::HIDING_BINDING.into(),
+            type_name: written.into(),
             line: self.tokens[dollar].line,
-            visibility: Some(from..u32::MAX),
+            visibility: Some(range.clone()),
             value_byte: place,
             declared: false,
+        };
+        holds.iter().map(value).collect()
+    }
+
+    /// What `$row = ..` at `at` leaves of the value before. `Some(None)`: all of it, for `clone
+    /// $row` and for `null`, on which no call runs. `Some(class)`: that or an object of the class,
+    /// for `$row ?? new Row()`, `$row ?: ..` and `$x ? $row : ..`.
+    fn kept(&self, at: usize) -> Option<Option<String>> {
+        let (from, end) = (at + 3, self.expression_end(at + 3));
+        let is_null = |part: &Range<usize>| {
+            part.len() == 1 && self.at(part.start).eq_ignore_ascii_case("null")
+        };
+        let is_same = |part: &Range<usize>| {
+            part.len() == 2
+                && self.at(part.start) == "$"
+                && self.at(part.start + 1) == self.at(at + 1)
+        };
+        if is_null(&(from..end)) || self.at(from) == "clone" && is_same(&(from + 1..end)) {
+            return Some(None);
+        }
+        let mut question = from;
+        while question < end && (self.at(question) != "?" || self.at(question + 1) == "-") {
+            question = match self.at(question) {
+                "(" | "[" | "{" => self.behind(question)?,
+                _ => question + 1,
+            };
+        }
+        let (one, other) = match self.at(question + 1) {
+            _ if question >= end => return None,
+            "?" | ":" => (from..question, question + 2..end),
+            _ => {
+                let colon = self.other_branch(question + 1)?;
+                (question + 1..colon, colon + 1..end)
+            }
+        };
+        let other = match (is_same(&one), is_same(&other)) {
+            (true, true) => return Some(None),
+            (true, false) => other,
+            (false, true) => one,
+            (false, false) => return None,
+        };
+        if is_null(&other) || self.at(other.start) == "throw" {
+            return Some(None);
+        }
+        let made = (self.at(other.start) == "new")
+            .then(|| self.written_type(other.start + 1))
+            .flatten()
+            .filter(|&(_, behind)| {
+                behind == other.end
+                    || self.at(behind) == "(" && self.behind(behind) == Some(other.end)
+            });
+        Some(Some(made.map(|(class, _)| class).unwrap_or_default()))
+    }
+
+    /// The block that starts at `open`; one without an end reaches to the end of the file.
+    fn block(&self, open: usize) -> Block {
+        let word = open
+            .checked_sub(1)
+            .map_or("", |before| match self.at(before) {
+                ")" => self
+                    .opening(before)
+                    .and_then(|open| open.checked_sub(1))
+                    .map_or("", |head| self.at(head)),
+                word => word,
+            });
+        Block {
+            open,
+            close: self.partner(open).unwrap_or(self.tokens.len()),
+            looped: matches!(word, "for" | "foreach" | "while" | "do"),
+            switched: word == "switch",
+            branch: None,
+        }
+    }
+
+    /// The `:` or `;` behind the `case` at `at`, and the next `case` or the end of the `switch`.
+    fn branch(&self, at: usize, close: usize) -> Option<(usize, usize)> {
+        let mut label = None;
+        let mut next = at + 1;
+        while next < close {
+            match self.at(next) {
+                "(" | "[" | "{" => {
+                    next = self.behind(next)?;
+                    continue;
+                }
+                ":" if self.at(next + 1) == ":" => next += 1,
+                ":" | ";" if label.is_none() => label = Some(next),
+                "case" => break,
+                "default" if self.at(next + 1) != "=" => break,
+                _ => {}
+            }
+            next += 1;
+        }
+        Some((label?, next.min(close)))
+    }
+
+    /// Where a value given at the byte `from` inside of `blocks` is still there, and whether the
+    /// function ends with it before the next round of a loop. A block that leaves takes the value
+    /// along, `break` and `continue` carry it behind the loop, and the other branches of an `if`
+    /// never see it.
+    fn lasting(&self, blocks: &[Block], mut from: u32) -> (Vec<Range<u32>>, bool) {
+        let mut holds = Vec::new();
+        let (mut inner, mut looped) = (blocks.len(), false);
+        while let Some(index) = inner.checked_sub(1) {
+            let block = &blocks[index];
+            inner = index;
+            let whole = (block.open, block.close);
+            for (open, close) in block.branch.into_iter().chain([whole]) {
+                let last = (open..close.saturating_sub(1))
+                    .rev()
+                    .find(|&at| at == open || matches!(self.at(at), ";" | "{" | "}"));
+                let word = last.map_or("", |last| self.at(last + 1));
+                let next = self.at(close + 1);
+                if matches!(next, "catch" | "finally") {
+                    continue;
+                }
+                match word {
+                    "return" | "throw" | "exit" | "die" => {
+                        holds.push(from..self.start(close));
+                        return (holds, !looped);
+                    }
+                    "break" | "continue" => {
+                        holds.push(from..self.start(close));
+                        let around = blocks[..=index].iter().rposition(|around| {
+                            around.looped || around.switched && word == "break"
+                        });
+                        let Some(around) = around else {
+                            return (holds, false);
+                        };
+                        from = self.start(blocks[around].close);
+                        looped = true;
+                        inner = around;
+                        break;
+                    }
+                    _ if matches!(next, "else" | "elseif") && close == block.close => {
+                        holds.push(from..self.start(close));
+                        from = self.start(self.last_branch(close));
+                    }
+                    _ => {}
+                }
+            }
+            looped |= block.looped;
+        }
+        holds.push(from..u32::MAX);
+        (holds, false)
+    }
+
+    /// The `}` of the last branch of the `if` with a branch that ends at `close`.
+    fn last_branch(&self, close: usize) -> usize {
+        let mut last = close;
+        loop {
+            let mut next = match self.at(last + 1) {
+                "else" => last + 2 + usize::from(self.at(last + 2) == "if"),
+                "elseif" => last + 2,
+                _ => return last,
+            };
+            if self.at(next) == "(" {
+                next = self.behind(next).unwrap_or(self.tokens.len());
+            }
+            match self.partner(next).filter(|_| self.at(next) == "{") {
+                Some(close) => last = close,
+                None => return last,
+            }
+        }
+    }
+
+    /// Whether the `:` at `at` opens a block that `endif`, `endforeach` and the like end.
+    fn opens(&self, at: usize) -> bool {
+        let Some(before) = at.checked_sub(1) else {
+            return false;
+        };
+        let head = match self.at(before) {
+            "else" => return true,
+            ")" => self.opening(before).and_then(|open| open.checked_sub(1)),
+            _ => None,
+        };
+        head.is_some_and(|head| {
+            // `function for(): array`
+            (head == 0 || self.at(head - 1) != "function")
+                && matches!(
+                    self.at(head),
+                    "if" | "elseif" | "for" | "foreach" | "while" | "switch"
+                )
+        })
+    }
+
+    /// Whether `else` or `elseif` at `at` ends one block without braces and opens the next.
+    fn continues(&self, at: usize) -> bool {
+        let head = at + 1;
+        let behind = match self.at(head) {
+            "(" => self.behind(head).unwrap_or(head),
+            _ => head,
+        };
+        self.at(behind) == ":"
+    }
+
+    /// Whether the statement at `first` runs whenever its block does: no branch without braces is
+    /// around it.
+    fn stands_alone(&self, first: usize) -> bool {
+        let Some(before) = first.checked_sub(1) else {
+            return true;
+        };
+        match self.at(before) {
+            ";" | "{" | "}" | "php" => true,
+            ":" => {
+                self.opens(before)
+                    || self.at(before.saturating_sub(1)) == "default"
+                    || (before.saturating_sub(12)..before)
+                        .rev()
+                        .take_while(|&at| !matches!(self.at(at), ";" | "{" | "}" | "?"))
+                        .any(|at| self.at(at) == "case")
+            }
+            _ => false,
         }
     }
 
@@ -877,7 +1199,7 @@ impl Words<'_> {
             }
             // Behind the type of the result.
             let begins = |at: usize| match self.at(at) {
-                "" | "{" | ";" => true,
+                "" | "{" | "}" | ";" | "function" => true,
                 "=" => self.at(at + 1) == ">",
                 _ => false,
             };
@@ -998,7 +1320,8 @@ impl Words<'_> {
         }
         let nested = functions.iter().any(|function| function.around.is_some());
         if nested || bound.keys().any(|(owner, _)| owner.is_none()) {
-            let mut hidden: FastSet<(usize, &str)> = FastSet::default();
+            let mut seen: FastSet<(usize, &str)> = FastSet::default();
+            let mut hidden: Vec<String> = vec![String::new(); functions.len()];
             for at in 0..self.tokens.len() {
                 let name = self.at(at + 1);
                 if self.at(at) != "$" || !self.is_word(at + 1) || name == "this" {
@@ -1011,22 +1334,47 @@ impl Words<'_> {
                 let function = &functions[owner];
                 if function.arrow && !function.parameters.contains(&byte)
                     || function.captured.contains(&name)
-                    || !hidden.insert((owner, name))
+                    || !seen.insert((owner, name))
                 {
                     continue;
                 }
                 let name: Name = format!("${name}").into();
-                if known(function.around, name, function.bytes.start) {
-                    facts.bindings.push(Binding {
-                        scope: function.scope,
-                        name,
-                        type_name: facts::HIDING_BINDING.into(),
-                        line: function.line,
-                        visibility: Some(function.bytes.clone()),
-                        value_byte: function.bytes.start,
-                        declared: false,
-                    });
+                let own = function.named && documented.contains(&(function.scope, name));
+                if !own && known(function.around, name, function.bytes.start) {
+                    hidden[owner].push(' ');
+                    hidden[owner].push_str(&name);
                 }
+            }
+            // One binding per function: how many of them back the one around it stands, and the
+            // names (`Index::php_hiding`).
+            let mut stored: Vec<Option<usize>> = vec![None; functions.len()];
+            let mut count: FastMap<Option<u32>, usize> = FastMap::default();
+            for (index, function) in functions.iter().enumerate() {
+                if hidden[index].is_empty() {
+                    continue;
+                }
+                let own = count.entry(function.scope).or_default();
+                stored[index] = Some(*own);
+                let mut around = function.around;
+                while let Some(outer) = around
+                    && stored[outer].is_none()
+                {
+                    around = functions[outer].around;
+                }
+                let back = around
+                    .filter(|&outer| functions[outer].scope == function.scope)
+                    .and_then(|outer| stored[outer])
+                    .map_or(0, |outer| *own - outer);
+                *own += 1;
+                facts.bindings.push(Binding {
+                    scope: function.scope,
+                    name: facts::HIDING_BINDING.into(),
+                    type_name: format!("{back}{}", hidden[index]).into(),
+                    line: function.line,
+                    visibility: Some(function.bytes.clone()),
+                    value_byte: function.bytes.start,
+                    declared: false,
+                });
             }
         }
         // The stored form of the facts allows no empty range.
@@ -1263,6 +1611,20 @@ impl Words<'_> {
         if !name.starts_with('$') || name.contains('(') || !matches!(self.at(stop), "," | ")") {
             return None;
         }
+        // `$this->`, `self::` or `Assert::` in front of the name.
+        let first = (0..at)
+            .rev()
+            .take_while(|&before| {
+                self.is_word(before) && !matches!(self.at(before), "else" | "do" | "php")
+                    || matches!(self.at(before), "$" | "-" | ">" | "\\")
+                    || self.at(before) == ":"
+                        && (self.at(before + 1) == ":" || before > 0 && self.at(before - 1) == ":")
+            })
+            .last()
+            .unwrap_or(at);
+        if !self.stands_alone(first) {
+            return None;
+        }
         let close = self.behind(at + 1)?;
         let holds = self.tokens[close - 1].end..u32::MAX;
         Some(Check {
@@ -1314,6 +1676,8 @@ impl Words<'_> {
                 return Some(Touch {
                     name,
                     fields: true,
+                    bound: false,
+                    leaves: false,
                     end: self.tokens[close - 1].end,
                 });
             }
@@ -1327,6 +1691,8 @@ impl Words<'_> {
             return Some(Touch {
                 name,
                 fields: false,
+                bound: false,
+                leaves: false,
                 end: self.tokens[end - 1].end,
             });
         }
@@ -1334,6 +1700,8 @@ impl Words<'_> {
             return Some(Touch {
                 name,
                 fields: false,
+                bound: true,
+                leaves: false,
                 end: self.tokens[end].end,
             });
         }
@@ -1352,6 +1720,8 @@ impl Words<'_> {
         Some(Touch {
             name,
             fields: true,
+            bound: false,
+            leaves: false,
             end: self.tokens.get(close).map_or(u32::MAX, |token| token.end),
         })
     }
@@ -1456,6 +1826,8 @@ impl Words<'_> {
         Some(Touch {
             name: "$this".to_owned(),
             fields: true,
+            bound: false,
+            leaves: false,
             end: self.tokens[close - 1].end,
         })
     }
@@ -1683,7 +2055,12 @@ impl Words<'_> {
         let next = end + 1;
         let block = (self.at(next) == "{").then(|| self.behind(next)).flatten();
         match word(1) {
-            "assert" if holds => return std::iter::once(self.start(at)..u32::MAX).collect(),
+            "assert" if holds => {
+                let first = open - 1 - usize::from(word(2) == "\\");
+                if self.stands_alone(first) {
+                    return std::iter::once(self.start(at)..u32::MAX).collect();
+                }
+            }
             "if" | "elseif" | "while" if holds => {
                 if let Some(last) = block.or_else(|| self.statement_end(next)) {
                     return std::iter::once(self.start(at)..self.tokens[last - 1].end).collect();
@@ -1691,7 +2068,7 @@ impl Words<'_> {
             }
             branch @ ("if" | "elseif") if !holds => {
                 // Behind an `if` whose block leaves; an `elseif` may not have been asked.
-                if branch == "if" && word(2) != "else" {
+                if branch == "if" && self.stands_alone(open - 1) {
                     let left = match block {
                         Some(end) => self.leaves(next, end).then_some(end),
                         None if leaves(self.at(next)) => self.statement_end(next),
@@ -1830,24 +2207,6 @@ impl Words<'_> {
         for (index, name) in renamed {
             facts.refs[index].qualifier = Some(name.into());
         }
-    }
-
-    /// The bracket that the one at `close` closes.
-    fn opening(&self, close: usize) -> Option<usize> {
-        let mut depth = 0_usize;
-        for at in (0..=close).rev() {
-            match self.at(at) {
-                "]" | ")" | "}" => depth += 1,
-                "[" | "(" | "{" => {
-                    depth = depth.checked_sub(1)?;
-                    if depth == 0 {
-                        return Some(at);
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
     }
 
     /// The first token of the path that ends in front of `end`.
@@ -2113,6 +2472,29 @@ mod tests {
         ] {
             assert_eq!(read(&format!("<?php\n{code}")), expected, "{code}");
         }
+    }
+
+    /// Every closure is one binding, whatever names it hides: a reader of `$a` finds the one of its
+    /// function, not those of all others.
+    #[test]
+    fn functions_with_one_name_stay_apart_without_a_binding_for_each() {
+        let closures = "g(function ($a, $b) { $a->c(); });\n".repeat(500);
+        let code =
+            format!("function f(R $l) {{ assert($a instanceof R);\n$b = new R();\n{closures}}}");
+        let found = read(&format!("<?php\n{code}"));
+        let count = |start: &str| found.iter().filter(|it| it.starts_with(start)).count();
+        assert_eq!((count("$a "), count("$b ")), (1, 1), "{:?}", &found[..4]);
+        assert_eq!(count("hides: 0 $a $b"), 500);
+    }
+
+    /// Brackets and functions without an end: the partner of each bracket is found once.
+    #[test]
+    fn open_brackets_are_read_once() {
+        let start = std::time::Instant::now();
+        for part in ["[", "function f(", "$a = [", "f($a instanceof B && ("] {
+            read(&format!("<?php\n{}", part.repeat(40_000)));
+        }
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
     }
 
     #[test]

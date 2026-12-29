@@ -430,7 +430,9 @@ pub const HIDING_BINDING: &str = "hides:";
 /// Internal qualifier for lexical Lua uses. An empty payload shadows globals.
 /// `#index` names a symbol in this file, `@spec/member` names a required member.
 /// A qualified or plain identifier retains the lexical alias expression.
-/// `(maker=Row)` is an object of the table `Row`; the function that made it can be missing.
+/// `(maker=Row)` is an object of the table `Row`; the function that made it can be missing. `~` in
+/// front of the bracket marks what a method of such an object gave back. `[rows]` is any function
+/// of the table `rows`. `&open,close` stands for a parameter: the methods that are called on it.
 /// In front of a method call (`row:open()`) stands `:` and one of these, or `?` and the receiver as
 /// written when the scopes do not know it.
 pub const LUA_LOCAL_PREFIX: &str = "silphscope:lua-local:";
@@ -516,13 +518,93 @@ pub const TYPEOF_PREFIX: &str = "typeof:";
 /// What a Ruby method hands to the block of its call: `yield:store.open()`.
 pub const YIELD_PREFIX: &str = "yield:";
 /// Qualifier of a name alone in a Ruby block that runs on another object: `do:120:Shop::Row` has
-/// the byte behind the start of the class that a block makes (0 for none) and the class of the
-/// object, if the source names it.
+/// the byte behind the start of the class that a block makes (0 for none) and the objects around,
+/// innermost first and split by `<`: a class, or `&` and the method that takes the block:
+/// `do:0:&row.each_cell<&get<Shop::Api`.
 pub const RUBY_BLOCK_PREFIX: &str = "do:";
 
 /// Binding of a file for each name that Ruby declares without a method of its own:
-/// `attr_reader :rows`, `alias size count`, `def_delegators :@rows, :size`.
+/// `attr_reader :rows`, `def_delegators :@rows, :size`.
 pub const RUBY_OTHER_NAME: &str = "def ";
+/// Binding of a file for a constant with a list of names, `NAMES = %i[get put]`: the constant
+/// behind this prefix, the names as type.
+pub const RUBY_NAME_LIST: &str = "def= ";
+/// Binding of a class that makes a method for each name in a constant of another file: the
+/// constant behind this prefix, [`RubyMade`] as type.
+pub const RUBY_MADE: &str = "def@ ";
+/// Binding of a class that makes a method for each method of another object: the class of that
+/// object behind this prefix.
+pub const RUBY_FORWARD: &str = "def* ";
+/// Binding of a file for a module that `RSpec.configure` includes in every example.
+pub const RUBY_TEST_HELPER: &str = "def+ ";
+/// Binding of a method that takes a block: the methods that it hands the block to.
+pub const RUBY_BLOCK_USE: &str = "&";
+/// Ruby methods that run a block on the object they are called on, or as a method of it.
+pub const RUBY_RUNS: [&str; 8] = [
+    "instance_eval",
+    "instance_exec",
+    "class_eval",
+    "class_exec",
+    "module_eval",
+    "module_exec",
+    "define_method",
+    "define_singleton_method",
+];
+/// Qualifier of a module that `Shop::Row.include(Rows)` mixes in: the class behind this prefix.
+pub const RUBY_MIXED_INTO: &str = "into:";
+
+/// How a method gets its name from a list, as one line of text.
+pub struct RubyMade<'t> {
+    /// The text in front of the listed name and behind it.
+    pub before: &'t str,
+    pub behind: &'t str,
+    /// A method of a text: `downcase`.
+    pub change: &'t str,
+    /// What the method does with a block, see [`RUBY_BLOCK_USE`].
+    pub block: &'t str,
+    pub signature: &'t str,
+}
+
+impl<'t> RubyMade<'t> {
+    #[cfg(feature = "lang-ruby")]
+    pub fn text(&self) -> String {
+        let parts = [
+            self.before,
+            self.behind,
+            self.change,
+            self.block,
+            self.signature,
+        ];
+        parts.join("\n")
+    }
+
+    pub fn read(text: &'t str) -> Option<Self> {
+        let mut parts = text.splitn(5, '\n');
+        Some(RubyMade {
+            before: parts.next()?,
+            behind: parts.next()?,
+            change: parts.next()?,
+            block: parts.next()?,
+            signature: parts.next()?,
+        })
+    }
+
+    /// The name of the method for a name of the list.
+    pub fn name(&self, listed: &str) -> Option<String> {
+        let changed = ruby_changed(listed, self.change)?;
+        Some(format!("{}{changed}{}", self.before, self.behind))
+    }
+}
+
+/// `"GET".downcase`
+pub fn ruby_changed(text: &str, change: &str) -> Option<String> {
+    match change {
+        "" | "to_sym" | "to_s" => Some(text.to_owned()),
+        "downcase" => Some(text.to_ascii_lowercase()),
+        "upcase" => Some(text.to_ascii_uppercase()),
+        _ => None,
+    }
+}
 
 /// The parts of a [`RUBY_BLOCK_PREFIX`] qualifier.
 pub fn ruby_block(qualifier: &str) -> Option<(u32, &str)> {
@@ -783,6 +865,11 @@ pub enum SourceIdentityKind {
     /// another name (`Map.keys = tablex.keys`); `returned` is `1` for the table that the file
     /// returns, the value has a form of [`LUA_LOCAL_PREFIX`] (`src/extract/lang/lua.rs`).
     LuaMembers,
+    /// File-level lines `table, kind, value` of what a Lua file says about its tables: `r` the file
+    /// returns it, `m` what made it (`Row = class(Base)`), `p` a table that was handed over with it
+    /// and that its members can come from, `c` the object that a call of it gives back, `g` the object
+    /// that a function of this name gives back.
+    LuaTables,
     /// The header of a method of Java, C#, Kotlin, Scala or Groovy whose signature had to be
     /// shortened (`src/extract/call_arguments.rs`), by the index of its symbol.
     Parameters,
@@ -873,6 +960,7 @@ impl SourceIdentityKind {
             value if value == Self::AnonymousBodies as u8 => Some(Self::AnonymousBodies),
             value if value == Self::CallChains as u8 => Some(Self::CallChains),
             value if value == Self::LuaMembers as u8 => Some(Self::LuaMembers),
+            value if value == Self::LuaTables as u8 => Some(Self::LuaTables),
             value if value == Self::Parameters as u8 => Some(Self::Parameters),
             value if value == Self::Conversions as u8 => Some(Self::Conversions),
             value if value == Self::PowerShellDeclarations as u8 => {

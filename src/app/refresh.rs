@@ -351,7 +351,7 @@ fn write_derived(
         per_shard.push(Vec::into_iter(entries));
     }
     // Every shard lists its extracted files in the order of `records`.
-    let facts: Vec<Option<Box<Facts>>> = records
+    let mut facts: Vec<Option<Box<Facts>>> = records
         .iter()
         .map(|record| {
             if !record.role.is_extracted() {
@@ -381,6 +381,8 @@ fn write_derived(
             })
             .collect(),
     };
+    // Behind the hashes: these methods follow from the constants of other files.
+    resolve::declare_made(records, &mut facts);
     let counts: Vec<usize> = facts
         .iter()
         .map(|facts| facts.as_ref().map_or(0, |facts| facts.symbols.len()))

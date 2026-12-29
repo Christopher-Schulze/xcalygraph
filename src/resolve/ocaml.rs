@@ -71,13 +71,20 @@ struct Unit<'a> {
 enum Item<'a> {
     /// Its symbols, several where the build chooses between definitions.
     Value(&'a str, &'a str),
-    Module(&'a str, u32),
+    /// Its symbol and whether every build has it.
+    Module(&'a str, u32, bool),
     Alias(&'a str, &'a str),
     Include(&'a str),
 }
 
 /// A file or a module in it.
 type Module = (u32, Option<u32>);
+
+/// `12?` of a module that only some builds have.
+fn sure(text: &str) -> (&str, bool) {
+    text.strip_suffix('?')
+        .map_or((text, true), |text| (text, false))
+}
 
 /// `from>to|base|path`
 fn parts(reference: &str) -> Option<(usize, usize, &str, &str)> {
@@ -132,9 +139,10 @@ impl<'a> Index<'a> {
                         continue;
                     }
                     let owner = first.strip_prefix('#').and_then(|at| at.parse().ok());
-                    let item = match (mark, third.parse()) {
+                    let (symbol, always) = sure(third);
+                    let item = match (mark, symbol.parse()) {
                         ("V", _) => Item::Value(second, third),
-                        ("M", Ok(symbol)) => Item::Module(second, symbol),
+                        ("M", Ok(symbol)) => Item::Module(second, symbol, always),
                         ("A", _) => Item::Alias(second, third),
                         ("I", _) => Item::Include(second),
                         _ => continue,
@@ -159,44 +167,58 @@ impl<'a> Index<'a> {
             .trim_start_matches('(')
             .trim_end_matches(')')
             .trim();
+        let seen = |(module, always): (Module, bool)| {
+            let (home, symbols, stated) = ocaml.value(module, name, 0)?;
+            Some((home, symbols, always && stated))
+        };
         let found = if path.is_empty() {
             ocaml
                 .opened(file, from, to, 0)
-                .find_map(|module| ocaml.value(module, name, 0))
-                .or_else(|| Some((file, base.strip_prefix('#')?)))
+                .find_map(seen)
+                .or_else(|| Some((file, base.strip_prefix('#')?, true)))
         } else {
-            ocaml
-                .module(file, line, 0)
-                .and_then(|module| ocaml.value(module, name, 0))
+            ocaml.module(file, line, 0).and_then(seen)
         };
-        Some(match found {
-            Some((home, symbols)) => {
-                let confidence = if symbols.contains(',') {
-                    Confidence::Inferred
-                } else {
-                    Confidence::Exact
-                };
-                let base = self.base[home as usize];
-                let targets = symbols.split(',').filter_map(|symbol| {
-                    let local: u32 = symbol.parse().ok()?;
-                    Some((base + local, confidence))
-                });
-                Outcome::Targets(targets.collect(), confidence)
-            }
-            None => Outcome::External,
-        })
+        let Some((home, symbols, always)) = found else {
+            return Some(Outcome::External);
+        };
+        let ids = |home: u32, symbols: &str| -> Ids {
+            let base = self.base[home as usize];
+            let symbols = symbols.split(',');
+            symbols
+                .filter_map(|symbol| Some(base + symbol.parse::<u32>().ok()?))
+                .collect()
+        };
+        let mut targets = ids(home, symbols);
+        // `[%%if ..] let load x = .. [%%endif]`: else it is the one of a module opened before.
+        if path.is_empty() && symbols.ends_with('?') {
+            let before = ocaml.opened(file, to, 0, 0).find_map(seen);
+            targets.extend(
+                before
+                    .into_iter()
+                    .flat_map(|(home, symbols, _)| ids(home, symbols)),
+            );
+        }
+        let confidence = if always && !symbols.contains(',') {
+            Confidence::Exact
+        } else {
+            Confidence::Inferred
+        };
+        let targets = targets.into_iter().map(|target| (target, confidence));
+        Some(Outcome::Targets(targets.collect(), confidence))
     }
 }
 
 impl<'a> Ocaml<'a> {
-    /// The modules opened between two environments, the last one first.
+    /// The modules opened between two environments, the last one first, each with whether every
+    /// build has it.
     fn opened<'s>(
         &'s self,
         file: u32,
         from: usize,
         to: usize,
         depth: usize,
-    ) -> impl Iterator<Item = Module> + 's {
+    ) -> impl Iterator<Item = (Module, bool)> + 's {
         let environments = self
             .files
             .get(&file)
@@ -215,18 +237,27 @@ impl<'a> Ocaml<'a> {
         })
     }
 
-    fn module(&self, file: u32, reference: &str, depth: usize) -> Option<Module> {
+    /// The module of a reference and whether every build has it.
+    fn module(&self, file: u32, reference: &str, depth: usize) -> Option<(Module, bool)> {
         if depth > CHAIN {
             return None;
         }
         let (from, to, base, path) = parts(reference)?;
+        let (base, stated) = sure(base);
         let mut names = path.split('.');
         let head = names.next()?;
         let opened = self
             .opened(file, from, to, depth)
-            .find_map(|module| self.nested(module, head, depth + 1));
+            .find_map(|(module, always)| {
+                let (nested, stated) = self.nested(module, head, depth + 1)?;
+                Some((nested, always && stated))
+            });
+        let mut always = stated;
         let mut module = match opened {
-            Some(module) => module,
+            Some((module, opened)) => {
+                always &= opened;
+                module
+            }
             None if base == "/" => match self.unit(file, head) {
                 Some(unit) => (unit, None),
                 // `Library.Module` where dune makes the library module.
@@ -238,9 +269,11 @@ impl<'a> Ocaml<'a> {
             None => (file, Some(base.strip_prefix('#')?.parse().ok()?)),
         };
         for name in names {
-            module = self.nested(module, name, depth + 1)?;
+            let (nested, stated) = self.nested(module, name, depth + 1)?;
+            module = nested;
+            always &= stated;
         }
-        Some(module)
+        Some((module, always))
     }
 
     /// The file of a module: beside the use, else the only one of that name.
@@ -268,33 +301,38 @@ impl<'a> Ocaml<'a> {
             .map_or(&[], Vec::as_slice)
     }
 
-    fn nested(&self, module: Module, name: &str, depth: usize) -> Option<Module> {
+    fn nested(&self, module: Module, name: &str, depth: usize) -> Option<(Module, bool)> {
         if depth > CHAIN {
             return None;
         }
         self.items(module).iter().rev().find_map(|item| match item {
-            Item::Module(other, symbol) if *other == name => Some((module.0, Some(*symbol))),
+            Item::Module(other, symbol, always) if *other == name => {
+                Some(((module.0, Some(*symbol)), *always))
+            }
             Item::Alias(other, reference) if *other == name => {
                 self.module(module.0, reference, depth + 1)
             }
             Item::Include(reference) => {
-                let included = self.module(module.0, reference, depth + 1)?;
-                self.nested(included, name, depth + 1)
+                let (included, always) = self.module(module.0, reference, depth + 1)?;
+                let (nested, stated) = self.nested(included, name, depth + 1)?;
+                Some((nested, always && stated))
             }
             _ => None,
         })
     }
 
-    /// The file and symbols of a value of a module, the last definition first.
-    fn value(&self, module: Module, name: &str, depth: usize) -> Option<(u32, &'a str)> {
+    /// The file and symbols of a value of a module, the last definition first, and whether every
+    /// build has the module.
+    fn value(&self, module: Module, name: &str, depth: usize) -> Option<(u32, &'a str, bool)> {
         if depth > CHAIN {
             return None;
         }
         self.items(module).iter().rev().find_map(|item| match item {
-            Item::Value(other, symbols) if *other == name => Some((module.0, *symbols)),
+            Item::Value(other, symbols) if *other == name => Some((module.0, *symbols, true)),
             Item::Include(reference) => {
-                let included = self.module(module.0, reference, depth + 1)?;
-                self.value(included, name, depth + 1)
+                let (included, always) = self.module(module.0, reference, depth + 1)?;
+                let (home, symbols, stated) = self.value(included, name, depth + 1)?;
+                Some((home, symbols, always && stated))
             }
             _ => None,
         })

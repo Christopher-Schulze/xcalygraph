@@ -1,7 +1,11 @@
 //! What the arguments of a Julia call tell about their types. The resolver picks the methods that
 //! a call can run by them (`crate::resolve::julia`).
 
-use crate::domain::facts::{Facts, NO_ARITY, NO_BYTE, RefKind, SourceIdentity, SourceIdentityKind};
+use super::constant_reads::{Scopes, line_symbol};
+use super::engine::Spans;
+use crate::domain::facts::{
+    Facts, NO_ARITY, NO_BYTE, RefKind, SourceIdentity, SourceIdentityKind, SymKind,
+};
 use crate::domain::hash::{FastMap, FastSet};
 
 /// More arguments than any method needs to be told apart.
@@ -10,10 +14,13 @@ const ARGUMENTS: usize = 8;
 /// Adds one file-level identity with a line `byte<TAB>form,form` per telling call: `=Int64` for a
 /// known type, `@row` for a variable, `?` for anything else. `{2}` in front counts the type
 /// parameters of a call like `Table{Int, Row}(3)`; `!` alone marks a call of a local value.
-pub(super) fn add(source: &str, spans: &[(usize, usize)], facts: &mut Facts) {
+pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     add_imported_names(source, facts);
+    let deprecated = add_deprecated(source, spans, facts);
+    let blocks = test_blocks(source);
     let mut lines = String::new();
-    let mut collected: FastMap<u32, FastSet<&str>> = FastMap::default();
+    // What a function or a block of a test says about its own names, by its first byte.
+    let mut own_names: FastMap<usize, FastMap<&str, String>> = FastMap::default();
     let mut bound: FastMap<u32, FastSet<&str>> = FastMap::default();
     for reference in &facts.refs {
         if reference.kind != RefKind::Call || reference.byte == NO_BYTE {
@@ -39,7 +46,7 @@ pub(super) fn add(source: &str, spans: &[(usize, usize)], facts: &mut Facts) {
             }
             scope = symbol.parent;
         }
-        if local {
+        if local || deprecated.contains(&reference.byte) {
             lines.push_str(&format!("{}\t!\n", reference.byte));
             continue;
         }
@@ -55,7 +62,13 @@ pub(super) fn add(source: &str, spans: &[(usize, usize)], facts: &mut Facts) {
             None => (0, rest),
         };
         let mut forms = Vec::new();
-        let inside = group(rest).map(|end| &rest[1..end - 1]);
+        let end = group(rest);
+        let inside = end.map(|end| &rest[1..end - 1]);
+        // `map(xs) do x … end`
+        let block = end.is_some_and(|end| {
+            let behind = rest[end..].trim_start_matches([' ', '\t']);
+            word_at(behind, 0) == Some("do")
+        });
         // `iterate(Lines(d), state...)`: what stands in front of the splat is known.
         if reference.arity == NO_ARITY
             && let Some(inside) = inside
@@ -73,31 +86,36 @@ pub(super) fn add(source: &str, spans: &[(usize, usize)], facts: &mut Facts) {
             && let Some(inside) = inside
         {
             forms = split(inside).into_iter().map(form).collect();
-            // `map(xs) do x … end`
-            if forms.len() + 1 == usize::from(reference.arity) {
+            if block {
                 forms.insert(0, "=Function".to_owned());
             }
             if forms.len() != usize::from(reference.arity) || forms.iter().all(|form| form == "?") {
                 forms.clear();
             }
         }
-        // `Row(ps::Pair...) = Row(ps)` passes a tuple.
-        if let Some(at) = reference.scope
+        // `Row(ps::Pair...) = Row(ps)` passes a tuple, `row = Row(1)` makes `row` a `Row`.
+        let function = reference
+            .scope
+            .filter(|&at| facts.symbols[at as usize].kind().is_callable())
+            .and_then(|at| spans.get(at as usize).copied());
+        let part = function.or_else(|| {
+            let byte = reference.byte as usize;
+            let behind = blocks.partition_point(|&(start, _)| start <= byte);
+            let block = blocks.get(behind.checked_sub(1)?)?;
+            (byte < block.1).then_some(*block)
+        });
+        if let Some((start, end)) = part
             && forms.iter().any(|form| form.starts_with('@'))
         {
-            let names = collected.entry(at).or_insert_with(|| {
-                spans
-                    .get(at as usize)
-                    .and_then(|&(start, end)| source.get(start..end))
-                    .map(collected_names)
+            let names = own_names.entry(start).or_insert_with(|| {
+                source
+                    .get(start..end)
+                    .map(|text| known_names(text, function.is_some()))
                     .unwrap_or_default()
             });
             for form in &mut forms {
-                if form
-                    .strip_prefix('@')
-                    .is_some_and(|name| names.contains(name))
-                {
-                    "=Tuple".clone_into(form);
+                if let Some(known) = form.strip_prefix('@').and_then(|name| names.get(name)) {
+                    known.clone_into(form);
                 }
             }
         }
@@ -229,68 +247,169 @@ fn bound_names(function: &str) -> FastSet<&str> {
     names
 }
 
-/// The parameters `xs...` that nothing else in the function may bind: each holds a tuple.
-fn collected_names(function: &str) -> FastSet<&str> {
-    let mut names = FastSet::default();
-    let Some(open) = function.find('(') else {
-        return names;
-    };
-    let Some(end) = group(&function[open..]).map(|end| open + end) else {
-        return names;
-    };
-    let body = &function[end..];
-    let mut binders: Option<Vec<&str>> = None;
-    for part in split(&function[open + 1..end - 1]) {
-        let Some(part) = part.trim().strip_suffix("...") else {
+/// `@deprecate load(r, n) fetch(r, n)` defines `load`, which runs `fetch`. Gives the bytes of the
+/// defined names, which read like calls.
+fn add_deprecated(source: &str, spans: &Spans, facts: &mut Facts) -> FastSet<u32> {
+    let mut defined = FastSet::default();
+    if !source.contains("@deprecate ") {
+        return defined;
+    }
+    let scopes = Scopes::new(spans);
+    let mut owners: FastMap<u32, u32> = FastMap::default();
+    let mut end = 0;
+    for (line, text) in (1_u32..).zip(source.split_inclusive('\n')) {
+        end += text.len();
+        let head = text.trim_start();
+        let Some(rest) = head
+            .strip_prefix("Base.")
+            .unwrap_or(head)
+            .strip_prefix("@deprecate ")
+        else {
             continue;
         };
-        let name = part.split("::").next().unwrap_or(part).trim();
-        if !is_name(name) {
+        let rest = rest.trim_start();
+        let start = end - rest.len();
+        let length = rest
+            .find(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '!')))
+            .unwrap_or(rest.len());
+        let (name, behind) = rest.split_at(length);
+        let around = scopes.at(start);
+        let (Ok(byte), true) = (
+            u32::try_from(start),
+            is_name(name)
+                && group(behind).is_some()
+                && around.is_none_or(|at| facts.symbols[at as usize].kind() == SymKind::Mod),
+        ) else {
             continue;
+        };
+        let mut symbol = line_symbol(source, SymKind::Fn, name, start, line, '#');
+        symbol.parent = around;
+        symbol.exported = true;
+        if let Ok(own) = u32::try_from(facts.symbols.len()) {
+            owners.insert(line, own);
         }
-        let binders = binders.get_or_insert_with(|| {
-            let mut binders = Vec::new();
-            for statement in statements(body) {
-                add_binders(statement, &mut binders);
+        facts.symbols.push(symbol);
+        defined.insert(byte);
+    }
+    for reference in &mut facts.refs {
+        if let Some(&own) = owners.get(&reference.line)
+            && reference.byte != NO_BYTE
+        {
+            reference.scope = Some(own);
+        }
+    }
+    defined
+}
+
+/// The blocks `@testset "rows" begin .. end` at the start of a line: each has names of its own.
+fn test_blocks(source: &str) -> Vec<(usize, usize)> {
+    let mut blocks = Vec::new();
+    let (mut from, mut open) = (0, None);
+    for line in source.split_inclusive('\n') {
+        let text = line.trim_end();
+        if text.starts_with("@testset") && text.ends_with(" begin") {
+            open = open.or(Some(from));
+        } else if text == "end"
+            && let Some(start) = open.take()
+        {
+            blocks.push((start, from));
+        }
+        from += line.len();
+    }
+    blocks
+}
+
+/// The names that a function or block binds itself, with the form of what they hold: `=Row` where
+/// each assignment makes a `Row`, `=Tuple` for a parameter `xs...`, `?` where it is open.
+fn known_names(text: &str, function: bool) -> FastMap<&str, String> {
+    let mut names: FastMap<&str, String> = FastMap::default();
+    let unknown = || "?".to_owned();
+    let mut body = text;
+    let mut header = "";
+    if function {
+        let Some(open) = text.find('(') else {
+            return names;
+        };
+        let Some(end) = group(&text[open..]).map(|end| open + end) else {
+            return names;
+        };
+        header = &text[open + 1..end - 1];
+        body = &text[end..];
+    }
+    for statement in statements(body) {
+        let statement = statement.trim();
+        let mut rest = statement;
+        if let Some((name, value)) = statement.split_once('=')
+            && let name = name.trim_end()
+            && is_name(name)
+            && !value.starts_with(['=', '>'])
+        {
+            let made = Some(form(value)).filter(|form| form.starts_with('='));
+            let made = made.unwrap_or_else(unknown);
+            names
+                .entry(name)
+                .and_modify(|known| {
+                    if *known != made {
+                        *known = unknown();
+                    }
+                })
+                .or_insert_with(|| made.clone());
+            rest = value;
+        }
+        add_binders(rest, &mut |part| {
+            for name in words(part) {
+                names.insert(name, unknown());
             }
-            binders
         });
-        let bound = binders
-            .iter()
-            .any(|binder| words_of(binder, name).next().is_some())
-            || words_of(body, name).any(|at| is_assigned(&body[at + name.len()..]));
-        if !bound {
-            names.insert(name);
+    }
+    // A parameter has another value first.
+    for name in words(header) {
+        if let Some(form) = names.get_mut(name) {
+            *form = unknown();
+        }
+    }
+    for part in split(header) {
+        if let Some(part) = part.trim().strip_suffix("...") {
+            let name = part.split("::").next().unwrap_or(part).trim();
+            if is_name(name) {
+                names.entry(name).or_insert_with(|| "=Tuple".to_owned());
+            }
         }
     }
     names
 }
 
-/// Where the whole word `name` stands in a text.
-fn words_of<'a>(text: &'a str, name: &'a str) -> impl Iterator<Item = usize> + 'a {
+/// The names in a text, without those in front of `[` and `.` and what stands between `[` and `]`:
+/// `rows[at] = 1` and `row.size = 1` bind nothing.
+fn words(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
     let is_word = |ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '!');
-    text.match_indices(name)
-        .map(|(at, _)| at)
-        .filter(move |&at| {
-            !text[..at].ends_with(is_word) && !text[at + name.len()..].starts_with(is_word)
-        })
-}
-
-/// Whether ` = 1`, ` += 1` or `::Int = 3` follows a name.
-fn is_assigned(behind: &str) -> bool {
-    let behind = behind.trim_start_matches([' ', '\t']);
-    if behind.starts_with("::") {
-        return true;
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(ch) = text[at..].chars().next() {
+        if is_word(ch) {
+            let end = text[at..]
+                .find(|ch: char| !is_word(ch))
+                .map_or(text.len(), |end| at + end);
+            let member = at > 0 && bytes[at - 1] == b'.' && !text[..at].ends_with("..");
+            // `xs...` is a name as well.
+            let owner =
+                matches!(bytes.get(end), Some(b'[' | b'.')) && !text[end..].starts_with("...");
+            if !member && !owner {
+                found.push(&text[at..end]);
+            }
+            at = end;
+        } else if ch == '[' {
+            at += group(&text[at..]).unwrap_or(1);
+        } else {
+            at += ch.len_utf8();
+        }
     }
-    let bytes = behind.as_bytes();
-    let at = usize::from(matches!(
-        bytes.first(),
-        Some(b'+' | b'-' | b'*' | b'/' | b'|' | b'&' | b'^' | b'%')
-    ));
-    bytes.get(at) == Some(&b'=') && !matches!(bytes.get(at + 1), Some(b'=' | b'>'))
+    found
 }
 
-/// The statements of a function; one goes on over the lines of an open bracket and behind a comma.
+/// The statements of a function without comments; one goes on over the lines of an open bracket
+/// and behind a comma.
 fn statements(body: &str) -> Vec<&str> {
     let bytes = body.as_bytes();
     let mut found = Vec::new();
@@ -304,15 +423,21 @@ fn statements(body: &str) -> Vec<&str> {
                 at = quoted(bytes, at).unwrap_or(bytes.len());
                 continue;
             }
-            b'#' => {
-                at += body[at..].find('\n').unwrap_or(bytes.len() - at);
+            b'#' | b'\n' | b';' => {
+                let ends =
+                    depth == 0 && (byte == b';' || !body[from..at].trim_end().ends_with(','));
+                if ends {
+                    found.push(&body[from..at]);
+                }
+                if byte == b'#' {
+                    at += body[at..].find('\n').unwrap_or(bytes.len() - at);
+                } else {
+                    at += 1;
+                }
+                if ends {
+                    from = at;
+                }
                 continue;
-            }
-            b';' | b'\n'
-                if depth == 0 && !(byte == b'\n' && body[from..at].trim_end().ends_with(',')) =>
-            {
-                found.push(&body[from..at]);
-                from = at + 1;
             }
             _ => {}
         }
@@ -322,75 +447,124 @@ fn statements(body: &str) -> Vec<&str> {
     found
 }
 
-/// The parts of a statement in which a name may be bound: `x, y` of `x, y = 1, 2`, what stands
-/// between `for` and `in`, behind `do` and in front of `->`, and whole declarations. A part may
-/// hold more than names; what is only read there counts as bound.
-fn add_binders<'a>(statement: &'a str, binders: &mut Vec<&'a str>) {
-    let text = statement.trim();
-    let word = |word: &str| {
-        text.strip_prefix(word)
-            .is_some_and(|rest| rest.starts_with([' ', '\t', '\n']))
-    };
-    let declares = [
-        "let", "local", "global", "const", "catch", "function", "macro",
-    ];
-    if declares.into_iter().any(word)
-        || text.starts_with('@')
-            && ["function ", "local ", "let "]
-                .into_iter()
-                .any(|word| text.contains(word))
-    {
-        binders.push(text);
-        return;
-    }
-    let mut depth = 0usize;
-    for (at, ch) in text.char_indices() {
-        match ch {
-            '(' | '{' | '[' => depth += 1,
-            ')' | '}' | ']' => depth = depth.saturating_sub(1),
-            '=' if depth == 0
-                && !text[at + 1..].starts_with(['=', '>'])
+/// Gives `bind` the parts of a statement in which a name may be bound: `x, y` of `x, y = 1, 2`,
+/// what stands between `for` and `in`, behind `do`, `let` and `catch`, in front of `->`, and the
+/// parameters of a function. A part may hold more than names; what is only read there counts as
+/// bound.
+fn add_binders<'a>(text: &'a str, bind: &mut impl FnMut(&'a str)) {
+    let bytes = text.as_bytes();
+    let (mut from, mut at, mut depth) = (0, 0, 0usize);
+    while let Some(&byte) = bytes.get(at) {
+        match byte {
+            b'(' | b'{' | b'[' => depth += 1,
+            b')' | b'}' | b']' => depth = depth.saturating_sub(1),
+            b'"' | b'\'' => {
+                at = quoted(bytes, at).unwrap_or(bytes.len());
+                continue;
+            }
+            b'#' => {
+                at += text[at..].find('\n').unwrap_or(bytes.len() - at);
+                continue;
+            }
+            b'-' if bytes.get(at + 1) == Some(&b'>') => {
+                let head = text[..at].trim_end();
+                let start = if head.ends_with(')') {
+                    opening(head)
+                } else {
+                    head.rfind(['(', ',', '=', ' ', '\n'])
+                };
+                bind(&head[start.unwrap_or(0)..]);
+                at += 2;
+                continue;
+            }
+            b'=' if !matches!(bytes.get(at + 1), Some(b'=' | b'>'))
                 && !text[..at].ends_with(['=', '<', '>', '!']) =>
             {
-                binders.push(&text[..at]);
+                // `(row = load())`, `f(x; row = 1)`: the word in front.
+                let start = if depth == 0 {
+                    from
+                } else {
+                    let head = text[..at].trim_end();
+                    head.rfind(['(', ',', ';', ' ', '\n'])
+                        .map_or(0, |at| at + 1)
+                };
+                bind(text[start.min(at)..at].trim());
+                if depth == 0 {
+                    from = at + 1;
+                }
             }
-            _ => {}
+            _ => {
+                let Some(word) = word_at(text, at) else {
+                    at += 1;
+                    continue;
+                };
+                let behind = at + word.len();
+                let line = || {
+                    text[behind..]
+                        .find(['\n', ';'])
+                        .map_or(text.len(), |end| behind + end)
+                };
+                at = match word {
+                    "for" => {
+                        add_loop(&text[behind..], bind);
+                        behind
+                    }
+                    "do" | "let" | "catch" | "local" | "global" | "const" => {
+                        let end = line();
+                        bind(&text[behind..end]);
+                        end
+                    }
+                    "function" | "macro" => {
+                        let open = behind + text[behind..].find('(').unwrap_or(text.len() - behind);
+                        let end = group(&text[open..]).map_or_else(line, |end| open + end);
+                        bind(&text[behind..end]);
+                        end
+                    }
+                    _ => behind,
+                };
+                continue;
+            }
         }
-    }
-    for at in words_of(text, "for") {
-        let rest = &text[at + "for".len()..];
-        binders.push(loop_names(rest).unwrap_or(rest));
-        // `for x in rows, xs in x`
-        let mut commas = rest.match_indices(',');
-        for (comma, _) in commas.by_ref().take(ARGUMENTS) {
-            binders.extend(loop_names(&rest[comma + 1..]));
-        }
-        if commas.next().is_some() {
-            binders.push(rest);
-        }
-    }
-    for at in words_of(text, "do") {
-        let rest = &text[at + "do".len()..];
-        binders.push(rest.split('\n').next().unwrap_or(rest));
-    }
-    for (at, _) in text.match_indices("->") {
-        let head = text[..at].trim_end();
-        let start = if head.ends_with(')') {
-            opening(head)
-        } else {
-            head.rfind(['(', ',', '=', ' ', '\n'])
-        };
-        binders.push(&head[start.unwrap_or(0)..]);
+        at += 1;
     }
 }
 
-/// What stands in front of `in`, `=` or `∈` of a loop.
-fn loop_names(text: &str) -> Option<&str> {
-    let end = [" in ", "=", "∈"]
-        .iter()
-        .filter_map(|mark| text.find(mark))
-        .min()?;
-    Some(&text[..end])
+/// The names of a loop, `i, x` and `y` of `(i, x) in rows, y in x`, up to the end of its head: the
+/// bracket that closes a generator, or the line.
+fn add_loop<'a>(text: &'a str, bind: &mut impl FnMut(&'a str)) {
+    let bytes = text.as_bytes();
+    let mut parts = Vec::new();
+    let (mut from, mut at, mut depth) = (0, 0, 0usize);
+    while let Some(&byte) = bytes.get(at) {
+        match byte {
+            b'(' | b'{' | b'[' => depth += 1,
+            b')' | b'}' | b']' if depth == 0 => break,
+            b')' | b'}' | b']' => depth -= 1,
+            b'"' | b'\'' => {
+                at = quoted(bytes, at).unwrap_or(bytes.len());
+                continue;
+            }
+            b',' if depth == 0 => {
+                parts.push(&text[from..at]);
+                from = at + 1;
+            }
+            b';' | b'\n' | b'#' if depth == 0 && !text[from..at].trim().is_empty() => break,
+            _ => {}
+        }
+        at += 1;
+    }
+    parts.push(&text[from..at]);
+    for (index, part) in parts.into_iter().enumerate() {
+        let end = [" in ", "=", "∈"]
+            .iter()
+            .filter_map(|mark| part.find(mark))
+            .min();
+        match end {
+            Some(end) => bind(&part[..end]),
+            None if index == 0 => bind(part),
+            None => {}
+        }
+    }
 }
 
 /// The bracket that the last one of a text closes.
@@ -409,6 +583,31 @@ fn opening(text: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// The word that starts at a place, no part of a name, of `:end`, `row.end` or `@let`.
+fn word_at(text: &str, at: usize) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let is_word =
+        |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'!') || !byte.is_ascii();
+    let before = at.checked_sub(1).and_then(|before| bytes.get(before));
+    if !bytes.get(at)?.is_ascii_alphabetic()
+        || before.is_some_and(|before| is_word(before) || matches!(before, b'.' | b':' | b'@'))
+    {
+        return None;
+    }
+    let length = bytes[at..].iter().take_while(|byte| is_word(byte)).count();
+    text.get(at..at + length)
+}
+
+/// How a word changes the number of open blocks, `begin .. end`.
+fn blocks_behind(word: &str, blocks: usize) -> usize {
+    match word {
+        "begin" | "let" | "if" | "try" | "while" | "for" | "function" | "do" | "quote"
+        | "macro" | "struct" | "module" => blocks + 1,
+        "end" => blocks.saturating_sub(1),
+        _ => blocks,
+    }
 }
 
 /// The names of `(a, b::Int, c...)`.
@@ -481,7 +680,7 @@ fn quoted(bytes: &[u8], at: usize) -> Option<usize> {
 fn split(inside: &str) -> Vec<&str> {
     let bytes = inside.as_bytes();
     let mut parts = Vec::new();
-    let (mut from, mut at) = (0, 0);
+    let (mut from, mut at, mut blocks) = (0, 0, 0);
     while let Some(&byte) = bytes.get(at) {
         match byte {
             b'(' | b'{' | b'[' => match group(&inside[at..]) {
@@ -492,16 +691,24 @@ fn split(inside: &str) -> Vec<&str> {
                 Some(end) => at = end,
                 None => return Vec::new(),
             },
-            b',' => {
+            b',' if blocks == 0 => {
                 parts.push(&inside[from..at]);
                 at += 1;
                 from = at;
             }
             // Names follow: `f(x; by = first)`.
-            b';' => break,
-            // The rest belongs to the generator: `f(x for x in rows, y in x)`.
-            b'f' if starts_generator(bytes, at) => at = inside.len(),
-            _ => at += 1,
+            b';' if blocks == 0 => break,
+            _ => match word_at(inside, at) {
+                // The rest belongs to the generator: `f(x for x in rows, y in x)`.
+                Some("for") if blocks == 0 && !inside[from..at].trim().is_empty() => {
+                    at = inside.len();
+                }
+                Some(word) => {
+                    blocks = blocks_behind(word, blocks);
+                    at += word.len();
+                }
+                None => at += 1,
+            },
         }
     }
     parts.push(&inside[from..at]);
@@ -509,25 +716,23 @@ fn split(inside: &str) -> Vec<&str> {
     parts
 }
 
-/// Whether the word `for` stands at a place behind the value of a generator.
-fn starts_generator(bytes: &[u8], at: usize) -> bool {
-    let blank = |byte: Option<&u8>| byte.is_some_and(u8::is_ascii_whitespace);
-    let before = at.checked_sub(1).and_then(|before| bytes.get(before));
-    bytes[at..].starts_with(b"for")
-        && blank(bytes.get(at + 3))
-        && (blank(before) || matches!(before, Some(b')' | b']' | b'}' | b'"' | b'\'')))
-}
-
-/// `row for row in rows`, outside of brackets and texts.
+/// `row for row in rows`, outside of brackets, texts and blocks.
 fn is_generator(text: &str) -> bool {
+    let text = text.trim_start();
     let bytes = text.as_bytes();
-    let mut at = 0;
+    let (mut at, mut blocks) = (0, 0);
     while let Some(&byte) = bytes.get(at) {
         let end = match byte {
             b'(' | b'{' | b'[' => group(&text[at..]).map(|end| at + end),
             b'"' | b'\'' => quoted(bytes, at),
-            b'f' if starts_generator(bytes, at) => return true,
-            _ => Some(at + 1),
+            _ => match word_at(text, at) {
+                Some("for") if blocks == 0 && at > 0 => return true,
+                Some(word) => {
+                    blocks = blocks_behind(word, blocks);
+                    Some(at + word.len())
+                }
+                None => Some(at + 1),
+            },
         };
         match end {
             Some(end) => at = end,
@@ -596,6 +801,11 @@ fn form(argument: &str) -> String {
             }
         }
         _ if is_name(argument) => return format!("@{argument}"),
+        // `typeof(row)` is a type, `function (x) .. end` a function without a name.
+        _ if argument.starts_with("typeof(") && whole(group(&argument[6..]).map(|end| end + 6)) => {
+            "Type"
+        }
+        _ if word_at(argument, 0) == Some("function") => "Function",
         _ => match operator(argument) {
             Some("->") => "Function",
             Some("=>") => "Pair",
@@ -634,6 +844,10 @@ fn operator(argument: &str) -> Option<&str> {
             b':' if bytes.get(at + 1) != Some(&b':') && at > 0 && bytes[at - 1] != b':' => {
                 found = found.or(Some(":"));
                 at += 1;
+            }
+            // `if .. end`: what stands inside says nothing about the value.
+            _ if word_at(argument, at).is_some_and(|word| blocks_behind(word, 0) > 0) => {
+                return Some("?");
             }
             _ if byte.is_ascii_alphanumeric()
                 || !byte.is_ascii()
@@ -699,7 +913,9 @@ mod tests {
                 format!("{}'{}", &source[..at], &source[at..]),
             ] {
                 assert!(bound_names(&changed).iter().all(|name| is_name(name)));
-                assert!(collected_names(&changed).iter().all(|name| is_name(name)));
+                for (name, form) in known_names(&changed, at % 2 == 0) {
+                    assert!(!name.is_empty() && !form.is_empty(), "{changed}");
+                }
                 for argument in split(&changed) {
                     assert!(!form(argument).is_empty(), "{changed}");
                 }
@@ -716,7 +932,16 @@ mod tests {
             ("for x in xs\n    w(x)\nend", true),
             ("if xs == other\n    w(xs)\nend", true),
             ("w(xs) do x\n    x\nend", true),
-            ("# don't\n    w(xs, \"xs = 1\")", false),
+            ("# don't\n    w(xs, \"xs = 1\")", true),
+            ("rows[xs] = 1\n    xs[1] = 2\n    row.xs = 3", true),
+            ("map(function (x) w(x) end, xs)", true),
+            ("map(function (xs) w(xs) end, rows)", false),
+            ("map(function (a,\n    xs) w(xs) end, rows)", false),
+            ("y = [x for x in rows]; z = [xs for xs in rows]", false),
+            ("w((xs = 3))", false),
+            ("try\n    w()\ncatch xs\n    w(xs)\nend", false),
+            ("xs = Row(1)", false),
+            ("a, xs... = rows", false),
             ("foreach(rows) do xs\n    w(xs)\nend", false),
             ("foreach(rows) do (xs, y)\n    w(xs)\nend", false),
             ("xs, n = prepare(xs)\n    w(xs)", false),
@@ -734,7 +959,60 @@ mod tests {
             ("g(xs) = w(xs)", false),
         ] {
             let function = format!("function f(a, xs...)\n    {body}\nend");
-            assert_eq!(collected_names(&function).contains("xs"), holds, "{body}");
+            let names = known_names(&function, true);
+            let tuple = names.get("xs").is_some_and(|form| form == "=Tuple");
+            assert_eq!(tuple, holds, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_name_holds_what_every_assignment_makes() {
+        for (body, expected) in [
+            ("m = Row(1)\n    w(m)", Some("=Row")),
+            (
+                "m = Row{Int}(1) # why\n    m = Row(2)\n    m[1] = 3",
+                Some("=Row"),
+            ),
+            ("m = Row(1)\n    m = Other(1)", Some("?")),
+            ("m = Row(1)\n    m = load()", Some("?")),
+            ("m = Row(1)\n    m, n = load()", Some("?")),
+            ("m = Row(1)\n    for m in rows w(m) end", Some("?")),
+            ("a = Row(1)", None),
+            ("w(m)", None),
+        ] {
+            let function = format!("function f(a)\n    {body}\nend");
+            let names = known_names(&function, true);
+            assert_eq!(names.get("m").map(String::as_str), expected, "{body}");
+            assert_ne!(names.get("a").map(String::as_str), Some("=Row"), "{body}");
+        }
+    }
+
+    #[test]
+    fn blocks_keep_the_arguments_behind_them() {
+        for (inside, count) in [
+            ("rows, x -> begin for r in rows go(r) end end, 1", 3),
+            ("begin for r in rows go(r) end; rows end, 1", 2),
+            ("let a = 1, b = 2\n for x in a end end, 1", 2),
+            ("if true for r in rows go(r) end end, 1", 2),
+            ("try for r in rows go(r) end catch e end, 1", 2),
+            ("while true for r in rows go(r) end end, 1", 2),
+            ("function (x) for r in x go(r) end end, 1", 2),
+            ("map(rows) do x for y in x go(y) end end, 1", 2),
+            ("rows[end], :end, row.end, 1", 4),
+            ("x for x in rows, y in x", 1),
+            ("1, begin a end for a in rows, b in a", 2),
+        ] {
+            assert_eq!(split(inside).len(), count, "{inside}");
+        }
+        for (argument, expected) in [
+            ("function (x) x end", "=Function"),
+            ("typeof(row)", "=Type"),
+            ("typeof(row).name", "?"),
+            ("begin a => b end", "?"),
+            ("if a 1:2 else 3 end", "?"),
+            ("begin for x in y end end", "?"),
+        ] {
+            assert_eq!(form(argument), expected, "{argument}");
         }
     }
 

@@ -2635,11 +2635,22 @@ impl<'a> Skim<'a> {
                 let mut segments = Vec::new();
                 self.type_path(&mut segments, true)?;
                 super::beyond_grammar();
-                return if self.at(b'(') {
-                    self.pattern_items()
-                } else {
-                    Ok(())
-                };
+                if !self.at(b'(') {
+                    return Ok(());
+                }
+                let before = self.pos;
+                self.pattern_items()?;
+                if let [.., (outer, _), (name, 0)] = segments[..] {
+                    let end = if self.punct_is(name - 2, b'>') {
+                        name - 2
+                    } else {
+                        outer
+                    };
+                    let qualifier = self.text[self.byte_of(first)..self.end_of(end)].to_owned();
+                    let count = self.item_count(before);
+                    self.emit_ref(RefKind::Call, name, Some(qualifier), count, None);
+                }
+                return Ok(());
             }
             while self.punct_is(last + 1, b'.') && self.is_word(last + 2) {
                 last += 2;

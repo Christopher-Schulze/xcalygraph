@@ -258,6 +258,7 @@ impl<'a> Index<'a> {
                 .filter(|&id| {
                     let symbol = &self.symbols[id as usize];
                     self.file_type(symbol.file) == Some(FileType::Cpp)
+                        && !self.is_local_class(id)
                         && (owner.is_empty() || symbol.qualified.ends_with(&suffix))
                 })
                 .collect();

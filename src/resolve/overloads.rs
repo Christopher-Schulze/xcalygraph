@@ -6,7 +6,9 @@ use super::{Ids, Imports, Index, NONE, Outcome, Target, Targets, split_list};
 use crate::domain::facts::{self, Ref, SymKind};
 use crate::domain::filetype::FileType;
 use crate::domain::graph::Confidence;
-use crate::extract::call_arguments::{csharp_type, jvm_type, kotlin_form};
+use crate::extract::call_arguments::{
+    csharp_receiver, csharp_type, jvm_type, kotlin_form, number_type,
+};
 
 /// What is known of an argument.
 #[derive(Clone, Copy, PartialEq)]
@@ -15,11 +17,15 @@ enum Argument<'t> {
     Null,
     /// A lambda, with the number of its parameters, or a method reference.
     Function(Option<usize>),
-    /// The name of a type, and the class of the project behind it where one is known.
+    /// The name of a type, and the class of the project behind it where one is known. `#5` is a
+    /// number of C# or Kotlin with its value.
     Type(&'t str, u32),
+    /// A number or `struct` of C# that can be nothing: `int? count`.
+    Nullable(&'t str, u32),
 }
 
-/// A type by its name and its class of the project, `NONE` for one of the platform.
+/// A type by its name and its class of the project, `NONE` for one of the platform. `int?` of C#
+/// keeps its mark where it is a field or a result.
 type Held<'t> = (&'t str, u32);
 
 /// An overload that takes the arguments.
@@ -47,6 +53,11 @@ impl Taking<'_> {
     fn same_type(&self, other: &Self, at: usize) -> bool {
         match (self.types.get(at), other.types.get(at)) {
             (Some(ours), Some(theirs)) => {
+                // `Row` is no `Row[]`, `int` no `int?`.
+                let signs = |written: &str| written.matches(['[', ']', '?', '<', '>', ',']).count();
+                if signs(ours) != signs(theirs) {
+                    return false;
+                }
                 let (mut left, mut right) = (type_words(ours), type_words(theirs));
                 loop {
                     match (left.next(), right.next()) {
@@ -70,6 +81,9 @@ impl Taking<'_> {
     }
 }
 
+/// A call with its file and what that one imports.
+type Place<'a> = (u32, &'a Imports, &'a Ref);
+
 /// How well an argument fits a parameter: the type itself, a wider number (the nearest first),
 /// a type above it (the nearest first), its wrapper, or nothing that speaks against it.
 const SAME: u8 = 41;
@@ -81,6 +95,36 @@ const WRAPPED: u8 = 5;
 const POSSIBLE: u8 = 1;
 /// The signature does not show the parameter: it neither wins nor loses.
 const UNSEEN: u8 = 0;
+/// More overloads than anyone writes by hand. Each call would be compared with all of them.
+const MOST_OVERLOADS: usize = 256;
+
+/// Types of .NET that hold a value and so are never `null`.
+const STRUCTS: [&str; 24] = [
+    "ArraySegment",
+    "BigInteger",
+    "CancellationToken",
+    "Complex",
+    "DateOnly",
+    "DateTime",
+    "DateTimeOffset",
+    "Guid",
+    "Half",
+    "ImmutableArray",
+    "Index",
+    "IntPtr",
+    "KeyValuePair",
+    "Memory",
+    "Range",
+    "ReadOnlyMemory",
+    "ReadOnlySpan",
+    "Span",
+    "TimeOnly",
+    "TimeSpan",
+    "UIntPtr",
+    "ValueTask",
+    "nint",
+    "nuint",
+];
 
 /// The fit of one argument and the parameter it goes to.
 type Fit<'t> = (u8, &'t str);
@@ -291,6 +335,9 @@ impl Index<'_> {
         targets: &Targets,
         confidence: Confidence,
     ) -> Option<Outcome> {
+        if targets.len() > MOST_OVERLOADS {
+            return None;
+        }
         let (types, forms) = counted(forms);
         let forms: Vec<&str> = forms.split(',').filter(|form| !form.is_empty()).collect();
         let names: Vec<Option<&str>> = forms.iter().map(|form| named(form).0).collect();
@@ -298,10 +345,12 @@ impl Index<'_> {
             .iter()
             .map(|form| self.argument(file, imports, reference, named(form).1))
             .collect();
-        let receiver_form = (self.file_type(file) == Some(FileType::Kotlin))
-            .then(|| reference.qualifier.as_deref().map(kotlin_form))
-            .flatten()
-            .unwrap_or_default();
+        let csharp = self.file_type(file) == Some(FileType::CSharp);
+        let receiver_form = match (self.file_type(file), reference.qualifier.as_deref()) {
+            (Some(FileType::Kotlin), Some(qualifier)) => kotlin_form(qualifier),
+            (Some(FileType::CSharp), Some(qualifier)) => csharp_receiver(qualifier),
+            _ => String::new(),
+        };
         let receiver = self.argument(file, imports, reference, &receiver_form);
         let mut open: Vec<u32> = targets.iter().map(|&(symbol, _)| symbol).collect();
         // `Load<Row>()` means a method with one type parameter.
@@ -311,6 +360,11 @@ impl Index<'_> {
         };
         if types > 0 && open.iter().any(generic) {
             open.retain(generic);
+        }
+        // `Sink<TSink>(int limit)` needs the type in the call: no argument tells it.
+        let told = |symbol: &u32| types > 0 || self.is_inferable(*symbol, &arguments, &names);
+        if csharp && open.iter().any(told) {
+            open.retain(told);
         }
         // An implementation that takes another number of arguments is none of this call.
         if open
@@ -335,6 +389,10 @@ impl Index<'_> {
             )
         };
         let mut kept: Targets = Targets::new();
+        // The overloads of a class whose methods take none of the arguments.
+        let mut refused = Targets::new();
+        // The one that runs unless an argument of unknown type is an `object`.
+        let mut likely = false;
         let mut owners = 0;
         while let Some(&first) = open.first() {
             let (group, rest): (Vec<u32>, Vec<u32>) = open
@@ -346,16 +404,42 @@ impl Index<'_> {
                 .iter()
                 .filter(|&&symbol| self.takes(symbol, reference.arity))
                 .filter(|&&symbol| {
-                    extended(&self.symbols[symbol as usize].signature, &reference.name).is_none_or(
-                        |parameter| {
-                            self.passes(file, imports, reference, &receiver, parameter, symbol, &[])
-                                .is_some()
-                        },
-                    )
+                    let header = self.header(symbol);
+                    let extended = if csharp {
+                        csharp_extended(header, &reference.name)
+                            .filter(|_| !self.names_class_of(reference, symbol))
+                    } else {
+                        extended(&self.symbols[symbol as usize].signature, &reference.name)
+                    };
+                    extended.is_none_or(|parameter| {
+                        let variables = if csharp {
+                            csharp_variables(header, &reference.name)
+                        } else {
+                            Vec::new()
+                        };
+                        self.passes(
+                            file,
+                            imports,
+                            reference,
+                            &receiver,
+                            (parameter, ""),
+                            symbol,
+                            &variables,
+                        )
+                        .is_some()
+                    })
                 })
                 .filter_map(|&symbol| {
                     self.fit(file, imports, reference, &arguments, &names, symbol)
                 })
+                .collect();
+            // `[OverloadResolutionPriority(1)]`: only the highest ones take part.
+            let priority =
+                |taking: &Taking<'_>| priority(&self.symbols[taking.symbol as usize].signature);
+            let highest = fitting.iter().map(priority).max().unwrap_or(0);
+            let fitting: Vec<Taking<'_>> = fitting
+                .into_iter()
+                .filter(|taking| priority(taking) == highest)
                 .collect();
             // Java chooses among the methods of the class and of all above it.
             let mut all: Vec<Taking<'_>> = Vec::new();
@@ -367,7 +451,16 @@ impl Index<'_> {
                 }));
             }
             let candidates: Vec<&Taking<'_>> = fitting.iter().chain(&all).collect();
-            let best = self.best(file, imports, reference, &arguments, &candidates);
+            let place = (file, imports, reference);
+            let best = self
+                .best(place, &arguments, &candidates, false)
+                .or_else(|| {
+                    let best = csharp
+                        .then(|| self.best(place, &arguments, &candidates, true))
+                        .flatten();
+                    likely |= best.is_some();
+                    best
+                });
             match best {
                 Some(best) => kept.push((best, confidence)),
                 None if fitting.is_empty() => {
@@ -378,7 +471,8 @@ impl Index<'_> {
                         Some(above) if kept.iter().any(|&(symbol, _)| symbol == above) => {}
                         Some(above) => kept.push((above, confidence)),
                         None => {
-                            kept.extend(group.iter().map(|&symbol| (symbol, Confidence::Inferred)));
+                            refused
+                                .extend(group.iter().map(|&symbol| (symbol, Confidence::Inferred)));
                         }
                     }
                 }
@@ -388,6 +482,17 @@ impl Index<'_> {
                         .map(|taking| (taking.symbol, Confidence::Inferred)),
                 ),
             }
+        }
+        if kept.is_empty() {
+            kept = refused;
+        }
+        // C# asks for an extension only where no method of the type takes the arguments.
+        let added = |target: &(u32, Confidence)| {
+            self.symbols[target.0 as usize].signature.contains("(this ")
+        };
+        let known = !arguments.contains(&Argument::Unknown);
+        if csharp && known && reference.qualifier.is_some() && !kept.iter().all(added) {
+            kept.retain(|target| !added(target));
         }
         let same = |&(symbol, _): &(u32, Confidence)| targets.iter().any(|it| it.0 == symbol);
         if kept.len() == targets.len() && kept.iter().all(same) {
@@ -399,7 +504,7 @@ impl Index<'_> {
                 || reference.qualifier.is_none()
                 || !self.instance_method_named(&reference.name)
         };
-        let single = kept.len() == 1 && owners == 1 && certain(kept[0].0);
+        let single = kept.len() == 1 && owners == 1 && !likely && certain(kept[0].0);
         let confidence = if single {
             Confidence::Exact
         } else {
@@ -411,19 +516,64 @@ impl Index<'_> {
         Some(Outcome::Targets(kept, confidence))
     }
 
-    /// The overload that comes before all others.
+    /// Whether the arguments of a call tell every type parameter of a C# method. A lambda without
+    /// written types tells its result alone.
+    fn is_inferable(
+        &self,
+        method: u32,
+        arguments: &[Argument<'_>],
+        names: &[Option<&str>],
+    ) -> bool {
+        let header = self.header(method);
+        let name = &self.symbols[method as usize].name;
+        let variables = csharp_variables(header, name);
+        let Some(list) = parameter_list(header, name, false).filter(|_| !variables.is_empty())
+        else {
+            return true;
+        };
+        let extension = list.first().is_some_and(|first| first.starts_with("this "));
+        let shift = usize::from(extension && list.len() > arguments.len());
+        variables.iter().all(|variable| {
+            list.iter().enumerate().any(|(at, parameter)| {
+                let written = written_type(parameter, false);
+                let argument = at.checked_sub(shift).and_then(|at| arguments.get(at));
+                let positional = names.get(at).is_none_or(Option::is_none);
+                let shown = match argument {
+                    Some(Argument::Function(Some(_))) if positional => {
+                        match written.split_once('<') {
+                            Some(("Func", types)) => types.rsplit(',').next().unwrap_or(types),
+                            Some(("Action" | "Predicate", _)) => "",
+                            _ => written,
+                        }
+                    }
+                    _ => written,
+                };
+                type_words(shown).any(|word| word == *variable)
+            })
+        })
+    }
+
+    /// Whether the receiver of a call is the class of the method: `Rows.Load(store, 1)` passes
+    /// `this Store store` as an argument.
+    fn names_class_of(&self, reference: &Ref, method: u32) -> bool {
+        let class = self.symbols[method as usize].parent;
+        reference.qualifier.as_deref().is_none_or(|qualifier| {
+            class != NONE && simple(qualifier) == self.symbols[class as usize].name.as_str()
+        })
+    }
+
+    /// The overload that comes before all others; with `likely` an argument of unknown type is no
+    /// `object`.
     fn best(
         &self,
-        file: u32,
-        imports: &Imports,
-        reference: &Ref,
+        place: Place<'_>,
         arguments: &[Argument<'_>],
         candidates: &[&Taking<'_>],
+        likely: bool,
     ) -> Option<u32> {
         let best = candidates.iter().find(|ours| {
             candidates.iter().all(|theirs| {
-                ours.symbol == theirs.symbol
-                    || self.beats(file, imports, reference, arguments, ours, theirs)
+                ours.symbol == theirs.symbol || self.beats(place, arguments, ours, theirs, likely)
             })
         });
         best.map(|best| best.symbol)
@@ -437,7 +587,7 @@ impl Index<'_> {
             let list = parameters(self.header(method), &name)?;
             Some(list.into_iter().map(simple).collect::<Vec<_>>())
         };
-        let mut shapes: Vec<_> = own.iter().map(|&method| shape(method)).collect();
+        let mut shapes: super::HashSet<_> = own.iter().map(|&method| shape(method)).collect();
         let mut found = Vec::new();
         let class = self.symbols[method as usize].parent;
         let mut classes: Vec<u32> = self
@@ -453,8 +603,7 @@ impl Index<'_> {
                 let hidden = before_name(&self.symbols[method as usize].signature, &name)
                     .split_whitespace()
                     .any(|word| word == "private");
-                if own.is_some() && !hidden && !shapes.contains(&own) {
-                    shapes.push(own);
+                if own.is_some() && !hidden && shapes.insert(own) {
                     found.push(method);
                 }
             }
@@ -497,14 +646,16 @@ impl Index<'_> {
     /// argument.
     fn beats(
         &self,
-        file: u32,
-        imports: &Imports,
-        reference: &Ref,
+        (file, imports, reference): Place<'_>,
         arguments: &[Argument<'_>],
         ours: &Taking<'_>,
         theirs: &Taking<'_>,
+        likely: bool,
     ) -> bool {
-        if theirs.fits.iter().any(|fit| fit.0 == UNSEEN) {
+        let differs =
+            |at: usize| !ours.same_type(theirs, at) || ours.is_open(at) != theirs.is_open(at);
+        let unseen = |(at, fit): (usize, &Fit<'_>)| fit.0 == UNSEEN && differs(at);
+        if theirs.fits.iter().enumerate().any(unseen) {
             return false;
         }
         let own = self.symbols[ours.symbol as usize].file;
@@ -525,7 +676,9 @@ impl Index<'_> {
             let ahead = match argument {
                 // `log(String, T)` comes before `log(String, Object...)` for all but an array; in C#
                 // the list only loses where its element fits no better.
-                Argument::Type(..) if csharp => left.0 > right.0 || single && left.0 == right.0,
+                Argument::Type(..) | Argument::Nullable(..) if csharp => {
+                    left.0 > right.0 || single && left.0 == right.0
+                }
                 Argument::Type(name, _) => {
                     left.0 > right.0 || single && !array && (java || *name != "Object")
                 }
@@ -533,6 +686,7 @@ impl Index<'_> {
                 // `Source` and `lib.Source` have one short name.
                 Argument::Function(_) | Argument::Null => {
                     !equal
+                        && left.0 != UNSEEN
                         && self.narrower(
                             file,
                             imports,
@@ -541,12 +695,24 @@ impl Index<'_> {
                             (theirs.symbol, right.1),
                         )
                 }
-                Argument::Unknown => false,
+                Argument::Unknown if likely => {
+                    let alone = |taking: &Taking<'_>| {
+                        let written = taking.types.get(at).copied().unwrap_or_default();
+                        taking.variables.contains(&written.trim_end_matches('?'))
+                    };
+                    // `where T : struct` is not known to hold.
+                    left.0 != UNSEEN
+                        && alone(ours)
+                        && right.1.trim_end_matches("...").trim_end_matches('?') == "Object"
+                }
+                Argument::Unknown | Argument::Nullable(..) => false,
             };
             // Of an unknown argument nothing is learned unless both take the same type, nor of a
             // known one where only the type arguments differ.
             let level = match argument {
-                Argument::Type(..) => left.0 == right.0 && (equal || left.1 != right.1),
+                Argument::Type(..) | Argument::Nullable(..) => {
+                    left.0 == right.0 && (equal || left.1 != right.1)
+                }
                 // `T` becomes the type of the argument, `object` only takes it.
                 Argument::Unknown if ours.is_open(at) != theirs.is_open(at) => false,
                 _ => equal && left.1.ends_with("...") == right.1.ends_with("..."),
@@ -579,16 +745,14 @@ impl Index<'_> {
         let fit = |from: (u32, &str), to: (u32, &str)| {
             let own = self.symbols[from.0 as usize].file;
             let scope = Some(from.0 - self.base[own as usize]);
-            let class = self.held_class(own, None, scope, from.1);
-            self.passes(
-                file,
-                imports,
-                reference,
-                &Argument::Type(from.1, class),
-                to.1,
-                to.0,
-                &[],
-            )
+            let name = from.1.trim_end_matches('?');
+            let class = self.held_class(own, None, scope, name);
+            let given = if name == from.1 {
+                Argument::Type(name, class)
+            } else {
+                self.nullable(csharp_type(name), class)
+            };
+            self.passes(file, imports, reference, &given, (to.1, ""), to.0, &[])
         };
         match (fit(ours, theirs), fit(theirs, ours)) {
             (Some(_), None) => true,
@@ -758,7 +922,7 @@ impl Index<'_> {
                 .collect();
             let candidates: Vec<&Taking<'_>> = above.iter().chain([&own]).collect();
             return self
-                .best(file, imports, reference, arguments, &candidates)
+                .best((file, imports, reference), arguments, &candidates, false)
                 .filter(|best| *best != symbol);
         }
         let name = self.symbols[symbol as usize].name;
@@ -771,7 +935,8 @@ impl Index<'_> {
             let fitting: Vec<Taking<'_>> = members.into_iter().filter_map(fit).collect();
             let candidates: Vec<&Taking<'_>> = fitting.iter().collect();
             if let Some(first) = fitting.first() {
-                let best = self.best(file, imports, reference, arguments, &candidates);
+                let place = (file, imports, reference);
+                let best = self.best(place, arguments, &candidates, false);
                 // Of several that fit alike none is certain.
                 return best.or_else(|| (fitting.len() == 1).then_some(first.symbol));
             }
@@ -792,11 +957,28 @@ impl Index<'_> {
         form: &'t str,
     ) -> Argument<'t> {
         if form.contains('|') {
-            let mut sides = form
-                .split('|')
-                .map(|side| self.argument(file, imports, reference, side));
-            let first = sides.next().unwrap_or(Argument::Unknown);
-            return sides.fold(first, either);
+            let sides = form.split('|').map(|side| match side.strip_suffix("??") {
+                // `count ?? 1` is a number whatever `count` is.
+                Some(left) => match self.argument(file, imports, reference, left) {
+                    Argument::Nullable(name, class) => Argument::Type(name, class),
+                    left => left,
+                },
+                None => self.argument(file, imports, reference, side),
+            });
+            let sides: smallvec::SmallVec<[Argument<'_>; 4]> = sides.collect();
+            let value = sides.iter().copied().reduce(either);
+            return match value.unwrap_or(Argument::Unknown) {
+                Argument::Type(name, class) if sides.contains(&Argument::Null) => {
+                    if self.file_type(file) == Some(FileType::CSharp) {
+                        self.nullable(name, class)
+                    } else {
+                        // `c ? 1 : null` is an `Integer`.
+                        let boxed = PRIMITIVES.iter().find(|(plain, _)| *plain == name);
+                        Argument::Type(boxed.map_or(name, |(_, boxed)| *boxed), class)
+                    }
+                }
+                value => value,
+            };
         }
         if let Some(parts) = form.strip_prefix('+') {
             let parts = parts.split('+');
@@ -809,6 +991,10 @@ impl Index<'_> {
         if let Some(parameters) = form.strip_prefix("->") {
             return Argument::Function(parameters.parse().ok());
         }
+        let (form, marked) = match form.strip_suffix('?') {
+            Some(form) if form.starts_with('@') => (form, true),
+            _ => (form, false),
+        };
         let Some(path) = form.strip_prefix('@') else {
             return if form == "null" {
                 Argument::Null
@@ -816,6 +1002,18 @@ impl Index<'_> {
                 Argument::Unknown
             };
         };
+        self.path_value(file, imports, reference, path, marked)
+    }
+
+    /// The value of `store.rows()[0].name`; a `marked` one can be nothing.
+    fn path_value<'t>(
+        &'t self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        path: &'t str,
+        marked: bool,
+    ) -> Argument<'t> {
         let own = self.enclosing_type(file, reference.scope);
         let csharp = self.file_type(file) == Some(FileType::CSharp);
         let kotlin = matches!(
@@ -879,6 +1077,7 @@ impl Index<'_> {
                 // `var row = Row(1)`, `var row = store.open()`
                 self.binding_type(file, imports, reference.scope, binding)
                     .and_then(|(types, _)| self.one_name(&types))
+                    .or_else(|| self.value_name(file, imports, reference, binding))
             }
         } else {
             let around = |&class: &u32| self.type_around(self.symbols[class as usize].parent);
@@ -889,9 +1088,25 @@ impl Index<'_> {
                     let class = self.types_by_name.contains_key(first);
                     class.then(|| held(first))
                 })
+                // `Token.Same(1)` beside `Token<T>`
+                .map(|(name, class)| {
+                    let plain = csharp.then(|| self.plain_class(file, imports, class, name));
+                    (name, plain.flatten().unwrap_or(class))
+                })
                 .or_else(|| {
                     let class = self.constant_class(file, imports, reference, first)?;
                     Some((self.symbols[class as usize].name.as_str(), class))
+                })
+                // `Error` behind `using static Shop.Level;`
+                .or_else(|| {
+                    let classes = if csharp {
+                        self.static_usings(file)
+                    } else {
+                        Vec::new()
+                    };
+                    classes
+                        .into_iter()
+                        .find_map(|class| self.part_type(class, first))
                 })
                 // `Integer.valueOf(1)`
                 .or_else(|| {
@@ -907,15 +1122,36 @@ impl Index<'_> {
                 if name.ends_with("[]") {
                     return matches!(part, "length" | "Length").then_some(("int", NONE));
                 }
+                // `count.Value` of `int? count`
+                let plain = name.trim_end_matches('?');
+                if csharp && part == "Value" && is_primitive(csharp_type(plain)) {
+                    return Some((plain, NONE));
+                }
                 let stated = (class != NONE)
                     .then(|| self.part_type(class, part))
-                    .flatten();
+                    .flatten()
+                    .or_else(|| {
+                        let called = part.strip_suffix("()").filter(|_| csharp)?;
+                        self.extension_result(shared(name), called)
+                    });
                 stated
                     .or_else(|| {
                         let called = part.strip_suffix("()").filter(|_| kotlin)?;
                         self.function_result(simple(name), called).map(held)
                     })
                     .or_else(|| platform_result(shared(name), part).map(|name| (name, NONE)))
+                    .or_else(|| {
+                        // `Calendar.getInstance()` makes one, `Thread.State.NEW` is one of the
+                        // platform too.
+                        let constant = self.file_type(file) == Some(FileType::Java)
+                            && part.starts_with(char::is_uppercase)
+                            && !part.ends_with(')')
+                            && !PRIMITIVES.iter().any(|(_, boxed)| *boxed == name)
+                            && self.platform_types(file, name).is_none();
+                        let makes = name == first && is_factory(part) || constant;
+                        (class == NONE && name.starts_with(char::is_uppercase) && makes)
+                            .then_some((name, NONE))
+                    })
             });
             let pairs = (read.len() - part.len()) / 2;
             for _ in 0..pairs {
@@ -923,8 +1159,39 @@ impl Index<'_> {
             }
         }
         match found {
+            Some((name, class)) if csharp && (marked || name.ends_with('?')) => {
+                self.nullable(shared(name.trim_end_matches('?')), class)
+            }
             Some((name, class)) if !name.is_empty() => Argument::Type(shared(name), class),
             _ => Argument::Unknown,
+        }
+    }
+
+    /// The type of a library that the value of a name has: `Span` of `var part = rows.AsSpan(1)`.
+    fn value_name<'t>(
+        &'t self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        binding: &'t facts::Binding,
+    ) -> Option<Held<'t>> {
+        let written = binding.type_name.as_str();
+        let path = written
+            .strip_prefix(facts::TYPEOF_PREFIX)
+            .unwrap_or(written);
+        let read = path
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || "_.()".contains(ch));
+        let _guard = super::DepthGuard::enter().filter(|_| read && !path.is_empty())?;
+        // The value stands in front of the name.
+        let before = Ref {
+            line: binding.line,
+            byte: binding.value_byte,
+            ..reference.clone()
+        };
+        match self.path_value(file, imports, &before, path, false) {
+            Argument::Type(name, class) => Some((name, class)),
+            _ => None,
         }
     }
 
@@ -941,6 +1208,53 @@ impl Index<'_> {
             Some((types, _)) if types.len() == 1 => types[0],
             _ => NONE,
         }
+    }
+
+    /// The only class of C# without type parameters that a file can mean by a name, where `found`
+    /// is none or has some: `Token` beside `Token<T>` of another namespace.
+    pub(super) fn plain_class(
+        &self,
+        file: u32,
+        imports: &Imports,
+        found: u32,
+        name: &str,
+    ) -> Option<u32> {
+        let generic = |class: u32| {
+            let symbol = &self.symbols[class as usize];
+            !csharp_variables(&symbol.signature, &symbol.name).is_empty()
+        };
+        if found != NONE && !generic(found) || !self.types_by_name.contains_key(name) {
+            return None;
+        }
+        let spaces = std::iter::once(self.module_of(file)).chain(imports.globs.iter().copied());
+        let mut plain = Ids::new();
+        for &class in spaces
+            .filter_map(|space| self.types.get(&(space, name)))
+            .flatten()
+        {
+            if !generic(class) && !plain.contains(&class) {
+                plain.push(class);
+            }
+        }
+        match plain.as_slice() {
+            &[class] => Some(class),
+            _ => None,
+        }
+    }
+
+    /// The result that all C# methods `name` share which extend the type `receiver`.
+    fn extension_result(&self, receiver: &str, name: &str) -> Option<Held<'_>> {
+        let methods: Vec<u32> = self
+            .by_name
+            .get(name)?
+            .iter()
+            .copied()
+            .filter(|&method| {
+                self.file_type(self.symbols[method as usize].file) == Some(FileType::CSharp)
+                    && csharp_extended(self.header(method), name) == Some(receiver)
+            })
+            .collect();
+        self.shared_result(&methods, name)
     }
 
     /// The name that all of some classes have, with the class if it is one.
@@ -1014,7 +1328,12 @@ impl Index<'_> {
             });
             Some(result.map(|result| {
                 let scope = Some(method - self.base[symbol.file as usize]);
-                (result, self.held_class(symbol.file, None, scope, result))
+                let class = self.held_class(symbol.file, None, scope, result);
+                // `public int? Count()`
+                let written = head.rsplit([' ', '.']).next().unwrap_or_default();
+                let marked = self.file_type(symbol.file) == Some(FileType::CSharp)
+                    && written.strip_suffix('?') == Some(result);
+                (if marked { written } else { result }, class)
             }))
         });
         let first = results.next()??;
@@ -1041,7 +1360,8 @@ impl Index<'_> {
                     return None;
                 }
                 let scope = Some(class - self.base[file as usize]);
-                return Some((name, self.held_class(file, None, scope, name)));
+                let plain = name.trim_end_matches('?');
+                return Some((name, self.held_class(file, None, scope, plain)));
             }
             for &parent in self.supertypes.get(&class).into_iter().flatten() {
                 if !classes.contains(&parent) {
@@ -1101,14 +1421,8 @@ impl Index<'_> {
         } else if csharp {
             csharp_parameters(header, &candidate.name).map(|mut list| {
                 // `store.Load(1)` of `Load(this Store store, int id)`
-                let through_class = reference.qualifier.as_deref().is_some_and(|qualifier| {
-                    candidate.parent != NONE
-                        && simple(qualifier)
-                            == self.symbols[candidate.parent as usize].name.as_str()
-                });
                 if candidate.signature.contains("(this ")
-                    && reference.qualifier.is_some()
-                    && !through_class
+                    && !self.names_class_of(reference, symbol)
                     && !list.is_empty()
                 {
                     list.remove(0);
@@ -1141,11 +1455,6 @@ impl Index<'_> {
             let class = &self.symbols[candidate.parent as usize];
             variables.extend(csharp_variables(&class.signature, &class.name));
         }
-        let passes = |argument, parameter| {
-            self.passes(
-                file, imports, reference, argument, parameter, symbol, &variables,
-            )
-        };
         let spare =
             reference.arity != facts::NO_ARITY && parameters.len() > usize::from(reference.arity);
         if arguments.is_empty() {
@@ -1198,6 +1507,27 @@ impl Index<'_> {
         } else {
             Vec::new()
         };
+        let kotlin = self.file_type(candidate.file) == Some(FileType::Kotlin);
+        let passes = |argument: &Argument<'_>, parameter: &str, at: usize| {
+            let whole = types.get(at).copied().unwrap_or_default();
+            if *argument == Argument::Null && !whole.is_empty() && parameter != "?" {
+                if whole.ends_with('?') {
+                    return Some(POSSIBLE);
+                }
+                if kotlin && !own.contains(&whole) {
+                    return None;
+                }
+            }
+            self.passes(
+                file,
+                imports,
+                reference,
+                argument,
+                (parameter, whole),
+                symbol,
+                &variables,
+            )
+        };
         let fits: Option<Vec<Fit<'_>>> = arguments
             .iter()
             .enumerate()
@@ -1207,7 +1537,7 @@ impl Index<'_> {
                 };
                 match parameters.get(place) {
                     Some(parameter) if !parameter.ends_with("...") => {
-                        Some((passes(argument, parameter)?, *parameter))
+                        Some((passes(argument, parameter, at)?, *parameter))
                     }
                     // Each further argument is an element, a single one may be the array.
                     _ if last.ends_with("...") => {
@@ -1224,6 +1554,24 @@ impl Index<'_> {
                                 }
                                 Argument::Type("ReadOnlySpan" | "Span", _) if csharp && array => {
                                     None
+                                }
+                                // `params IEnumerable<Row> rows` takes any such list, each kind of
+                                // list also its elements.
+                                Argument::Type(..) if csharp => {
+                                    let item = if array {
+                                        list.trim_end_matches('?').strip_suffix("[]")
+                                    } else {
+                                        list.split_once('<').and_then(|(_, rest)| {
+                                            rest.trim_end_matches('?').strip_suffix('>')
+                                        })
+                                    };
+                                    let item = item.map(|item| item.trim_end_matches('?'))?;
+                                    let head = if array { "?" } else { head };
+                                    let whole =
+                                        (head != "?").then(|| passes(argument, head, at)).flatten();
+                                    let item = item.split('<').next().unwrap_or(item);
+                                    let one = passes(argument, csharp_type(simple(item)), at);
+                                    Some((whole.into_iter().chain(one).max()?, last))
                                 }
                                 _ => Some((POSSIBLE, last)),
                             };
@@ -1245,8 +1593,8 @@ impl Index<'_> {
                                 }
                             }
                             // In C# the element decides like a parameter of its own.
-                            _ if csharp => passes(argument, element)?,
-                            _ => passes(argument, element)?.min(WRAPPED),
+                            _ if csharp => passes(argument, element, at)?,
+                            _ => passes(argument, element, at)?.min(WRAPPED),
                         };
                         Some((fit, last))
                     }
@@ -1254,9 +1602,106 @@ impl Index<'_> {
                 }
             })
             .collect();
-        Some(taking(fits?, types, spare))
+        let mut fits = fits?;
+        let bounds = if csharp && !own.is_empty() {
+            constraints(&candidate.signature)
+        } else {
+            Vec::new()
+        };
+        for (variable, bounds) in bounds {
+            for (at, argument) in arguments.iter().enumerate() {
+                let written = types.get(at).copied().unwrap_or_default();
+                if !type_words(written).any(|word| word == variable) {
+                    continue;
+                }
+                let alone = type_words(written).eq([variable]) && !written.contains(['<', '[']);
+                let met = |bound: &&str| {
+                    alone
+                        .then(|| self.meets(argument, bound, symbol, |to| passes(argument, to, at)))
+                        .flatten()
+                };
+                let met: Vec<Option<bool>> = bounds.iter().map(met).collect();
+                if met.contains(&Some(false)) {
+                    return None;
+                }
+                if met.contains(&None) {
+                    fits[at].0 = UNSEEN;
+                }
+            }
+        }
+        Some(taking(fits, types, spare))
     }
 
+    /// Whether an argument is what `where T : bound` asks of `T`; nothing where the project does not
+    /// show it.
+    fn meets(
+        &self,
+        argument: &Argument<'_>,
+        bound: &str,
+        method: u32,
+        passes: impl Fn(&str) -> Option<u8>,
+    ) -> Option<bool> {
+        let bound = bound.trim_end_matches('?');
+        let value = match argument {
+            Argument::Type(name, class) => self.is_value(name, *class),
+            _ => None,
+        };
+        let maybe = matches!(argument, Argument::Nullable(..));
+        match bound {
+            "notnull" | "default" => Some(true),
+            "class" if maybe => Some(false),
+            "class" => value.map(|value| !value),
+            "struct" if maybe || *argument == Argument::Null => Some(false),
+            "struct" => value,
+            "unmanaged" => value.filter(|value| !value),
+            "new()" => value.filter(|value| *value),
+            _ => {
+                let name = simple(bound.split('<').next().unwrap_or(bound));
+                let file = self.symbols[method as usize].file;
+                let scope = Some(method - self.base[file as usize]);
+                self.resolve_type(file, None, scope, name)?;
+                match passes(name) {
+                    None => Some(false),
+                    // `IEntity<int>` is not every `IEntity<T>`.
+                    Some(fit) => (fit > WRAPPED && !bound.contains('<')).then_some(true),
+                }
+            }
+        }
+    }
+
+    /// Whether a type of C# holds a value, so that it is never `null`; nothing for one of a library
+    /// whose name does not tell.
+    fn is_value(&self, name: &str, class: u32) -> Option<bool> {
+        if class != NONE {
+            let symbol = &self.symbols[class as usize];
+            let head = before_type(&symbol.signature, &symbol.name);
+            let stated = head.split_whitespace().any(|word| word == "struct");
+            return Some(stated || matches!(symbol.kind, SymKind::Struct | SymKind::Enum));
+        }
+        if name.starts_with(['#', '(']) || is_primitive(name) || STRUCTS.contains(&name) {
+            return Some(true);
+        }
+        let interface = name
+            .strip_prefix('I')
+            .is_some_and(|rest| rest.starts_with(char::is_uppercase));
+        let class = interface
+            || name.ends_with("[]")
+            || is_platform(name)
+            || delegate(name).is_some()
+            || matches!(name, "Delegate" | "ValueType");
+        class.then_some(false)
+    }
+
+    /// What `name?` of C# holds: a class can be nothing anyway.
+    fn nullable<'t>(&self, name: &'t str, class: u32) -> Argument<'t> {
+        match self.is_value(name, class) {
+            Some(true) => Argument::Nullable(name, class),
+            Some(false) => Argument::Type(name, class),
+            None => Argument::Unknown,
+        }
+    }
+
+    /// How well an argument fits a parameter, given by the name of its type and as it is written.
     #[allow(
         clippy::too_many_arguments,
         reason = "both ends of one conversion with their files"
@@ -1267,7 +1712,7 @@ impl Index<'_> {
         imports: &Imports,
         reference: &Ref,
         argument: &Argument<'_>,
-        parameter: &str,
+        (parameter, whole): (&str, &str),
         candidate: u32,
         variables: &[&str],
     ) -> Option<u8> {
@@ -1275,12 +1720,35 @@ impl Index<'_> {
         let target_file = self.symbols[candidate as usize].file;
         let target_scope = candidate - self.base[target_file as usize];
         let csharp = self.file_type(target_file) == Some(FileType::CSharp);
+        // `int?` of C#
+        let (parameter, optional) = match parameter.strip_suffix('?') {
+            Some(plain) if !plain.is_empty() => (plain, true),
+            _ => (parameter, false),
+        };
         // `jakarta.inject.Provider` of a library beside a `Provider` of the project
         let written = parameter;
-        let parameter = if csharp { written } else { simple(written) };
+        let parameter = if csharp {
+            csharp_type(written)
+        } else {
+            simple(written)
+        };
         let open = variables.contains(&parameter) || is_variable(parameter);
+        // Whether the parameter is a value that has to be there.
+        let filled = || {
+            let class = self.held_class(target_file, None, Some(target_scope), written);
+            let value = self.is_value(parameter, class);
+            if optional || open { Some(false) } else { value }
+        };
         let (given, class) = match argument {
             Argument::Unknown => return Some(POSSIBLE),
+            Argument::Null if csharp => {
+                return match filled() {
+                    Some(true) => None,
+                    Some(false) => Some(POSSIBLE),
+                    // A type of a library can be a `struct`.
+                    None => Some(UNSEEN),
+                };
+            }
             Argument::Null => return (!is_primitive(parameter)).then_some(POSSIBLE),
             Argument::Function(count) => {
                 let takes = csharp
@@ -1311,25 +1779,54 @@ impl Index<'_> {
                 };
                 return (!value && !class).then_some(POSSIBLE);
             }
-            Argument::Type(name, class) => (*name, *class),
-        };
-        // A number in the text: `small` fits every type of number, `constant` maybe.
-        let (given, constant) = match given {
-            "small" => ("int", Some(true)),
-            "constant" => ("int", Some(false)),
-            _ => (given, None),
+            Argument::Nullable(..) if csharp && filled() == Some(true) => return None,
+            Argument::Type(name, class) | Argument::Nullable(name, class) => (*name, *class),
         };
         let language = self.file_type(file);
+        let constant = given
+            .strip_prefix('#')
+            .and_then(|value| value.parse::<i128>().ok());
+        let given = constant.map_or(given, |value| {
+            number_type(value, language == Some(FileType::CSharp))
+        });
+        // `int` becomes `int?`, which `int?` is.
+        let wraps = csharp
+            && optional
+            && matches!(argument, Argument::Type(..))
+            && self.is_value(given, class) == Some(true);
         if csharp && open {
-            return Some(GENERIC);
+            // A span stands on the stack and is no type argument.
+            return (!matches!(given, "Span" | "ReadOnlySpan")).then_some(GENERIC);
         }
-        let delegate = csharp && parameter.split('<').next() == Some(given);
+        if csharp && given == "Span" && parameter == "ReadOnlySpan" {
+            return Some(ABOVE);
+        }
+        // No list of the platform but an array becomes a span.
+        if csharp
+            && matches!(parameter, "Span" | "ReadOnlySpan")
+            && matches!(given, "IEnumerable" | "List" | "Dictionary" | "HashSet")
+        {
+            return None;
+        }
+        // Nothing but a function becomes a delegate.
+        let head = parameter.split('<').next().unwrap_or(parameter);
+        if csharp
+            && given != head
+            && !matches!(given, "Object" | "Delegate" | "MulticastDelegate")
+            && (delegate(parameter).is_some()
+                || self
+                    .declared_delegate(target_file, target_scope, written)
+                    .is_some())
+        {
+            return None;
+        }
+        let delegate = csharp && head == given;
         let same = given == parameter
             && (csharp
                 || primitive(given).is_some()
                 || self.means_same(file, imports, reference, (given, class), candidate, written));
         if same || delegate {
-            return Some(SAME);
+            return Some(if wraps { WRAPPED } else { SAME });
         }
         // `(Row) -> Unit` takes no value, a cut signature shows no type.
         if parameter == "Function" {
@@ -1339,10 +1836,14 @@ impl Index<'_> {
             return Some(POSSIBLE);
         }
         if parameter == "Object" || open {
-            return Some(POSSIBLE);
+            // Java unpacks an `Integer` only where nothing takes it as it is.
+            let packed = language == Some(FileType::Java)
+                && PRIMITIVES.iter().any(|(_, boxed)| *boxed == given);
+            return Some(if packed { WRAPPED + 1 } else { POSSIBLE });
         }
         // A value of a type parameter is any class, but no number and no array.
-        if class == NONE && self.is_type_variable(file, given) {
+        let named = self.types_by_name.contains_key(given);
+        if class == NONE && !named && self.is_type_variable(file, given) {
             let closed = primitive(parameter).is_some()
                 || FINAL.contains(&parameter)
                 || parameter.ends_with("[]");
@@ -1352,11 +1853,17 @@ impl Index<'_> {
             || language == Some(FileType::CSharp) && csharp_wider(given).is_some();
         if numeric {
             let declared = self.resolve_type(target_file, None, Some(target_scope), written);
-            let made = declared.is_some_and(|(types, _)| self.converts(&[], given, &types));
+            let made = declared.is_some_and(|(types, _)| {
+                // `0` is a value of every enum of C#.
+                let zero = csharp && constant == Some(0);
+                let listed = |&class: &u32| self.symbols[class as usize].kind == SymKind::Enum;
+                zero && types.iter().any(listed) || self.converts(&[], given, &types, whole)
+            });
             return number_fit(language, given, constant, parameter)
+                .map(|fit| if wraps { fit.min(WRAPPED) } else { fit })
                 .or_else(|| made.then_some(WRAPPED));
         }
-        if csharp && class != NONE && self.converts(&[class], parameter, &[]) {
+        if csharp && class != NONE && self.converts(&[class], "", &[], parameter) {
             return Some(WRAPPED);
         }
         if csharp && csharp_wider(parameter).is_some() {
@@ -1395,6 +1902,7 @@ impl Index<'_> {
                     return None;
                 }
                 let of = Argument::Type(of, NONE);
+                let to = (to, "");
                 return self.passes(file, imports, reference, &of, to, candidate, variables);
             }
             (Some(_), None) if csharp && !ARRAY.contains(&parameter) => {
@@ -1422,19 +1930,26 @@ impl Index<'_> {
                 let types = self
                     .resolve_type(target_file, None, Some(target_scope), written)?
                     .0;
-                self.converts(&[], given, &types).then_some(WRAPPED)
+                self.converts(&[], given, &types, whole).then_some(WRAPPED)
             });
         }
         let wanted = self.resolve_type(target_file, None, Some(target_scope), written);
         let wanted: Option<Ids> = wanted.map(|(wanted, _)| wanted);
-        let made = wanted.as_deref().is_some_and(|wanted| {
-            self.converts(known.as_deref().unwrap_or_default(), given, wanted)
-        });
+        let made = csharp
+            && wanted.as_deref().is_some_and(|wanted| {
+                self.converts(known.as_deref().unwrap_or_default(), given, wanted, whole)
+            });
         match (known, wanted) {
             // A class of the platform never extends one of the project.
             (None, Some(_)) if made => Some(WRAPPED),
             (None, Some(wanted)) => match imports.names.get(given) {
-                Some(Target::External(library)) if library.is_empty() => None,
+                Some(Target::External(library))
+                    if library.is_empty()
+                        || library.starts_with("java.")
+                        || library.starts_with("javax.") =>
+                {
+                    None
+                }
                 // A class of code that is not here can extend one of the project.
                 Some(Target::External(_)) => self.extensible(&wanted).then_some(POSSIBLE),
                 _ => match self.types_by_name.get(given) {
@@ -1446,6 +1961,16 @@ impl Index<'_> {
                     None => (!is_platform(given) && self.extensible(&wanted)).then_some(POSSIBLE),
                 },
             },
+            // Several classes of the project have the name: one of them has to fit.
+            (None, None) if !self.is_outside(imports, given) => {
+                match self.types_by_name.get(given) {
+                    Some(classes) => classes
+                        .iter()
+                        .any(|&class| self.inherits(&[class], written, None).is_some())
+                        .then_some(POSSIBLE),
+                    None => Some(POSSIBLE),
+                }
+            }
             (None, None) => Some(POSSIBLE),
             (Some(known), wanted) => self
                 .inherits(&known, written, wanted.as_deref())
@@ -1477,9 +2002,30 @@ impl Index<'_> {
     }
 
     /// Whether a class of C# declares that a type becomes another one without a cast: `from` is
-    /// given by its classes or its name, `to` by its classes, a number by `from` alone.
-    fn converts(&self, from: &[u32], name: &str, to: &[u32]) -> bool {
-        from.iter().chain(to).any(|&class| {
+    /// given by its classes or its name, `to` by its classes and as it is `written`, a number by
+    /// that alone. A number and a class may be widened first, a number also behind it.
+    fn converts(&self, from: &[u32], name: &str, to: &[u32], written: &str) -> bool {
+        let mut above = from.to_vec();
+        let mut at = 0;
+        while let Some(&class) = above.get(at) {
+            at += 1;
+            for &parent in self.supertypes.get(&class).into_iter().flatten() {
+                if !above.contains(&parent) {
+                    above.push(parent);
+                }
+            }
+        }
+        // `Row` of `Result<Row>`
+        let written = written.trim_end_matches('?');
+        let arguments = written
+            .split_once('<')
+            .and_then(|(_, list)| list.strip_suffix('>'))
+            .map(split_list)
+            .unwrap_or_default();
+        let widened = |from: &str, to: &str| {
+            from == to || csharp_wider(from).is_some_and(|wider| wider.contains(&to))
+        };
+        above.iter().chain(to).any(|&class| {
             let symbol = &self.symbols[class as usize];
             let index = class - self.base[symbol.file as usize];
             let kind = facts::SourceIdentityKind::Conversions;
@@ -1491,13 +2037,21 @@ impl Index<'_> {
                     .iter()
                     .any(|&class| self.symbols[class as usize].name.as_str() == name)
             };
+            let variables = csharp_variables(&symbol.signature, &symbol.name);
             lines.into_iter().flat_map(str::lines).any(|line| {
                 line.split_once('\t').is_some_and(|(before, behind)| {
-                    if to.is_empty() {
-                        behind == name
+                    // `implicit operator Result<T>(T value)`
+                    let argument = variables.iter().position(|variable| *variable == before);
+                    let argument = argument.and_then(|at| arguments.get(at));
+                    let before = argument.map_or(before, |argument| {
+                        csharp_type(simple(argument.split('<').next().unwrap_or(argument)))
+                    });
+                    let gives = if to.is_empty() {
+                        widened(behind, written)
                     } else {
-                        (before == name || named(from, before)) && named(to, behind)
-                    }
+                        named(to, behind)
+                    };
+                    gives && (widened(name, before) || named(above.as_slice(), before))
                 })
             })
         })
@@ -1576,7 +2130,10 @@ impl Index<'_> {
                 .get(&class)
                 .map_or(&[][..], |ids| ids.as_slice());
             let symbol = &self.symbols[class as usize];
-            let stated = if matches!(
+            // The parents of the project are known by their classes.
+            let stated = if wanted.is_some() {
+                Vec::new()
+            } else if matches!(
                 self.file_type(symbol.file),
                 Some(FileType::CSharp | FileType::Kotlin)
             ) {
@@ -1647,6 +2204,7 @@ fn written_type(parameter: &str, colon: bool) -> &str {
     }
     if names_parameter(text) {
         text.trim_end_matches(|ch: char| !ch.is_whitespace() && !matches!(ch, '.' | '>' | ']'))
+            .trim_end()
     } else {
         text
     }
@@ -1725,40 +2283,38 @@ fn csharp_wider(name: &str) -> Option<&'static [&'static str]> {
 }
 
 /// How a number or truth value fits a parameter that is none of the types above all others.
-/// `constant` tells of a number in the text whether it fits each type.
+/// `constant` is the value of a number in the text.
 fn number_fit(
     language: Option<FileType>,
     given: &str,
-    constant: Option<bool>,
+    constant: Option<i128>,
     parameter: &str,
 ) -> Option<u8> {
-    /// The types that a constant of C# becomes, the best first; `long` is the first that every one
-    /// fits.
+    /// The types that a constant `int` or `long` of C# becomes, the best first.
     const CONSTANT: [&str; 10] = [
         "sbyte", "byte", "short", "ushort", "uint", "long", "ulong", "float", "double", "decimal",
     ];
-    const FIRST_WIDE: u8 = 5;
     let boxed = PRIMITIVES.iter().find(|(plain, _)| *plain == given);
     let shared = matches!(parameter, "Comparable" | "Serializable")
         || parameter == "Number" && !matches!(given, "char" | "boolean");
     match language {
         Some(FileType::CSharp) => {
-            // `int?` takes what `int` takes.
-            let nullable = PRIMITIVES.iter().find(|(_, boxed)| *boxed == parameter);
-            let target = nullable.map_or(parameter, |(plain, _)| *plain);
-            let place = |types: &[&str]| types.iter().position(|wide| *wide == target);
-            let fit = if target == given {
+            let place = |types: &[&str]| types.iter().position(|wide| *wide == parameter);
+            let narrowed = constant.filter(|_| matches!(given, "int" | "long"));
+            let fit = if parameter == given {
                 Some(SAME)
-            } else if let Some(small) = constant {
-                place(&CONSTANT).map(|at| {
-                    let narrow = at < usize::from(FIRST_WIDE) || target == "ulong";
-                    let at = if narrow && !small {
-                        FIRST_WIDE
-                    } else {
-                        at as u8
-                    };
-                    WIDER - at
-                })
+            } else if let Some(value) = narrowed {
+                let holds = match parameter {
+                    "sbyte" => i8::try_from(value).is_ok(),
+                    "byte" => u8::try_from(value).is_ok(),
+                    "short" => i16::try_from(value).is_ok(),
+                    "ushort" => u16::try_from(value).is_ok(),
+                    "uint" => u32::try_from(value).is_ok(),
+                    "ulong" => u64::try_from(value).is_ok(),
+                    _ => true,
+                };
+                let at = place(&CONSTANT).filter(|_| holds);
+                at.map(|at| WIDER - at as u8)
             } else {
                 csharp_wider(given)
                     .and_then(place)
@@ -1778,7 +2334,6 @@ fn number_fit(
                     | "nint"
                     | "nuint"
             );
-            let fit = fit.map(|fit| if nullable.is_some() { WRAPPED } else { fit });
             fit.or_else(|| other.then_some(POSSIBLE))
         }
         // Kotlin widens no value, only a number in the text takes the type that is asked for.
@@ -1789,7 +2344,12 @@ fn number_fit(
                 Some(SAME)
             } else if boxed.is_some_and(|(_, boxed)| *boxed == parameter) {
                 Some(WRAPPED)
-            } else if constant.is_some() && matches!(target, "byte" | "short" | "long") {
+            } else if constant.is_some_and(|value| match target {
+                "byte" => i8::try_from(value).is_ok(),
+                "short" => i16::try_from(value).is_ok(),
+                "long" => true,
+                _ => false,
+            }) {
                 Some(POSSIBLE + 1)
             } else {
                 shared.then_some(POSSIBLE)
@@ -1832,6 +2392,23 @@ fn is_platform(name: &str) -> bool {
         || matches!(
             name,
             "Array"
+                | "Annotation"
+                | "Calendar"
+                | "Constructor"
+                | "Date"
+                | "Duration"
+                | "Field"
+                | "GenericArrayType"
+                | "Instant"
+                | "LocalDate"
+                | "LocalDateTime"
+                | "Locale"
+                | "Method"
+                | "ParameterizedType"
+                | "Thread"
+                | "TypeVariable"
+                | "WildcardType"
+                | "System"
                 | "CancellationToken"
                 | "CultureInfo"
                 | "DateOnly"
@@ -1861,7 +2438,6 @@ fn is_platform(name: &str) -> bool {
                 | "StringBuffer"
                 | "Task"
                 | "TextWriter"
-                | "Thread"
                 | "Throwable"
                 | "TimeSpan"
                 | "Triple"
@@ -1875,12 +2451,8 @@ fn is_platform(name: &str) -> bool {
 fn either<'t>(left: Argument<'t>, right: Argument<'t>) -> Argument<'t> {
     match (left, right) {
         _ if left == right => left,
-        (Argument::Null, Argument::Type(name, class))
-        | (Argument::Type(name, class), Argument::Null) => {
-            // `c ? 1 : null` is an `Integer`.
-            let boxed = PRIMITIVES.iter().find(|(plain, _)| *plain == name);
-            Argument::Type(boxed.map_or(name, |(_, boxed)| *boxed), class)
-        }
+        (Argument::Null, value @ Argument::Type(..))
+        | (value @ Argument::Type(..), Argument::Null) => value,
         (Argument::Type(left, _), Argument::Type(right, _)) if left == right => {
             Argument::Type(left, NONE)
         }
@@ -1898,6 +2470,17 @@ fn arithmetic<'t>(
     parts: impl Iterator<Item = Argument<'t>>,
 ) -> Argument<'t> {
     let everywhere = matches!(language, Some(FileType::Java | FileType::CSharp));
+    let csharp = language == Some(FileType::CSharp);
+    let parts = parts.map(|part| match part {
+        Argument::Type(name, class) => {
+            let value = name.strip_prefix('#').and_then(|value| value.parse().ok());
+            Argument::Type(
+                value.map_or(name, |value| number_type(value, csharp)),
+                class,
+            )
+        }
+        part => part,
+    });
     let parts: smallvec::SmallVec<[Argument<'_>; 4]> = parts.collect();
     let is = |part: &Argument<'_>, name: &str| matches!(part, Argument::Type(it, _) if *it == name);
     let text = Argument::Type("String", NONE);
@@ -1907,15 +2490,9 @@ fn arithmetic<'t>(
     if parts.iter().any(|part| is(part, "String")) {
         return if everywhere { text } else { Argument::Unknown };
     }
-    let constant = |part: &Argument<'_>| is(part, "small") || is(part, "constant");
-    if language == Some(FileType::CSharp) && parts.iter().all(constant) {
-        return Argument::Type("constant", NONE);
-    }
     if language == Some(FileType::Kotlin) && parts.iter().any(|part| is(part, "char")) {
         let letter = parts.first().is_some_and(|part| is(part, "char"))
-            && parts[1..]
-                .iter()
-                .all(|part| constant(part) || is(part, "int"));
+            && parts[1..].iter().all(|part| is(part, "int"));
         return if letter {
             Argument::Type("char", NONE)
         } else {
@@ -1935,11 +2512,27 @@ fn wider(left: &str, right: &str) -> Option<&'static str> {
     let place = |name: &str| {
         let boxed = PRIMITIVES.iter().find(|(_, boxed)| *boxed == name);
         match boxed.map_or(name, |(plain, _)| *plain) {
-            "byte" | "short" | "char" | "small" | "constant" => Some(0),
+            "byte" | "short" | "char" => Some(0),
             plain => ORDER.iter().position(|wide| *wide == plain),
         }
     };
     ORDER.get(place(left)?.max(place(right)?)).copied()
+}
+
+/// What `[OverloadResolutionPriority(1)]` states.
+fn priority(signature: &str) -> i32 {
+    signature
+        .split_once("OverloadResolutionPriority(")
+        .and_then(|(_, rest)| rest.split(')').next()?.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Methods of a class of Java or .NET that give an object of it.
+fn is_factory(step: &str) -> bool {
+    matches!(
+        step,
+        "getInstance()" | "of()" | "allOf()" | "noneOf()" | "copyOf()" | "now()"
+    )
 }
 
 /// The type of a step on a class of the platform, which the project cannot show.
@@ -1949,6 +2542,8 @@ fn platform_result(class: &str, step: &str) -> Option<&'static str> {
         return match (class, step) {
             ("String", "Length") => Some("int"),
             ("Math", "PI" | "E") => Some("double"),
+            ("Console", "Out" | "Error") => Some("TextWriter"),
+            ("Encoding", "UTF8" | "ASCII" | "Unicode" | "Default" | "Latin1") => Some("Encoding"),
             (_, "Message") if failure => Some("String"),
             _ => None,
         };
@@ -1997,6 +2592,8 @@ fn platform_result(class: &str, step: &str) -> Option<&'static str> {
         ("ZoneOffset", "getTotalSeconds") => "int",
         ("InetAddress", "getHostAddress" | "getHostName") => "String",
         ("File", "getName" | "getPath" | "getAbsolutePath") => "String",
+        ("ParameterizedType", "getActualTypeArguments") => "Type[]",
+        ("Method" | "Field" | "Constructor" | "Class", "getAnnotations") => "Annotation[]",
         ("Principal" | "Thread", "getName") | ("URL", "toExternalForm") => "String",
         ("Arrays", "asList") | ("List", "of" | "copyOf") => "List",
         ("Collections", "emptyList" | "singletonList" | "unmodifiableList") => "List",
@@ -2034,6 +2631,13 @@ fn named(form: &str) -> (Option<&str>, &str) {
         Some((name, form)) => (Some(name), form),
         None => (None, form),
     }
+}
+
+/// `Store` of `Load(this Store store, int id)`, the type that a method of C# extends.
+fn csharp_extended<'t>(signature: &'t str, name: &str) -> Option<&'t str> {
+    let first = *parameter_list(signature, name, false)?.first()?;
+    first.strip_prefix("this ")?;
+    csharp_parameters(signature, name)?.first().copied()
 }
 
 /// `KClass` of `fun KClass<*>.asTypeName()`, the type that a Kotlin function extends.
@@ -2339,15 +2943,9 @@ fn csharp_parameters<'t>(signature: &'t str, name: &str) -> Option<Vec<&'t str>>
             } else {
                 text
             };
+            let marked = written;
             let nullable = written.ends_with('?');
             let written = written.trim_end_matches('?');
-            // `int?` takes `null`, `int` does not.
-            let boxed = PRIMITIVES
-                .iter()
-                .find(|(plain, _)| *plain == csharp_type(written));
-            if let Some((_, boxed)) = boxed.filter(|_| nullable && !list) {
-                return Some(*boxed);
-            }
             if list {
                 let element = written.strip_suffix("[]").unwrap_or("?");
                 return Some(match element.trim_end_matches('?') {
@@ -2364,7 +2962,24 @@ fn csharp_parameters<'t>(signature: &'t str, name: &str) -> Option<Vec<&'t str>>
                 return Some(written);
             }
             let end = written.find('<').unwrap_or(written.len());
-            Some(csharp_type(simple(&written[..end])))
+            let class = csharp_type(simple(&written[..end]));
+            // `int?` takes `null`, `int` does not.
+            if nullable && end == written.len() && !matches!(class, "String" | "Object") {
+                return Some(simple(marked));
+            }
+            Some(class)
+        })
+        .collect()
+}
+
+/// The type parameters of a C# method with what `where` asks of them.
+fn constraints(signature: &str) -> Vec<(&str, Vec<&str>)> {
+    let clauses = signature.split(" where ").skip(1);
+    clauses
+        .filter_map(|clause| clause.split_once(':'))
+        .map(|(variable, bounds)| {
+            let bounds = bounds.split(" =>").next().unwrap_or(bounds);
+            (variable.trim(), split_list(bounds))
         })
         .collect()
 }
@@ -2574,9 +3189,9 @@ mod tests {
             (
                 "final Map<String, Row> rows",
                 false,
-                "final Map<String, Row> ",
+                "final Map<String, Row>",
             ),
-            ("this Store<A> store = null", false, "this Store<A> "),
+            ("this Store<A> store = null", false, "this Store<A>"),
             ("Action<Row, int>", false, "Action<Row, int>"),
             ("rows: List<Row> = null", true, "List<Row>"),
         ] {
