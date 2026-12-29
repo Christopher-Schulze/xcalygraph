@@ -418,7 +418,10 @@ impl Index<'_> {
                         csharp_extended(header, &reference.name)
                             .filter(|_| !self.names_class_of(reference, symbol))
                     } else {
-                        extended(&self.symbols[symbol as usize].signature, &reference.name)
+                        let candidate = &self.symbols[symbol as usize];
+                        (self.file_type(candidate.file) == Some(FileType::Kotlin))
+                            .then(|| extended(&candidate.signature, &reference.name))
+                            .flatten()
                     };
                     extended.is_none_or(|parameter| {
                         let variables = if csharp {
@@ -443,8 +446,13 @@ impl Index<'_> {
                 })
                 .collect();
             // `[OverloadResolutionPriority(1)]`: only the highest ones take part.
-            let priority =
-                |taking: &Taking<'_>| priority(&self.symbols[taking.symbol as usize].signature);
+            let priority = |taking: &Taking<'_>| {
+                if csharp {
+                    priority(&self.symbols[taking.symbol as usize].signature)
+                } else {
+                    0
+                }
+            };
             let highest = fitting.iter().map(priority).max().unwrap_or(0);
             let fitting: Vec<Taking<'_>> = fitting
                 .into_iter()
@@ -1072,12 +1080,14 @@ impl Index<'_> {
             };
         };
         let value = self.path_value(file, imports, reference, path, marked);
+        #[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
         if value == Argument::Unknown
             && self.has_flow(file)
             && let Some((name, class)) = self.flow_argument(file, imports, reference, path)
         {
             return Argument::Type(shared_name(csharp, name), class);
         }
+        #[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
         if value == Argument::Unknown
             && csharp
             && self.flow_names_method(file, imports, reference, path)

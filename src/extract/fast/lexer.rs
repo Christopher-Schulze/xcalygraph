@@ -2210,9 +2210,9 @@ impl<'a> Iterator for Lexer<'a> {
                     }) = self.elements.last_mut()
                         && *substitutions == self.subst_depths.len()
                     {
+                        // A substitution around the element keeps its own count.
                         *depth += 1;
-                    }
-                    if let Some(depth) = self.subst_depths.last_mut() {
+                    } else if let Some(depth) = self.subst_depths.last_mut() {
                         *depth += 1;
                     }
                     let start = self.pos;
@@ -2234,7 +2234,6 @@ impl<'a> Iterator for Lexer<'a> {
                         if *depth == 0 {
                             self.elements.pop();
                         }
-                        // A substitution around the element keeps its own count.
                         return Some(self.emit(Tok::Punct, start, line, false));
                     }
                     let closes = self.subst_depths.last().is_some_and(|depth| *depth == 1);

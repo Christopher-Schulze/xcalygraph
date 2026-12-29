@@ -1007,6 +1007,7 @@ mod tests {
     #[cfg(feature = "lang-go")]
     const FIXTURES: &[&str] = &[
         "package p\nfunc F() {}\n",
+        "package p\nfunc f(l, r Row) {\nrows[[2]int64{l, r}] = true\nif row, ok := rows[[2]Row{l, r}]; ok { use(row) }\n_ = names[[...]string{Limit}]\nload[[]int](l)\nload[[2]Row](r)\nload[[]struct{ a Row }](l)\n}\nvar rows map[[2]int64]bool\ntype Row struct{}\n",
         "package p\nimport \"fmt\"\nvar _ = fmt.Sprint\nfunc F() { fmt.Println(1) }\n",
         "package p\nimport (\n\"os\"\n. \"strings\"\nalias \"net/http\"\n_ \"embed\"\n)\nvar _ = os.Getenv\n",
         "package p\ntype T struct { X int; string; *U }\ntype U struct{}\n",
@@ -1303,6 +1304,18 @@ mod tests {
 
     #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]
     const TS_FIXTURES: &[(&str, &str)] = &[
+        (
+            "nested.tsx",
+            "const a = `${(\n  <Row a={() => { return { b: `${c({ d })}` } }}>{() => { load({}) }}</Row>\n).toString()} ${{ a }.a}`;\nfunction after() { return a }\n",
+        ),
+        (
+            "x.ts",
+            "type Last<T> = T extends [...string[], infer L extends string] ? L : never\ntype Host<T> = T extends [infer A extends Row, infer B extends Row | Page[]] ? [A, B] : T\ntype Bare<T> = T extends infer U extends Row ? U : never\ntype Deep<T> = T extends (infer U extends Row extends Page ? A : B) ? U : never\ntype Part<T> = T extends Box<infer U extends keyof Row> ? Box<U> : { a: Row }\n",
+        ),
+        (
+            "x.ts",
+            "interface Get<E> {\n  // First.\n  <K extends keyof E>(key: K): E[K]\n  /** Second. */\n  <K extends string>(key: K): Row // last\n\t<K>(): [K, Row]\n  (key: Row): Row\n}\ntype Use = {\n  <T>(a: T): { b: T }\n  <T = undefined>(b: Row): Row\n}\nclass Row { get: Get<Row>; f(a: { <T>(b: T): T\n  <U>(c: U): Row }): Row { return a(this) } }\n",
+        ),
         (
             "elements.tsx",
             "import { Theme, Row, Page as P } from './a';\nconst Ctx = createContext(1);\nexport function View({ rows, on, ...rest }: Props) {\n  const list = rows.map(row => <Row key={row.id} data-id=\"a 'b'\" {...rest} onClick={() => on(row)} />);\n  if (rows.length < 2 && on) { return <></>; }\n  return (\n    <Theme.Provider value={rest}>\n      {/* about */}\n      <P<Item> title='don\"t' icon={<Icon/>} hidden svg:href=\"x&amp;y\">\n        Don't // stop &amp; go `now` &nbsp; {on ? <b>yes</b> : `no ${<i>{rows}</i>}`} {on}\n        {}{...list}\n        <a.b.C /><lower-case>{list.map(function (x) { return <li>{x}</li>; })}</lower-case>\n      </P>\n    </Theme.Provider>\n  );\n}\nconst id = <T,>(value: T) => value;\nconst typed = <T extends Row>(value: T): T => value;\nconst regex = <p>{/a<b/.test(x)}</p>;\nView.defaultProps = { icon: <Icon size={2}/> };\n",
@@ -1844,6 +1857,16 @@ mod tests {
     #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]
     const TS_GRAMMAR_QUIRKS: &[(&str, &str)] = &[
         ("x.ts", "interface Box<in out T> { x: T }\n"),
+        // A semicolon is missing between other members than call signatures.
+        ("x.ts", "interface A {\n  a: B\n  <T>(b: T): T\n}\n"),
+        (
+            "x.ts",
+            "interface A {\n  <T>(b: T): T;\n  <U>(b: U): U\n  <V>(b: V): V\n}\n",
+        ),
+        (
+            "x.ts",
+            "interface A {\n  <T>(b: T): T\n  <U>(b: U): U\n}\nconst a = b\n  <c\n",
+        ),
         ("x.ts", "a[\"c\"]<T>();\n"),
         ("x.js", "process.env[\"X\"]();\n"),
         ("x.ts", "export { a }\nfrom \"b\";\n"),

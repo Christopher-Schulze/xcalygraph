@@ -60,6 +60,28 @@ pub fn extract(
         return None;
     }
     let text = std::str::from_utf8(source).ok()?;
+    if let Some(parsed) = read(path, text, text, &[], capture_sql, hooks) {
+        return Some(parsed);
+    }
+    if !is_typescript_path(path) {
+        return None;
+    }
+    // As the engine does when its tree has errors.
+    let (separated, overloads) = typescript::separated_overloads(source)?;
+    let separated = std::str::from_utf8(&separated).ok()?;
+    read(path, separated, text, &overloads, capture_sql, hooks)
+}
+
+/// Reads `text`. It differs from the `written` source by the semicolons at `overloads`.
+fn read(
+    path: &str,
+    text: &str,
+    written: &str,
+    overloads: &[usize],
+    capture_sql: bool,
+    hooks: &Hooks,
+) -> Option<Parsed> {
+    let source = text.as_bytes();
     let jsx = !matches!(path.rsplit('.').next(), Some("ts" | "mts" | "cts"));
     let tokens: Vec<Token> = Lexer::new_ts(source).collect();
     let foreign = |token: &Token| {
@@ -72,10 +94,11 @@ pub fn extract(
     };
     let ascii = source.is_ascii();
     gate("bad token");
-    if tokens
+    if let Some(token) = tokens
         .iter()
-        .any(|token| token.bad || !ascii && foreign(token))
+        .find(|token| token.bad || !ascii && foreign(token))
     {
+        super::given_up(token.start);
         return None;
     }
     gate("refused tokens");
@@ -96,6 +119,10 @@ pub fn extract(
         path,
         modules,
         src: text,
+        written,
+        overloads,
+        separated: 0,
+        overloaded: false,
         tokens,
         pairs,
         pos: 0,
@@ -159,7 +186,11 @@ pub fn extract(
         hook_calls: Vec::new(),
         iface_members: Vec::new(),
     };
-    if skim.file().is_err() {
+    // Each semicolon has to separate call signatures, or the source has another defect.
+    if skim.file().is_err()
+        || skim.separated != overloads.len()
+        || !overloads.is_empty() && !skim.overloaded
+    {
         super::given_up(
             skim.tokens
                 .get(skim.pos)
@@ -604,6 +635,13 @@ struct RawPart {
 struct Skim<'a> {
     path: &'a str,
     src: &'a str,
+    /// The source as it stands in the file, for the texts of facts.
+    written: &'a str,
+    /// Bytes of `src` where a semicolon stands for a blank, those read so far, and whether one
+    /// separates two signatures.
+    overloads: &'a [usize],
+    separated: usize,
+    overloaded: bool,
     tokens: Vec<Token>,
     /// Closing token index per opening bracket token.
     pairs: Vec<u32>,
@@ -981,7 +1019,7 @@ impl<'a> Skim<'a> {
     }
 
     fn slice(&self, start: usize, end: usize) -> &'a str {
-        self.src.get(start..end).unwrap_or_default()
+        self.written.get(start..end).unwrap_or_default()
     }
 
     fn token_at(&self, byte: usize) -> Option<&Token> {
@@ -3286,9 +3324,14 @@ impl<'a> Skim<'a> {
                     self.next_code()?;
                     let name = self.next_name()?;
                     self.emit_type_ref(self.text(&name), None, name.start as usize)?;
-                    // `infer U extends X` competes with the conditional around it.
+                    // `infer U extends X`: the grammar takes all that can follow for the bound,
+                    // and leaves the `?` to the conditional around it.
                     if self.at_word("extends") {
-                        return Err(());
+                        if self.newline_before_next() {
+                            return Err(());
+                        }
+                        self.next_code()?;
+                        self.parse_type()?;
                     }
                     Ok(self.plain_type(start))
                 }
@@ -6135,13 +6178,37 @@ impl<'a> Skim<'a> {
         Ok(())
     }
 
+    /// Skips a semicolon that stands before a generic call signature only for the grammar.
+    fn eat_overload_separator(&mut self) -> bool {
+        let ahead = !self.overloads.is_empty()
+            && self.peek_code().is_some_and(|token| {
+                self.overloads
+                    .binary_search(&(token.start as usize))
+                    .is_ok()
+            });
+        if ahead && self.eat_punct(b';') {
+            self.separated += 1;
+            return true;
+        }
+        false
+    }
+
     /// Members of an interface or object type up to the closing brace.
     fn parse_type_members(&mut self, interface: bool) -> SkimResult<Vec<IfaceMember>> {
         let mut members = Vec::new();
+        self.eat_overload_separator();
         while !self.eat_punct(b'}') {
             let member = self.parse_type_member(interface)?;
+            let call = matches!(member, IfaceMember::Call(_));
             members.push(member);
-            self.end_member(Ends::Type)?;
+            if self.eat_overload_separator() {
+                if !call {
+                    return Err(());
+                }
+                self.overloaded = true;
+            } else {
+                self.end_member(Ends::Type)?;
+            }
         }
         Ok(members)
     }

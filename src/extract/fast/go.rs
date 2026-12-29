@@ -1690,6 +1690,7 @@ impl<'a> Skim<'a> {
         let mut name = None;
         let mut plain = true;
         let mut types = false;
+        let mut literal_key = false;
         let mut previous = "[";
         let close = loop {
             let token = code.next()?;
@@ -1698,6 +1699,11 @@ impl<'a> Skim<'a> {
                 Tok::Punct => match text {
                     "[" | "(" | "{" => {
                         types |= previous == "[" && text == "[" && depth == 1 && name.is_none();
+                        // `rows[[2]int{a, b}]`: a literal is the key, no type argument.
+                        literal_key |= text == "{"
+                            && depth == 1
+                            && previous != "struct"
+                            && previous != "interface";
                         plain &= text == "[";
                         depth += 1;
                     }
@@ -1731,6 +1737,7 @@ impl<'a> Skim<'a> {
             .next()
             .is_some_and(|token| token.line == close.line && self.text(token) == "{");
         let argument = match name {
+            _ if literal_key => Argument::Value,
             _ if types => Argument::Types,
             Some((start, end)) if plain => Argument::Name(start, end),
             _ => Argument::Value,

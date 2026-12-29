@@ -177,16 +177,10 @@ pub(in crate::extract) fn known_syntax(source: &[u8]) -> std::borrow::Cow<'_, [u
     plain
 }
 
-/// The grammar refuses automatic semicolons before '<', even between generic
-/// call signatures. Retry only failed parses, borrowing all source text from
-/// the original buffer. A space before '<' can carry the separator without
-/// shifting any line, column or byte. Reject edits outside the members
-/// of interfaces and object types.
+/// Source with a semicolon in the blank before each `<` that begins a line, and the places of these
+/// semicolons. The grammar refuses automatic ones there, even between generic call signatures.
 #[cfg(feature = "lang-typescript")]
-pub(in crate::extract) fn recover_overloads(
-    parser: &mut tree_sitter::Parser,
-    source: &[u8],
-) -> Option<tree_sitter::Tree> {
+pub(in crate::extract) fn separated_overloads(source: &[u8]) -> Option<(Vec<u8>, Vec<usize>)> {
     let mut positions = Vec::new();
     for newline in memchr::memchr_iter(b'\n', source) {
         let start = newline + 1;
@@ -205,6 +199,17 @@ pub(in crate::extract) fn recover_overloads(
     for &offset in &positions {
         candidate[offset] = b';';
     }
+    Some((candidate, positions))
+}
+
+/// Retry only failed parses, borrowing all source text from the original buffer: the separators
+/// shift no line, column or byte. Reject edits outside the members of interfaces and object types.
+#[cfg(feature = "lang-typescript")]
+pub(in crate::extract) fn recover_overloads(
+    parser: &mut tree_sitter::Parser,
+    source: &[u8],
+) -> Option<tree_sitter::Tree> {
+    let (candidate, positions) = separated_overloads(source)?;
     let tree = parser.parse(&candidate, None)?;
     let root = tree.root_node();
     if root.has_error() {

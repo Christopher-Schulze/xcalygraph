@@ -5,8 +5,9 @@ pub mod container;
 pub mod derived;
 pub mod facts_codec;
 
+use std::cell::RefCell;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use xxhash_rust::xxh3::xxh3_64;
@@ -380,14 +381,29 @@ fn touch_stamp(path: &Path, previous: &fs::Metadata) -> io::Result<()> {
     Ok(())
 }
 
-fn deflate(bytes: &[u8]) -> io::Result<Vec<u8>> {
-    let mut encoder = flate2::write::DeflateEncoder::new(
-        Vec::with_capacity(bytes.len() / 2),
-        // A fifth smaller than the fastest level in the same time.
+thread_local! {
+    /// The state of a compressor is larger than most shards: each thread sets it up once.
+    static COMPRESSOR: RefCell<flate2::Compress> = RefCell::new(flate2::Compress::new(
+        // A fifth smaller than the fastest level in nearly the same time.
         flate2::Compression::new(4),
-    );
-    encoder.write_all(bytes)?;
-    encoder.finish()
+        false,
+    ));
+}
+
+fn deflate(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    COMPRESSOR.with_borrow_mut(|compressor| {
+        compressor.reset();
+        let mut out = Vec::with_capacity(bytes.len() / 2 + 64);
+        loop {
+            let read = usize::try_from(compressor.total_in()).map_err(io::Error::other)?;
+            let status =
+                compressor.compress_vec(&bytes[read..], &mut out, flate2::FlushCompress::Finish)?;
+            if status == flate2::Status::StreamEnd {
+                return Ok(out);
+            }
+            out.reserve(out.capacity());
+        }
+    })
 }
 
 fn inflate(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -479,6 +495,26 @@ mod tests {
             role,
             file_type,
         }
+    }
+
+    #[test]
+    fn a_kept_compressor_starts_anew() -> Result<(), Box<dyn std::error::Error>> {
+        let mut state = 7u64;
+        // Grows when packed.
+        let noise: Vec<u8> = std::iter::repeat_with(|| {
+            state = xxh3_64(&state.to_le_bytes());
+            state.to_le_bytes()
+        })
+        .take(40_000)
+        .flatten()
+        .collect();
+        let words = b"rows of the store ".repeat(9_000);
+        let first = deflate(&words)?;
+        for text in [noise.as_slice(), b"", b"row", &words] {
+            assert_eq!(inflate(&deflate(text)?).as_deref(), Some(text));
+        }
+        assert_eq!(deflate(&words)?, first);
+        Ok(())
     }
 
     #[test]

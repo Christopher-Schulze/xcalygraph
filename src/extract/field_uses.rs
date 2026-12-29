@@ -90,7 +90,7 @@ fn lexer(file_type: FileType, source: &[u8]) -> Lexer<'_> {
 /// `$"{row.Size}"`, `"$size"`.
 fn tokens(file_type: FileType, source: &str) -> Vec<Token> {
     let bytes = source.as_bytes();
-    let read = match file_type {
+    let read: Vec<Token> = match file_type {
         #[cfg(feature = "lang-csharp")]
         FileType::CSharp => super::fast::csharp_tokens::tokens(bytes),
         #[cfg(feature = "lang-dart")]

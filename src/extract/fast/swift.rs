@@ -183,6 +183,14 @@ fn swift_string_escapes_valid(text: &str, hashes: usize) -> bool {
             index += 1;
             continue;
         }
+        // Blanks may stand between the backslash and the end of the line that it joins.
+        let blanks = bytes[after..]
+            .iter()
+            .take_while(|byte| matches!(byte, b' ' | b'\t'))
+            .count();
+        if matches!(bytes.get(after + blanks), Some(b'\n' | b'\r')) {
+            after += blanks;
+        }
         match bytes.get(after) {
             Some(b'0' | b'\\' | b't' | b'n' | b'r' | b'"' | b'\'' | b'(' | b'\n') => {
                 index = after + 1;
@@ -1072,7 +1080,9 @@ impl<'a> Skim<'a> {
     fn is_binary(&self, index: usize, end: usize) -> bool {
         let left = self.adjacent(index);
         let right = self.adjacent(end) && !self.closes(end);
-        left == right || left && !self.closes(end)
+        // `start...` at the end of a line has no upper bound.
+        let open = self.operator(index, end) == "..." && self.gap_before(end);
+        left == right || left && !self.closes(end) && !open
     }
 
     fn operator(&self, index: usize, end: usize) -> &'a str {
@@ -1294,8 +1304,10 @@ impl<'a> Skim<'a> {
             if self.at(b'<') && self.adjacent(self.pos) {
                 count = self.type_arguments()?;
             } else if self.at(b'.')
-                && (declared || self.adjacent(self.pos))
                 && self.is_word(self.pos + 1)
+                && (declared
+                    || self.adjacent(self.pos)
+                    || matches!(self.text_of(self.pos + 1), "Type" | "Protocol"))
             {
                 let part = self.pos + 1;
                 if matches!(self.text_of(part), "self" | "init") {
@@ -1462,6 +1474,14 @@ impl<'a> Skim<'a> {
             return Ok(());
         }
         loop {
+            // `protocol Store: class` is the old form of `AnyObject`, no type.
+            if self.eat_word("class") {
+                super::beyond_grammar();
+                if !self.eat(b',') && !self.eat(b'&') {
+                    return Ok(());
+                }
+                continue;
+            }
             while self.at(b'@') || self.at_word("nonisolated") {
                 if !self.eat_word("nonisolated") {
                     self.attribute(true)?;
@@ -3840,6 +3860,38 @@ mod differential_oracle {
                 ("Row", RefKind::Type, None),
                 ("make", RefKind::Call, Some("Box<Row>")),
                 ("use", RefKind::Call, None),
+            ]
+        );
+    }
+
+    /// Valid forms that the grammar rejects or joins with the next line.
+    #[test]
+    fn old_and_broken_lines_are_read() {
+        let (pack, _, _) =
+            crate::extract::lang::lookup_for_source(FileType::Swift, "a.swift", None)
+                .expect("Swift pack");
+        let source = concat!(
+            "protocol Store: class, Base {\n    func load(_ row: Row\n        .Type)\n}\n",
+            "func f() {\n    let rest = row.start...\n    check(rest)\n",
+            "    let text = \"\"\"\n        a \\ \n        b\n        \"\"\"\n    use(text)\n}\n",
+        );
+        let parsed = super::extract("a.swift", source.as_bytes(), false, true, &pack.hooks)
+            .expect("a parsed file");
+        let named: Vec<_> = parsed
+            .facts
+            .refs
+            .iter()
+            .filter(|reference| reference.kind != RefKind::Value)
+            .map(|reference| (reference.name.as_ref(), reference.kind, reference.line))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("Base", RefKind::Implement, 1),
+                ("Row", RefKind::Type, 2),
+                ("Type", RefKind::Type, 3),
+                ("check", RefKind::Call, 7),
+                ("use", RefKind::Call, 12),
             ]
         );
     }

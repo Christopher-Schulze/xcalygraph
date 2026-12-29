@@ -841,18 +841,25 @@ fn word_hash(word: &str) -> u64 {
 }
 
 fn for_each_body_word(text: &[u8], mut emit: impl FnMut(&str)) {
+    let mut words = |text: &[u8]| {
+        search::for_each_word(&String::from_utf8_lossy(text), |word| {
+            if word.len() >= 2 && word.chars().any(char::is_alphabetic) {
+                emit(word);
+            }
+        });
+    };
+    // The signs that end a chunk belong to no word, so only an address needs them.
+    if memchr::memmem::find(text, b"://").is_none() {
+        words(text);
+        return;
+    }
     for chunk in text.split(|byte| {
         byte.is_ascii_whitespace() || matches!(byte, b'\'' | b'"' | b'`' | b'(' | b')')
     }) {
         if chunk.windows(3).any(|window| window == b"://") {
             continue;
         }
-        let chunk = String::from_utf8_lossy(chunk);
-        search::for_each_word(&chunk, |word| {
-            if word.len() >= 2 && word.chars().any(char::is_alphabetic) {
-                emit(word);
-            }
-        });
+        words(chunk);
     }
 }
 

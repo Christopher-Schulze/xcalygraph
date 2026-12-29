@@ -209,7 +209,8 @@ pub fn canonicalize(word: &mut String) {
 /// a final `e` of words with at least 5 letters goes too, so `delete`, `deleted`, `deletes` and
 /// `deleting` share `delet`. Stems keep at least 3 letters; `ss`, `us` and `is` endings stay.
 pub fn stem(word: &mut String) {
-    if word.len() <= 4 || !word.is_ascii() {
+    // Every ending that is cut off ends with one of these letters.
+    if word.len() <= 4 || !word.ends_with(['s', 'g', 'd', 'e']) || !word.is_ascii() {
         return;
     }
     strip_suffix(word);
