@@ -71,3 +71,124 @@ fn overloads_of_one_class_share_a_card() -> Result<(), Box<dyn Error>> {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// A member that only a class above declares is found by the class below, overloads are ends of a
+/// path, annotations stay off the list lines.
+#[test]
+fn names_reach_inherited_members_and_every_overload() -> Result<(), Box<dyn Error>> {
+    let root = support::exclusive_dir("inherited-names")?;
+    fs::write(
+        root.join("Shop.java"),
+        "package shop;\nclass Base {\n  @Deprecated void open(int a) {}\n  @SuppressWarnings(\"a (b)\") void open(String a) { close(); }\n  void close() {}\n}\nclass Middle extends Base {}\nclass Leaf extends Middle {\n  void run() { open(\"a\"); }\n}\nclass Other { void close() {} }\n",
+    )?;
+    let (code, card) = ask(&root, &["show", "Leaf.close"])?;
+    assert_eq!(code, Some(0), "{card}");
+    assert!(
+        card.starts_with("Shop.java:5-5 method Base.close\n"),
+        "{card}"
+    );
+    let (code, card) = ask(&root, &["show", "Leaf.open"])?;
+    assert_eq!(code, Some(0), "{card}");
+    assert!(
+        card.starts_with(
+            "Base.open: 2 overloads\nm void open(int a) Shop.java:3\nm void open(String a) :4\n"
+        ),
+        "{card}"
+    );
+    let (code, path) = ask(&root, &["path", "Leaf.run", "Base.open"])?;
+    assert_eq!(code, Some(0), "{path}");
+    assert!(path.contains("> Base.open :4 >9"), "{path}");
+    let (code, _) = ask(&root, &["show", "Other.open"])?;
+    assert_eq!(code, Some(4));
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// A workflow or a shortened library that is not read says nothing about a missing name of code,
+/// and a benchmark that repeats a name stands behind the code.
+#[test]
+fn notices_and_ranks_are_about_the_code() -> Result<(), Box<dyn Error>> {
+    let root = support::exclusive_dir("code-notices")?;
+    fs::create_dir_all(root.join("benchmarks/src"))?;
+    fs::create_dir_all(root.join("src"))?;
+    let calls = "b(1,2)+".repeat(900);
+    fs::write(
+        root.join("jquery.min.js"),
+        format!("function f(){{return 1}}var a={calls}1;"),
+    )?;
+    fs::write(root.join("ci.yml"), "a: [1\nb: {\n")?;
+    let router =
+        |name: &str| format!("export class {name} {{\n  matchPath(path) {{ return path; }}\n}}\n");
+    fs::write(root.join("src/router.js"), router("Router"))?;
+    for name in ["A", "B", "C"] {
+        fs::write(
+            root.join(format!("benchmarks/src/{name}.js")),
+            router(&format!("{name}Router")),
+        )?;
+    }
+    let output = support::command(BINARY, &root)
+        .args(["show", "missingName", "-C"])
+        .arg(&root)
+        .output()?;
+    let error = String::from_utf8(output.stderr)?;
+    assert_eq!(output.status.code(), Some(4), "{error}");
+    assert!(!error.contains("coverage"), "{error}");
+    let (_, hits) = ask(&root, &["find", "router match path"])?;
+    let first = hits.lines().find(|line| line.contains(".js"));
+    assert_eq!(first, Some("src/router.js"), "{hits}");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// A prototype in a header and its definition are one function, two sets of parameters are two.
+#[test]
+fn a_prototype_and_its_definition_are_one() -> Result<(), Box<dyn Error>> {
+    let root = support::exclusive_dir("c-prototypes")?;
+    fs::write(
+        root.join("gc.h"),
+        "typedef struct State State;\n#define API extern\nAPI void gc_step (State *L);\nint only_here(int a);\n",
+    )?;
+    fs::write(
+        root.join("gc.c"),
+        "#include \"gc.h\"\nvoid gc_step (State *L) {\n  (void)L;\n}\nvoid run (State *state) { gc_step(state); }\n",
+    )?;
+    let (code, card) = ask(&root, &["show", "gc_step"])?;
+    assert_eq!(code, Some(0), "{card}");
+    assert!(card.starts_with("gc.c:2-4 fn gc_step\n"), "{card}");
+    let (code, card) = ask(&root, &["show", "only_here"])?;
+    assert_eq!(code, Some(0), "{card}");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// ASP.NET reads the environment through its configuration; several deployments define one name.
+#[test]
+fn settings_of_a_service_join_their_deployments() -> Result<(), Box<dyn Error>> {
+    let root = support::exclusive_dir("service-settings")?;
+    fs::create_dir_all(root.join("k8s"))?;
+    let manifest = |name: &str| {
+        format!(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {name}\nspec:\n  template:\n    spec:\n      containers:\n        - name: app\n          env:\n            - name: REDIS_ADDR\n              value: \"redis:6379\"\n"
+        )
+    };
+    fs::write(root.join("k8s/a.yaml"), manifest("a"))?;
+    fs::write(root.join("k8s/b.yaml"), manifest("b"))?;
+    fs::write(
+        root.join("Startup.cs"),
+        "public class Startup {\n  void Run() {\n    var a = Configuration[\"REDIS_ADDR\"];\n    var b = _config.GetValue<string>(\"CART_TTL\");\n    var c = Configuration[\"Logging:Level\"];\n    var d = rows[\"NOT_THIS\"];\n  }\n}\n",
+    )?;
+    let (code, card) = ask(&root, &["show", "REDIS_ADDR"])?;
+    assert_eq!(code, Some(0), "{card}");
+    assert!(
+        card.contains("<definition? k8s/a.yaml:11 +1 <read Startup.cs:3"),
+        "{card}"
+    );
+    assert!(card.contains("e REDIS_ADDR Startup.cs:3 "), "{card}");
+    let (code, card) = ask(&root, &["show", "CART_TTL"])?;
+    assert_eq!(code, Some(0), "{card}");
+    for other in ["Logging:Level", "NOT_THIS"] {
+        assert_eq!(ask(&root, &["show", other])?.0, Some(4), "{other}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

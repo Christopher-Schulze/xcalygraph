@@ -439,12 +439,33 @@ pub fn is_test_path(file_type: FileType, path: &str) -> bool {
 }
 
 fn jvm_test(path: &str, stem: &str, extra_suffixes: &[&str]) -> bool {
-    path.starts_with("src/test/")
-        || path.contains("/src/test/")
-        || ["Test", "Tests", "IT"]
-            .iter()
-            .chain(extra_suffixes)
-            .any(|suffix| stem.ends_with(suffix) && stem.len() > suffix.len())
+    // `src/test/java/com/shop/..`, `core/test/com/shop/..`; a package `com.shop.test` is code.
+    let mut folders = directories(path);
+    let root = folders.find(|folder| {
+        matches!(
+            *folder,
+            "test"
+                | "tests"
+                | "androidTest"
+                | "integrationTest"
+                | "com"
+                | "org"
+                | "net"
+                | "io"
+                | "java"
+                | "kotlin"
+                | "scala"
+                | "groovy"
+                | "main"
+        )
+    });
+    matches!(
+        root,
+        Some("test" | "tests" | "androidTest" | "integrationTest")
+    ) || ["Test", "Tests", "IT"]
+        .iter()
+        .chain(extra_suffixes)
+        .any(|suffix| stem.ends_with(suffix) && stem.len() > suffix.len())
 }
 
 #[cfg(test)]
@@ -545,6 +566,8 @@ mod tests {
             (FileType::TypeScript, "src/testing/mocks/handlers/users.ts"),
             (FileType::Python, "pkg/test_core.py"),
             (FileType::Java, "src/test/java/a/B.java"),
+            (FileType::Java, "core/test/com/shop/Fakes.java"),
+            (FileType::Kotlin, "app/src/androidTest/java/a/B.kt"),
             (FileType::Java, "src/main/java/a/ParserTest.java"),
             (FileType::Scala, "core/ParserSpec.scala"),
             (FileType::Cpp, "src/parser_unittest.cc"),

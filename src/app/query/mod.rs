@@ -196,9 +196,33 @@ fn write_copies(
     write_places(writer, "same code", copied, indent);
 }
 
-/// `void Run()` of `[Obsolete("Use Go")] void Run()`; `[Symbol.iterator]()` has none.
+/// Whether a file stands in a folder of benchmarks, examples or samples.
+fn is_beside_the_code(path: &str) -> bool {
+    let mut folders = path.split('/').rev().skip(1);
+    folders.any(|folder| {
+        matches!(
+            folder.to_ascii_lowercase().as_str(),
+            "bench"
+                | "benches"
+                | "benchmark"
+                | "benchmarks"
+                | "demo"
+                | "demos"
+                | "example"
+                | "examples"
+                | "sample"
+                | "samples"
+        )
+    })
+}
+
+/// `void Run()` of `[Obsolete("Use Go")] void Run()` and `@Override void Run()`;
+/// `[Symbol.iterator]()` and `@interface Row` have none.
 fn without_attributes(signature: &str) -> &str {
     let mut text = signature;
+    while let Some(rest) = annotation_end(text).map(|end| &text[end..]) {
+        text = rest;
+    }
     while text.starts_with('[') {
         let mut depth = 0_usize;
         let end = text.char_indices().find_map(|(at, ch)| {
@@ -217,6 +241,29 @@ fn without_attributes(signature: &str) -> &str {
         text = declared;
     }
     text
+}
+
+/// Where the declaration behind `@Named("a") ` starts.
+fn annotation_end(text: &str) -> Option<usize> {
+    let name = text.strip_prefix('@')?;
+    let end = name.find(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '.')))?;
+    if !name.starts_with(char::is_uppercase) && &name[..end] != "override" {
+        return None;
+    }
+    let mut at = 1 + end;
+    if text[at..].starts_with('(') {
+        let mut depth = 0_usize;
+        at += text[at..].char_indices().find_map(|(at, ch)| {
+            match ch {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            (depth == 0).then_some(at + 1)
+        })?;
+    }
+    let behind = text[at..].strip_prefix(' ')?;
+    (!behind.is_empty()).then_some(at + 1)
 }
 
 fn place(index: &Index, node: u32) -> String {
@@ -383,17 +430,28 @@ pub(super) fn coverage_note(
     minimum: Coverage,
     families: Option<&[bool; FAMILY_SLOTS]>,
 ) -> Option<String> {
+    coverage_among(index, minimum, |file| {
+        // `map` tells all that is not read.
+        (minimum > Coverage::ParseErrors || !is_built_copy(index, file))
+            && filter.file(index, file)
+            && families.is_none_or(|scope| {
+                let kind = file.file_type();
+                kind.is_some_and(|kind| scope[kind.family() as usize])
+            })
+    })
+}
+
+/// [`coverage_note`] for the files that `counts` lets pass.
+fn coverage_among(
+    index: &Index,
+    minimum: Coverage,
+    counts: impl Fn(&FileRecord) -> bool,
+) -> Option<String> {
     const SHOWN_PATHS: usize = 3;
     let mut total = 0usize;
     let mut incomplete = Vec::new();
     for file in index.derived.files() {
-        if !filter.file(index, file)
-            || families.is_some_and(|scope| {
-                !file
-                    .file_type()
-                    .is_some_and(|kind| scope[kind.family() as usize])
-            })
-        {
+        if !counts(file) {
             continue;
         }
         total += 1;
@@ -450,9 +508,23 @@ pub(super) fn coverage_note(
     ))
 }
 
-/// An empty lookup may have missed facts even in a partially parsed file.
+/// Whether a file calls itself the shortened copy of another one: `jquery.min.js` hides no name
+/// that anybody asks for. A bundle of another name can be all there is.
+fn is_built_copy(index: &Index, file: &FileRecord) -> bool {
+    file.role() == Role::Other && index.string(file.path).contains(".min.")
+}
+
+/// An empty lookup may have missed facts even in a partially parsed file. Where there is code, a
+/// name is looked for in code: a workflow that does not parse hides none.
 pub fn lookup_coverage(index: &Index, filter: &Filter) -> Option<String> {
-    coverage_note(index, filter, Coverage::ParseErrors, None)
+    let is_code = |file: &FileRecord| file.file_type().is_some_and(FileType::is_code);
+    let files = index.derived.files();
+    let has_code = files
+        .iter()
+        .any(|file| is_code(file) && filter.file(index, file));
+    coverage_among(index, Coverage::ParseErrors, |file| {
+        filter.file(index, file) && !is_built_copy(index, file) && (!has_code || is_code(file))
+    })
 }
 
 impl Filter {
@@ -596,6 +668,9 @@ pub struct Index {
     pub derived: Derived,
 }
 
+/// What a benchmark or sample counts beside the code that it uses.
+const SIDE_WEIGHT: f32 = 0.6;
+
 /// Share of the role weight a document section keeps in search.
 const SECTION_WEIGHT: f32 = 0.5;
 
@@ -639,7 +714,14 @@ impl Index {
 
     /// Role weight of a node's file.
     pub fn role_weight(&self, node: u32) -> f32 {
-        let weight = self.file_of(node).role().weight();
+        let file = self.file_of(node);
+        let weight = file.role().weight();
+        // Adapters of a benchmark and samples repeat the names of the code that they use.
+        let weight = if is_beside_the_code(self.string(file.path)) {
+            weight * SIDE_WEIGHT
+        } else {
+            weight
+        };
         match self.node(node) {
             Node::Symbol(symbol) if symbol.flags & FLAG_TEST != 0 => {
                 weight.min(Role::Test.weight())

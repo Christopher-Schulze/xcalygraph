@@ -6,7 +6,9 @@ use super::engine::{Spans, type_name};
 use super::fast::lexer::{Lexer, Tok, Token};
 use super::token_text::TokenText;
 use crate::domain::dotnet_text::gives_its_type;
-use crate::domain::facts::{self, Binding, Facts, FieldName, Fields, Ref, RefKind};
+use crate::domain::facts::{
+    self, Binding, EnvAccess, EnvRead, Facts, FieldName, Fields, Ref, RefKind,
+};
 use crate::domain::hash::FastMap;
 
 /// Methods of a collection whose result holds the same items.
@@ -180,11 +182,66 @@ pub(super) fn add(path: &str, source: &str, spans: &Spans, facts: &mut Facts) {
             None => facts.bindings.push(binding),
         }
     }
+    words.settings(&scopes, facts);
     words.generated(&scopes, facts);
     words.page_context(&scopes, facts);
 }
 
 impl<'t> Words<'t> {
+    /// `Configuration["REDIS_ADDR"]` and `config.GetValue<string>("REDIS_ADDR")`: ASP.NET hands the
+    /// environment on under the same names. A name with `:` is a section of a settings file.
+    fn settings(&self, scopes: &Scopes<'_>, facts: &mut Facts) {
+        let known = facts.envs.len();
+        for at in 1..self.tokens.len() {
+            let holder = |at: usize| {
+                self.at(at).to_ascii_lowercase().ends_with("config")
+                    || self.at(at).to_ascii_lowercase().ends_with("configuration")
+            };
+            let place = match self.at(at) {
+                "[" if holder(at - 1) => at + 1,
+                "GetValue" if at > 1 && self.at(at - 1) == "." && holder(at - 2) => {
+                    let open = match self.at(at + 1) {
+                        "<" => self.behind_types(at + 1),
+                        _ => Some(at + 1),
+                    };
+                    match open.filter(|&open| self.at(open) == "(") {
+                        Some(open) => open + 1,
+                        None => continue,
+                    }
+                }
+                _ => continue,
+            };
+            let name = self
+                .at(place)
+                .strip_prefix('"')
+                .and_then(|name| name.strip_suffix('"'));
+            let upper =
+                |byte: u8| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_';
+            let Some(name) = name.filter(|name| {
+                name.len() > 1
+                    && name.starts_with(|ch: char| ch.is_ascii_uppercase())
+                    && name.bytes().all(upper)
+            }) else {
+                continue;
+            };
+            if !matches!(self.at(place + 1), "]" | ")" | ",") {
+                continue;
+            }
+            let token = self.tokens[place];
+            facts.envs.push(EnvRead {
+                name: name.to_owned(),
+                scope: scopes.at(token.start as usize),
+                line: token.line,
+                access: EnvAccess::Read,
+            });
+        }
+        if facts.envs.len() > known {
+            facts.envs.sort_by(|a, b| {
+                (a.line, &a.name, a.scope, a.access).cmp(&(b.line, &b.name, b.scope, b.access))
+            });
+        }
+    }
+
     /// Properties that a source generator writes: `Name` for a field `_name` marked with
     /// `[ObservableProperty]`, `SaveCommand` for a method `Save` marked with `[RelayCommand]`.
     fn generated(&self, scopes: &Scopes<'_>, facts: &mut Facts) {

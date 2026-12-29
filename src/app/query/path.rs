@@ -32,8 +32,9 @@ pub struct Hop {
 
 /// The question of a path: its ends and the nodes it must not pass.
 pub struct Ends {
-    pub from: u32,
-    pub to: u32,
+    /// All overloads of a name.
+    pub from: Vec<u32>,
+    pub to: Vec<u32>,
     pub without: Vec<u32>,
 }
 
@@ -43,27 +44,34 @@ pub struct Ends {
 pub fn shortest(
     index: &Index,
     filter: &Filter,
-    from: u32,
-    to: u32,
+    from: &[u32],
+    to: &[u32],
     without: &[u32],
     undirected: bool,
 ) -> Option<Vec<Hop>> {
-    let requested_from = from;
-    let requested_to = to;
-    let from = index.derived.interface_canonical(from);
-    let to = index.derived.interface_canonical(to);
+    let canonical = |node: u32| index.derived.interface_canonical(node);
+    // The node as it was asked for.
+    let requested = |asked: &[u32], node: u32| {
+        let same = asked
+            .iter()
+            .copied()
+            .find(|&other| canonical(other) == node);
+        same.unwrap_or(node)
+    };
+    let starts: Vec<u32> = from.iter().map(|&node| canonical(node)).collect();
+    let goals: Vec<u32> = to.iter().map(|&node| canonical(node)).collect();
     let left_out: Vec<u32> = without
         .iter()
         .map(|&node| index.derived.interface_canonical(node))
         .collect();
     // node -> (inferred hops so far, predecessor, reversed, exact)
     let mut best: HashMap<u32, (u32, u32, bool, bool)> = HashMap::new();
-    best.insert(from, (0, from, false, true));
-    let mut ways: HashMap<u32, u32> = HashMap::from([(from, 1)]);
+    best.extend(starts.iter().map(|&start| (start, (0, start, false, true))));
+    let mut ways: HashMap<u32, u32> = starts.iter().map(|&start| (start, 1)).collect();
     // Two relations of one pair are one step.
     let mut stepped: HashSet<(u32, u32)> = HashSet::new();
-    let mut layer = vec![from];
-    while !layer.is_empty() && !best.contains_key(&to) {
+    let mut layer = starts.clone();
+    while !layer.is_empty() && !goals.iter().any(|goal| best.contains_key(goal)) {
         let mut next: Vec<u32> = Vec::new();
         let mut found: HashMap<u32, (u32, u32, bool, bool)> = HashMap::new();
         for &node in &layer {
@@ -124,10 +132,14 @@ pub fn shortest(
         }
         layer = next;
     }
-    best.get(&to)?;
+    let reached = goals
+        .iter()
+        .filter_map(|goal| Some((best.get(goal)?.0, *goal)));
+    let asked_to = to;
+    let (_, to) = reached.min()?;
     let mut hops = Vec::new();
     let mut current = to;
-    while current != from {
+    while !starts.contains(&current) {
         let (_, before, reversed, exact) = best[&current];
         hops.push(Hop {
             node: current,
@@ -138,17 +150,17 @@ pub fn shortest(
         current = before;
     }
     hops.push(Hop {
-        node: from,
+        node: current,
         reversed: false,
         exact: true,
         ways: 1,
     });
     hops.reverse();
     if let Some(first) = hops.first_mut() {
-        first.node = requested_from;
+        first.node = requested(from, first.node);
     }
     if let Some(last) = hops.last_mut() {
-        last.node = requested_to;
+        last.node = requested(asked_to, last.node);
     }
     Some(hops)
 }
@@ -372,7 +384,7 @@ pub fn render(
 ) -> Option<String> {
     // An undirected path is inferred by construction, so `--exact` never falls back to it, and
     // a question for a way around a node means the direction of the code.
-    let (from, to, without) = (ends.from, ends.to, &ends.without[..]);
+    let (from, to, without) = (&ends.from[..], &ends.to[..], &ends.without[..]);
     let both_ways = !filter.exact && without.is_empty();
     let hops = shortest(index, filter, from, to, without, false)
         .or_else(|| both_ways.then(|| shortest(index, filter, from, to, without, true))?)?;

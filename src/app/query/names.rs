@@ -7,7 +7,7 @@ use super::{Filter, Index, Node};
 use crate::app::error::AppError;
 use crate::domain::facts::SymKind;
 use crate::domain::filetype::FileType;
-use crate::domain::graph::{has_qualified_suffix, path_segment};
+use crate::domain::graph::{EdgeKind, has_qualified_suffix, path_segment};
 use crate::infra::store::derived::SymbolRecord;
 
 /// Resolves NAME to nodes: one when unique, several for an ambiguous name, none otherwise.
@@ -44,6 +44,10 @@ fn lookup_loosely(index: &Index, filter: &Filter, name: &str) -> Vec<u32> {
             return found;
         }
     }
+    let inherited = inherited(index, filter, &plain);
+    if !inherited.is_empty() {
+        return inherited;
+    }
     // `client.py`, `client.py:16` and `client.py::send` below any folder.
     let (file, rest) = match plain.find("::").or_else(|| plain.rfind(':')) {
         Some(at) => plain.split_at(at),
@@ -64,6 +68,45 @@ fn lookup_loosely(index: &Index, filter: &Filter, name: &str) -> Vec<u32> {
             .collect();
         if !found.is_empty() {
             return found;
+        }
+    }
+    Vec::new()
+}
+
+/// `Dog.speak` that only a class above `Dog` or a module mixed into it declares; the nearest one.
+fn inherited(index: &Index, filter: &Filter, name: &str) -> Vec<u32> {
+    let dotted = name.replace("::", ".");
+    let Some((owner, member)) = dotted.rsplit_once('.') else {
+        return Vec::new();
+    };
+    let is_type =
+        |node: u32| matches!(index.node(node), Node::Symbol(symbol) if symbol.kind().is_type());
+    let mut classes = lookup_unfiltered(index, filter, owner);
+    classes.retain(|&node| is_type(node));
+    let mut at = 0;
+    // A layer after the other: what stands nearer hides what stands above it.
+    while at < classes.len() && classes.len() < 256 {
+        let layer = at..classes.len();
+        at = classes.len();
+        let mut found = Vec::new();
+        for class in layer {
+            for part in index.derived.interface_parts(classes[class]) {
+                found.extend(index.derived.members(part).filter(|&node| {
+                    matches!(index.node(node), Node::Symbol(symbol) if index.string(symbol.name) == member)
+                }));
+                let above = index.derived.outgoing(part).iter().filter(|edge| {
+                    matches!(edge.kind(), EdgeKind::Inherits | EdgeKind::Implements)
+                        && filter.edge(edge)
+                });
+                for edge in above {
+                    if !classes.contains(&edge.node) && is_type(edge.node) {
+                        classes.push(edge.node);
+                    }
+                }
+            }
+        }
+        if !found.is_empty() {
+            return prefer_definitions(index, found);
         }
     }
     Vec::new()
@@ -299,6 +342,25 @@ fn name_candidate(index: &Index, symbol: &SymbolRecord, seg: &str) -> bool {
 }
 
 /// Among same-named matches, non-test symbols win.
+/// `const Slice&,int` of `int Find(const Slice& key, int limit = 1) const`.
+fn parameter_types(signature: &str) -> Option<String> {
+    let list = &signature[signature.find('(')? + 1..signature.rfind(')')?];
+    let word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let types = list.split(',').map(|parameter| {
+        let written = parameter.split('=').next().unwrap_or(parameter).trim();
+        let typed = written.trim_end_matches(word).trim_end();
+        // `int` alone is the type itself.
+        let typed = if typed.is_empty() { written } else { typed };
+        typed
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace(" *", "*")
+            .replace(" &", "&")
+    });
+    Some(types.collect::<Vec<_>>().join(","))
+}
+
 fn prefer_definitions(index: &Index, found: Vec<u32>) -> Vec<u32> {
     if found.len() < 2 {
         return found;
@@ -322,6 +384,30 @@ fn prefer_definitions(index: &Index, found: Vec<u32>) -> Vec<u32> {
             !classes.contains(&canonical(symbol.parent))
         }
         _ => true,
+    });
+    // A prototype of C and its definition with the same parameter types are one function.
+    let shapes: Vec<Option<(bool, String, String)>> = kept
+        .iter()
+        .map(|&node| {
+            let Node::Symbol(symbol) = index.node(node) else {
+                return None;
+            };
+            let kind = index.file_of(node).file_type();
+            if !matches!(kind, Some(FileType::C | FileType::Cpp | FileType::ObjC)) {
+                return None;
+            }
+            let types = parameter_types(index.string(symbol.signature))?;
+            let declared = symbol.flags & crate::domain::facts::FLAG_DECLARATION != 0;
+            Some((declared, index.label(node).into_owned(), types))
+        })
+        .collect();
+    let mut entries = shapes.iter();
+    kept.retain(|_| {
+        !entries.next().is_some_and(|shape| {
+            shape.as_ref().is_some_and(|(declared, label, types)| {
+                *declared && shapes.contains(&Some((false, label.clone(), types.clone())))
+            })
+        })
     });
     // `procedure Clear;` in a class and `procedure TRow.Clear` below it are one routine.
     let paired: Vec<(bool, String)> = kept
@@ -487,20 +573,8 @@ pub fn export_alias(
     resolve_candidates(index, name, json, budget, prefer_definitions(index, found))
 }
 
-/// Exactly one node for NAME; ambiguity lists the candidates (exit 3) within `budget`, no match
-/// is exit 4.
-pub fn resolve_one(
-    index: &Index,
-    filter: &Filter,
-    name: &str,
-    json: bool,
-    budget: usize,
-) -> Result<u32, AppError> {
-    let found = lookup(index, filter, name);
-    resolve_candidates(index, name, json, budget, found)
-}
-
-/// The nodes that NAME asks for: one, or all overloads of one method or function.
+/// The nodes that NAME asks for: one, or all overloads of one method or function. Other ambiguity
+/// lists the candidates (exit 3) within `budget`, no match is exit 4.
 pub fn resolve_overloads(
     index: &Index,
     filter: &Filter,

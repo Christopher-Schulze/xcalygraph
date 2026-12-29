@@ -63,14 +63,17 @@ fn measure_query_compute() -> Result<(), Box<dyn Error>> {
             let started = Instant::now();
             #[cfg(target_os = "macos")]
             let cpu_started = thread_cpu_time()?;
-            let node = names::resolve_one(
+            let nodes = names::resolve_overloads(
                 &index,
                 &filter,
                 black_box(name),
                 false,
                 names::AMBIGUITY_BUDGET,
             )?;
-            let answer = show::render(&index, &filter, node, name, &show_options);
+            let answer = match nodes.as_slice() {
+                [node] => show::render(&index, &filter, *node, name, &show_options),
+                overloads => show::overloads::render(&index, &filter, overloads, &show_options),
+            };
             drop(black_box(answer));
             let show_elapsed = started.elapsed().as_nanos();
             #[cfg(target_os = "macos")]

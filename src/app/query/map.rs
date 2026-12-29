@@ -617,8 +617,14 @@ fn modules(index: &Index, filter: &Filter) -> Vec<MapFact> {
         .filter(|(_, entry)| entry.symbols > 0)
         .collect();
     largest.sort_by(|a, b| b.1.symbols.cmp(&a.1.symbols).then(a.0.cmp(&b.0)));
-    let hidden = largest.len().saturating_sub(MODULE_LINES);
+    // `playwright.config` with one constant beside modules of hundreds.
+    let tiny = largest
+        .first()
+        .map_or(0, |(_, entry)| (entry.symbols / 50).min(3));
+    let total = largest.len();
+    largest.retain(|(_, entry)| entry.symbols > tiny);
     largest.truncate(MODULE_LINES);
+    let hidden = total - largest.len();
     largest.sort_by(|a, b| a.0.cmp(&b.0));
     let mut lines: Vec<MapFact> = largest
         .into_par_iter()

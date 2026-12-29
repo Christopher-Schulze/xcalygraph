@@ -52,6 +52,8 @@ impl Test<'_> {
 struct Bundle<'a> {
     name: &'a str,
     definition: Option<Site<'a>>,
+    /// Further definitions: one per environment that a deployment describes.
+    more_definitions: usize,
     read: Option<Site<'a>>,
     /// When the shown line reads: `else of os.environ.get("A")` says that A wins.
     when: Option<String>,
@@ -100,6 +102,9 @@ impl OutputFact for Bundle<'_> {
             match site {
                 Some((path, line)) => text.push_str(&format!(" {marker} {path}:{line}")),
                 None => text.push_str(&format!(" -{role}")),
+            }
+            if role == "definition" && self.more_definitions > 0 {
+                text.push_str(&format!(" +{}", self.more_definitions));
             }
             if role == "read" {
                 if self.more_readers > 0 {
@@ -163,6 +168,9 @@ impl OutputFact for Bundle<'_> {
                         Value::Str(if site.exact { "exact" } else { "inferred" }),
                     ),
                 ];
+                if role == "definition" && self.more_definitions > 0 {
+                    fields.push(("more", Value::Int(self.more_definitions as u64)));
+                }
                 if role == "read" {
                     if self.more_readers > 0 {
                         fields.push(("more_files", Value::Int(self.more_readers as u64)));
@@ -370,9 +378,10 @@ fn bundles<'a>(
         let envs = envs[start..]
             .iter()
             .take_while(|env| index.string(env.name) == name);
-        let mut definitions = envs
+        let definitions = envs
             .clone()
             .filter(|env| is_env_definition(env.source) && filter.includes(index, env.node));
+        let more_definitions = definitions.clone().count().saturating_sub(1);
         let application =
             |env: &EnvRecord| !matches!(index.file_of(env.node).role(), Role::Test | Role::Fixture);
         let reader = envs
@@ -411,8 +420,7 @@ fn bundles<'a>(
             });
         let definition = if envs.clone().count() != 0 {
             definitions
-                .next()
-                .filter(|_| definitions.next().is_none())
+                .min_by_key(|env| (rank(env.node), index.path_of(env.node), env.line))
                 .map(|env| (env.node, env.line))
         } else {
             config
@@ -580,6 +588,7 @@ fn bundles<'a>(
         found.push(Bundle {
             name,
             definition,
+            more_definitions,
             read,
             when,
             default,

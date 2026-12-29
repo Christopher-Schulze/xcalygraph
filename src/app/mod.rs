@@ -289,22 +289,25 @@ fn run_query(
             ))
         }
         CommandName::Path => {
-            let from = query::names::resolve_one(index, filter, &args[0], json, ambiguity)?;
-            let to = query::names::resolve_one(index, filter, &args[1], json, ambiguity)?;
+            let nodes = |name: &String| {
+                query::names::resolve_overloads(index, filter, name, json, ambiguity)
+            };
+            let (from, to) = (nodes(&args[0])?, nodes(&args[1])?);
+            let ends = [from.as_slice(), to.as_slice()].concat();
             let (note, budget) =
-                query::closing_notes(index, filter, None, args, &[from, to], json, budget(400));
-            let without: Vec<u32> = options
-                .without
-                .iter()
-                .map(|name| query::names::resolve_one(index, filter, name, json, ambiguity))
-                .collect::<Result<_, _>>()?;
+                query::closing_notes(index, filter, None, args, &ends, json, budget(400));
+            let mut without: Vec<u32> = Vec::new();
+            for name in &options.without {
+                without.extend(nodes(name)?);
+            }
             let ends = query::path::Ends { from, to, without };
             match query::path::render(index, filter, root, &ends, json, budget) {
                 Some(path) => Ok(path + &note),
                 None => {
                     // Only a route that exists can depend on a name.
                     let passes = !ends.without.is_empty()
-                        && query::path::shortest(index, filter, from, to, &[], false).is_some();
+                        && query::path::shortest(index, filter, &ends.from, &ends.to, &[], false)
+                            .is_some();
                     let without = match passes {
                         true => format!(" without '{}'", options.without.join("', '")),
                         false => String::new(),
