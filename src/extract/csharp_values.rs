@@ -11,6 +11,9 @@ use crate::domain::facts::{
 };
 use crate::domain::hash::FastMap;
 
+/// More tokens than a type has that anybody writes in front of a lambda.
+const LONGEST_TYPE: usize = 40;
+
 /// Methods of a collection whose result holds the same items.
 const KEEPS_ITEMS: [&str; 13] = [
     "AsEnumerable",
@@ -151,6 +154,17 @@ pub(super) fn add(path: &str, source: &str, spans: &Spans, facts: &mut Facts) {
                         let steps = callee.replace('.', ",");
                         let type_name = format!(
                             "{}{steps},{}{argument}x{index}",
+                            facts::CHAIN_QUALIFIER_PREFIX,
+                            facts::STEP_CLOSURE_PARAMETER
+                        );
+                        let visible = Some(body.clone());
+                        found.push(words.binding(&scopes, name, type_name, false, visible));
+                    }
+                } else if let Some(stated) = words.lambda_type(at) {
+                    let body = words.body(at + 2);
+                    for (index, name) in words.parameters(at).into_iter().enumerate() {
+                        let type_name = format!(
+                            "{}={stated},{}0x{index}",
                             facts::CHAIN_QUALIFIER_PREFIX,
                             facts::STEP_CLOSURE_PARAMETER
                         );
@@ -869,6 +883,51 @@ impl<'t> Words<'t> {
         matches!(self.at(before), "(" | "," | ":").then(|| open.last())?
     }
 
+    /// What tells the type of a lambda that no call takes: `@options.Loaded` of
+    /// `options.Loaded += (row, count) =>`, `Action<Row>` of `Action<Row> run = row =>`.
+    fn lambda_type(&self, arrow: usize) -> Option<String> {
+        let first = match self.at(arrow.checked_sub(1)?) {
+            ")" => self.before(arrow - 1)?,
+            _ => arrow - 1,
+        };
+        let mut sign = first.checked_sub(1)?;
+        if matches!(self.at(sign), "async" | "static") {
+            sign = sign.checked_sub(1)?;
+        }
+        if self.at(sign) != "=" {
+            return None;
+        }
+        let text = |from: usize, to: usize| {
+            &self.text[self.tokens[from].start as usize..self.tokens[to].end as usize]
+        };
+        if sign > 1 && self.at(sign - 1) == "+" {
+            let last = sign - 2;
+            let mut from = last;
+            while from > 1 && self.at(from - 1) == "." && self.is_word(from - 2) {
+                from -= 2;
+            }
+            return self.is_word(from).then(|| format!("@{}", text(from, last)));
+        }
+        // The name, and the type in front of it.
+        let last = sign.checked_sub(2).filter(|_| self.is_word(sign - 1))?;
+        let mut from = last;
+        if self.at(last) == ">" {
+            let mut depth = 0_usize;
+            from = (0..=last).rev().take(LONGEST_TYPE).find(|&at| {
+                depth += usize::from(self.at(at) == ">");
+                depth -= usize::from(self.at(at) == "<");
+                depth == 0
+            })?;
+            from = from.checked_sub(1)?;
+        }
+        while from > 1 && self.at(from - 1) == "." && self.is_word(from - 2) {
+            from -= 2;
+        }
+        let written = text(from, last);
+        let named = written.starts_with(|ch: char| ch.is_uppercase());
+        (named && !written.contains('\n')).then(|| written.to_owned())
+    }
+
     /// The parameters without a type of the lambda with its `=>` at `arrow`.
     fn parameters(&self, arrow: usize) -> Vec<usize> {
         if self.at(arrow - 1) != ")" {
@@ -1077,7 +1136,13 @@ mod tests {
                 "s.Get<T>(1)?.Add(async (a) => { a.Go(); });",
                 Some(("a", format!("{chain}s,Get(),Add,#arg0x0"))),
             ),
-            ("Func<Row, int> f = a => 1;", None),
+            (
+                "Func<Row, int> f = a => 1;",
+                Some((
+                    "a",
+                    format!("{}=Func<Row, int>,#arg0x0", facts::CHAIN_QUALIFIER_PREFIX),
+                )),
+            ),
             ("if (x) a => 1", None),
         ] {
             let found = types(code);

@@ -1,5 +1,15 @@
+Shop.Lambdas.ByEvent -calls?-> Shop.Cell.Open @13
+Shop.Lambdas.ByEvent -calls?-> Shop.Row.Open @12
+Shop.Lambdas.ByEvent -uses-> Shop.Options @11
+Shop.Lambdas.ByVariable -calls?-> Shop.Cell.Open @18
+Shop.Lambdas.ByVariable -calls?-> Shop.Row.Open @17
+Shop.Lambdas.ByVariable -uses-> Shop.Cell @18
+Shop.Lambdas.ByVariable -uses-> Shop.Row @17
+Shop.Options -uses-> Shop.Cell @7
+Shop.Options -uses-> Shop.Row @6
 Shop.Use.ByCopy -calls?-> Shop.Row.Open @21
 Shop.Use.ByCopy -uses-> Shop.Row @19
 Shop.Use.ByUsing -calls-> Shop.Row @14
 Shop.Use.ByUsing -calls?-> Shop.Row.Open @15
+ambiguous Lambda.cs 1
 ambiguous Row.cs 1

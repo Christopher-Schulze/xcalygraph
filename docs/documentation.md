@@ -597,7 +597,7 @@ An overload leaves only when the language forbids to pass an argument to its par
 | language | what decides |
 |----------|--------------|
 | Java | the parameters of a lambda from the call that takes it, from a cast in front of it or from the variable it is given to; methods of the class and of all classes above it; a method of variable arity only where no other takes the arguments; `null` and a lambda go to the narrower type; bodies of anonymous classes and enum constants belong to their type; `bind(row).to(..)` follows the overload that `bind` was found to be; what a factory or constant of the platform gives (`Calendar.getInstance()`, `Thread.State.NEW`) is no class of the project; type arguments are followed, see below the table; `Outer.this.go()`, `new Row() {}.go()` and methods that an anonymous class inherits; reflection gives names, annotations and types (`Row.class.getName()`) |
-| C# | methods behind `using static Shop.Checks` need no class (`import static shop.Checks.*` of Java as well); the better conversion for each argument, implicit conversions that a class declares, the number of parameters of a delegate, `params` lists (also as `ReadOnlySpan<T>`), optional and named arguments; of two methods for the same types the one without type parameters; an unknown argument does not tell `object` from `T`; a method whose type parameters no argument tells is left out, a lambda without written types tells its result alone; nothing but a function becomes a delegate; `[OverloadResolutionPriority]` comes first; the type of the receiver picks the extension, a method of the type comes before every extension; `Token.Same(1)` means `Token`, not `Token<T>`; with an argument of unknown type `T` comes before `object`, inferred; `[a, b]` is a list, never `T` or `object`; `Each(rows.Add)` passes a method; a level plus a number is a level; type arguments are followed, see below the table; `global::Shop.Row`, the parts of a tuple, `using (var x = ..)` and the result of a delegate have their types; `String()` calls the method of the class; where no method of the class takes the arguments its extension runs |
+| C# | the parameters of a lambda also from `options.Loaded += (row, count) =>` and `Action<Row> run = row =>`; methods behind `using static Shop.Checks` need no class (`import static shop.Checks.*` of Java as well); the better conversion for each argument, implicit conversions that a class declares, the number of parameters of a delegate, `params` lists (also as `ReadOnlySpan<T>`), optional and named arguments; of two methods for the same types the one without type parameters; an unknown argument does not tell `object` from `T`; a method whose type parameters no argument tells is left out, a lambda without written types tells its result alone; nothing but a function becomes a delegate; `[OverloadResolutionPriority]` comes first; the type of the receiver picks the extension, a method of the type comes before every extension; `Token.Same(1)` means `Token`, not `Token<T>`; with an argument of unknown type `T` comes before `object`, inferred; `[a, b]` is a list, never `T` or `object`; `Each(rows.Add)` passes a method; a level plus a number is a level; type arguments are followed, see below the table; `global::Shop.Row`, the parts of a tuple, `using (var x = ..)` and the result of a delegate have their types; `String()` calls the method of the class; where no method of the class takes the arguments its extension runs |
 | C++ | the very classes of the arguments (`Compare(const Slice& a, const Slice& b)` for two slices), where each other overload asks for another class; texts and numbers that convert leave every overload open; a declaration goes with the definition that takes the same types; a call through a base runs the methods with the same parameter types, no other overload; a class in a function has its name there alone |
 | Kotlin, Scala | named arguments, default values, the receiver of an extension, a lambda behind the brackets |
 | Swift | labels, default values, trailing closures and the forms of the arguments (`src/resolve/swift_overloads.rs`); an `extension` of the project on a standard type serves values of that type (`src/resolve/swift_types.rs`); a type parameter hides every type of its name and has the members of its constraint; a nested type is visible by its bare name only inside the types around it; a local value hides a function; `Row<Int>.Fault.lost(..)` behind `catch` is the case; `.long(..)` without its type has the type of its place, also behind `return` of an optional result, in the body of `var first: Row { .. }` and in `a ? .b : .c`; a call in a computed property of an extension means the extended type; an extension in another module adds its members if the written name means the type there |
@@ -1073,7 +1073,7 @@ The retained timing artifacts and exact source identities are required when comp
 
 ### Relation accuracy
 
-Measured 2026-12-29 with extraction 381 and resolution 322. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
+Measured 2026-12-29 with extraction 382 and resolution 323. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
 
 Recall counts distinct reference pairs found. Exact and inferred count right/wrong claims, including compiler-confirmed targets whose caller remains unproven in the compiler index comparison. Unjudged counts explicit unknown verdicts outside precision. Files counts extracted files of all roles across the project. Oracle scope differs by language. SQL lacks a pinned run. Bash, Groovy, Kotlin and Scala lack comparable totals.
 
@@ -1087,7 +1087,7 @@ Recall counts distinct reference pairs found. Exact and inferred count right/wro
 | cpp | leveldb | 1140/1157 | 1964/0 | 779/2 | 4941 | 147 |
 | csharp | eshoponweb | 285/286 | 373/0 | 49/0 | 71 | 426 |
 | csharp | mediatr | 413/416 | 613/0 | 87/2 | 456 | 192 |
-| csharp | serilog † | 3297/3338 | 5974/0 | 1135/42 | 976 | 1052 |
+| csharp | serilog † | 3299/3338 | 5974/0 | 1139/42 | 976 | 1052 |
 | dart | http † | 2258/2276 | 3123/0 | 341/0 | 442 | 641 |
 | dart | shelf | 315/324 | 333/0 | 27/0 | 142 | 191 |
 | ejs | ejs-sample † | 8/8 | 8/0 | 0/0 | 0 | 8 |
@@ -1122,7 +1122,7 @@ Recall counts distinct reference pairs found. Exact and inferred count right/wro
 | php | slim | 535/537 | 1239/0 | 311/0 | 116 | 139 |
 | powershell | posh-git † | 273/275 | 432/3 | 44/0 | 78 | 47 |
 | powershell | psslack | 128/128 | 121/0 | 7/0 | 16 | 68 |
-| python | httpx | 925/930 | 2672/0 | 438/0 | 122 | 121 |
+| python | httpx | 929/930 | 2672/0 | 442/0 | 122 | 121 |
 | r | forcats † | 159/159 | 219/0 | 0/0 | 11 | 123 |
 | r | glue | 47/47 | 59/0 | 0/0 | 21 | 77 |
 | razor | eshoponweb | 551/556 | 697/0 | 68/0 | 0 | 426 |

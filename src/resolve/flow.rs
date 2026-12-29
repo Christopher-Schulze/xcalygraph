@@ -1328,7 +1328,16 @@ impl Index<'_> {
             let (argument, parameter) = places.rsplit_once('x')?;
             // `(Handler<Row>) row -> ..`
             if let Some(stated) = callee.strip_prefix('=') {
-                let function = self.flow_type((file, binding.scope), stated, &Vec::new(), 0)?;
+                let before = Ref {
+                    line: binding.line,
+                    byte: binding.value_byte,
+                    ..reference.clone()
+                };
+                let function = match stated.strip_prefix('@') {
+                    // `options.Loaded += (row, count) => ..`
+                    Some(path) => self.flow_path(file, imports, &before, path)?,
+                    None => self.flow_type((file, binding.scope), stated, &Vec::new(), 0)?,
+                };
                 return self.flow_function(&function, parameter.parse().ok()?);
             }
             let callee = callee.rsplit(',').next()?.trim_end_matches("()");

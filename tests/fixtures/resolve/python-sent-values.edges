@@ -1,0 +1,6 @@
+flow.flow -calls?-> flow.Reply.read @16
+flow.flow -uses-> flow.Reply @14
+flow.flow -uses-> flow.Request @14
+flow.slow -calls?-> flow.Reply.read @25
+flow.slow -uses-> flow.Reply @23
+flow.slow -uses-> flow.Request @23

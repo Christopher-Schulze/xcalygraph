@@ -617,10 +617,40 @@ impl<'s, 'f> Reader<'s, 'f> {
         }
     }
 
+    /// What `reply = yield request` gets: the second argument of the `Generator` that the function
+    /// around it states as its result.
+    fn sent(&self, at: usize) -> Option<String> {
+        if self.word(at + 1) == "from" {
+            return None;
+        }
+        let own = self.lines.partition_point(|line| line.tokens.start <= at) - 1;
+        let mut indent = self.lines[own].indent;
+        let head = self.lines[..own].iter().rev().find(|line| {
+            if line.indent >= indent {
+                return false;
+            }
+            indent = line.indent;
+            let first = line.tokens.start;
+            let defined = first + usize::from(self.word(first) == "async");
+            matches!(self.word(defined), "def" | "class")
+        })?;
+        let arrow = self.outer(head.tokens.clone()).find(|&at| {
+            self.word(at) == ">" && self.word(at - 1) == "-" || self.word(at) == "->"
+        })?;
+        let open = (arrow..head.tokens.end).find(|&at| self.word(at) == "[")?;
+        if !matches!(self.word(open - 1), "Generator" | "AsyncGenerator") {
+            return None;
+        }
+        let close = self.mates[open];
+        let sent = self.parts(open + 1..close, ",").into_iter().nth(1)?;
+        Some(format!("<{}>", self.annotated(sent)?))
+    }
+
     fn whole_value(&self, range: Range<usize>) -> String {
         match self.word(range.start) {
             _ if range.is_empty() => return UNKNOWN.to_owned(),
-            "lambda" | "yield" | "*" => return UNKNOWN.to_owned(),
+            "yield" => return self.sent(range.start).unwrap_or_else(|| UNKNOWN.to_owned()),
+            "lambda" | "*" => return UNKNOWN.to_owned(),
             "not" => return "<bool>".to_owned(),
             _ => {}
         }
