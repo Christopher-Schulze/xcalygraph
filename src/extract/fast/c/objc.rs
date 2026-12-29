@@ -1150,8 +1150,8 @@ impl<'a> Skim<'a> {
             let token = self.tok(first);
             self.emitted.push(RawRef {
                 kind: RefKind::Call,
-                name: self.txt(first).to_owned(),
-                qualifier,
+                name: self.txt(first).into(),
+                qualifier: qualifier.map(Into::into),
                 byte: token.start as usize,
                 line: token.line,
                 arity,
@@ -1371,7 +1371,7 @@ impl<'a> Skim<'a> {
         let token = self.tok(start);
         self.emitted.push(RawRef {
             kind: RefKind::Value,
-            name: base.to_owned(),
+            name: base.into(),
             qualifier: None,
             byte: token.start as usize,
             line: token.line,

@@ -463,8 +463,8 @@ struct RawDef {
 
 struct RawRef {
     kind: RefKind,
-    name: String,
-    qualifier: Option<String>,
+    name: Name,
+    qualifier: Option<Name>,
     byte: usize,
     line: u32,
     arity: u8,
@@ -790,8 +790,8 @@ impl<'a> Skim<'a> {
         let token = self.tok(index);
         self.emitted.push(RawRef {
             kind,
-            name: self.txt(index).to_owned(),
-            qualifier,
+            name: self.txt(index).into(),
+            qualifier: qualifier.map(Into::into),
             byte: token.start as usize,
             line: token.line,
             arity,
@@ -860,7 +860,7 @@ impl<'a> Skim<'a> {
                 {
                     self.emitted.push(RawRef {
                         kind: RefKind::Value,
-                        name: word.to_owned(),
+                        name: word.into(),
                         qualifier: None,
                         byte: start + at,
                         line: self.tok(index).line,
@@ -3875,8 +3875,8 @@ impl<'a> Skim<'a> {
             })
             .map(|raw| Ref {
                 kind: raw.kind,
-                name: raw.name.into(),
-                qualifier: raw.qualifier.map(Name::from),
+                name: raw.name,
+                qualifier: raw.qualifier,
                 scope: scope_of(raw.byte),
                 line: raw.line,
                 byte: u32::try_from(raw.byte).unwrap_or(NO_BYTE),

@@ -540,8 +540,8 @@ struct PatternOut {
 #[derive(Clone)]
 struct RawRef {
     kind: RefKind,
-    name: String,
-    qualifier: Option<String>,
+    name: Name,
+    qualifier: Option<Name>,
     byte: usize,
     line: u32,
     arity: u8,
@@ -1263,8 +1263,8 @@ impl<'a> Skim<'a> {
         };
         self.refs.push(RawRef {
             kind,
-            name: name.to_owned(),
-            qualifier,
+            name: name.into(),
+            qualifier: qualifier.map(Into::into),
             byte,
             line: self.line_at(byte),
             arity,
@@ -8174,8 +8174,8 @@ impl<'a> Skim<'a> {
                 order.push(range.start);
                 entry.insert(RawRef {
                     kind: RefKind::Value,
-                    name: self.slice(range.start, range.end).to_owned(),
-                    qualifier: Some(name.to_owned()),
+                    name: self.slice(range.start, range.end).into(),
+                    qualifier: Some(name.into()),
                     byte: range.start,
                     line: self.line_at(range.start),
                     arity: NO_ARITY,
@@ -8190,7 +8190,7 @@ impl<'a> Skim<'a> {
                 order.push(start as usize);
                 entry.insert(RawRef {
                     kind: RefKind::Value,
-                    name: name.to_owned(),
+                    name: name.into(),
                     qualifier: None,
                     byte: start as usize,
                     line: self.line_at(start as usize),
@@ -8219,14 +8219,14 @@ impl<'a> Skim<'a> {
             }
             let raw = &merged[&byte];
             let builtin = raw.qualifier.is_none() && (hooks.builtin)(&raw.name);
-            if builtin && !local_functions.contains(&raw.name) {
+            if builtin && !local_functions.contains(raw.name.as_str()) {
                 continue;
             }
             assembled.push(AssembledRef {
                 reference: Ref {
                     kind: raw.kind,
-                    name: raw.name.clone().into(),
-                    qualifier: raw.qualifier.clone().map(Name::from),
+                    name: raw.name,
+                    qualifier: raw.qualifier,
                     scope: scope_of(raw.byte),
                     line: raw.line,
                     byte: u32::try_from(raw.byte).unwrap_or(facts::NO_BYTE),

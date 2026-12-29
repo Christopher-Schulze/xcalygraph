@@ -4878,7 +4878,7 @@ impl<'a> Index<'a> {
                         }
                         if !owner.is_empty() {
                             let module = self.module_of(handler_symbol.file);
-                            if let Some(types) = self.types.get(&(module, owner.as_str())) {
+                            if let Some(types) = self.types.get(&(module, &*owner)) {
                                 owner_types.extend(types.iter().copied());
                             }
                         }
@@ -11294,9 +11294,12 @@ fn kotlin_receiver_type(receiver: &str) -> Option<&str> {
     (!value.contains(['(', '{']) && !written.contains(" as ") && plain(name)).then_some(name)
 }
 
+/// The parts of a written list; most have a few.
+type Parts<'t> = smallvec::SmallVec<[&'t str; 6]>;
+
 /// Splits at commas outside brackets and strings.
-fn split_list(text: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
+fn split_list(text: &str) -> Parts<'_> {
+    let mut parts = Parts::new();
     let (mut depth, mut start) = (0_i32, 0);
     let mut quote = None;
     for (at, ch) in text.char_indices() {

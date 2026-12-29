@@ -1577,14 +1577,19 @@ impl Index<'_> {
             Some(list) => Some(list.iter().map(|&(name, _)| name).collect()),
             None if csharp && names.iter().any(Option::is_some) => {
                 // The receiver of an extension method is no argument.
-                csharp_names(header, &candidate.name)
-                    .map(|mut list| list.split_off(list.len().saturating_sub(parameters.len())))
+                csharp_names(header, &candidate.name).map(|mut list| {
+                    list.drain(..list.len().saturating_sub(parameters.len()));
+                    list
+                })
             }
             None => None,
         };
         // The receiver of an extension method is no argument.
         let whole = parameter_list(header, &candidate.name, colon)
-            .map(|mut list| list.split_off(list.len().saturating_sub(parameters.len())))
+            .map(|mut list| {
+                list.drain(..list.len().saturating_sub(parameters.len()));
+                list
+            })
             .filter(|list| list.len() == parameters.len());
         let place = |at: usize| match (names.get(at).copied().flatten(), &known) {
             (None, _) => Some(Some(at)),
@@ -2304,7 +2309,7 @@ pub(super) fn parameter_list<'t>(
     signature: &'t str,
     name: &str,
     colon: bool,
-) -> Option<Vec<&'t str>> {
+) -> Option<super::Parts<'t>> {
     let open = crate::domain::places::places(signature, name)
         .map(|(at, _)| at + name.len())
         .find(|&at| signature[at..].starts_with(['(', '<', '[']))?;
@@ -2846,9 +2851,9 @@ fn colon_parameters<'t>(signature: &'t str, name: &str) -> Option<Vec<(&'t str, 
 }
 
 /// The parts between top-level commas; the arrow of `(Row) -> Unit` closes no bracket.
-fn split_colon(list: &str) -> Vec<&str> {
+fn split_colon(list: &str) -> super::Parts<'_> {
     let (mut depth, mut start, mut before) = (0_i32, 0, ' ');
-    let mut parts = Vec::new();
+    let mut parts = super::Parts::new();
     for (at, ch) in list.char_indices() {
         match ch {
             '(' | '<' | '[' | '{' => depth += 1,
@@ -3114,7 +3119,7 @@ fn csharp_parameters<'t>(signature: &'t str, name: &str) -> Option<Vec<&'t str>>
 }
 
 /// The type parameters of a C# method with what `where` asks of them.
-fn constraints(signature: &str) -> Vec<(&str, Vec<&str>)> {
+fn constraints(signature: &str) -> Vec<(&str, super::Parts<'_>)> {
     let clauses = signature.split(" where ").skip(1);
     clauses
         .filter_map(|clause| clause.split_once(':'))

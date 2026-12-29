@@ -1,5 +1,7 @@
 //! Shared YAML syntax, decoded scalar values and source-backed mapping paths.
 
+use std::rc::Rc;
+
 use yaml_rust2::Yaml;
 use yaml_rust2::parser::{Event, Parser, Tag};
 use yaml_rust2::scanner::TScalarStyle;
@@ -7,7 +9,8 @@ use yaml_rust2::scanner::TScalarStyle;
 use crate::domain::facts::{Coverage, ValueKind};
 
 pub(super) struct Entry {
-    pub path: Vec<String>,
+    /// The keys around it; entries of one mapping share them.
+    pub path: Rc<[String]>,
     pub key: String,
     pub value: String,
     pub kind: Option<ValueKind>,
@@ -18,16 +21,15 @@ pub(super) struct Entry {
 
 enum Frame {
     Mapping {
-        path: Vec<String>,
+        path: Rc<[String]>,
         key: Option<(String, u32)>,
     },
-    Sequence {
-        path: Vec<String>,
-    },
+    /// With the path of its items.
+    Sequence { path: Rc<[String]> },
 }
 
 struct Position {
-    path: Vec<String>,
+    path: Rc<[String]>,
     key: String,
     line: u32,
 }
@@ -37,22 +39,18 @@ fn value_position(frames: &mut [Frame], line: u32) -> Option<Position> {
         Some(Frame::Mapping { path, key }) => {
             let (key, line) = key.take()?;
             Some(Position {
-                path: path.clone(),
+                path: Rc::clone(path),
                 key,
                 line,
             })
         }
-        Some(Frame::Sequence { path }) => {
-            let mut path = path.clone();
-            path.push("[]".to_owned());
-            Some(Position {
-                path,
-                key: String::new(),
-                line,
-            })
-        }
+        Some(Frame::Sequence { path }) => Some(Position {
+            path: Rc::clone(path),
+            key: String::new(),
+            line,
+        }),
         None => Some(Position {
-            path: Vec::new(),
+            path: Rc::from([]),
             key: String::new(),
             line,
         }),
@@ -127,10 +125,10 @@ pub(super) fn parse(text: &str) -> (Vec<Entry>, Coverage) {
                     coverage = coverage.max(Coverage::NoGrammar);
                     break;
                 };
-                let mut path = position.path.clone();
-                if !position.key.is_empty() {
-                    path.push(position.key.clone());
-                }
+                let key = (!position.key.is_empty()).then(|| position.key.clone());
+                let item = (!mapping).then(|| "[]".to_owned());
+                let around = position.path.iter().cloned();
+                let path: Rc<[String]> = around.chain(key).chain(item).collect();
                 if !root {
                     entries.push(Entry {
                         path: position.path,

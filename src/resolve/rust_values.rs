@@ -1067,7 +1067,7 @@ impl Index<'_> {
                     let alias = &self.symbols[candidate as usize];
                     if alias.kind != SymKind::Alias
                         || alias.file != owner.file
-                        || self.owner_name(candidate) != owner.name
+                        || *self.owner_name(candidate) != *owner.name
                     {
                         return None;
                     }

@@ -905,8 +905,8 @@ struct Block {
 
 struct RawRef {
     kind: RefKind,
-    name: String,
-    qualifier: Option<String>,
+    name: crate::domain::name::Name,
+    qualifier: Option<crate::domain::name::Name>,
     scope: Option<usize>,
     token: usize,
     arity: u8,
@@ -2360,8 +2360,8 @@ impl<'t> Reader<'t> {
     fn reference(&mut self, kind: RefKind, token: usize, qualifier: Option<String>, arity: u8) {
         self.refs.push(RawRef {
             kind,
-            name: self.at(token).to_owned(),
-            qualifier,
+            name: self.at(token).into(),
+            qualifier: qualifier.map(Into::into),
             scope: self.scope(),
             token,
             arity,
@@ -2622,7 +2622,8 @@ impl<'t> Reader<'t> {
                 .entry(def.name.to_ascii_lowercase())
                 .or_insert(&def.name);
         }
-        let mut seen: FastSet<(String, Option<String>, Option<usize>)> = FastSet::default();
+        let mut seen: FastSet<(String, Option<crate::domain::name::Name>, Option<usize>)> =
+            FastSet::default();
         let mut refs: Vec<Ref> = Vec::with_capacity(self.refs.len());
         for raw in &self.refs {
             let token = self.tokens[raw.token];
@@ -2631,7 +2632,7 @@ impl<'t> Reader<'t> {
                 .map_or(raw.name.as_str(), |name| name);
             if raw.qualifier.is_none() && (self.hooks.builtin)(name)
                 || raw.kind == RefKind::Value
-                    && !seen.insert((name.to_owned(), raw.qualifier.clone(), raw.scope))
+                    && !seen.insert((name.to_owned(), raw.qualifier, raw.scope))
             {
                 continue;
             }

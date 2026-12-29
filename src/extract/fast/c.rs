@@ -363,8 +363,8 @@ struct RawDef {
 
 struct RawRef {
     kind: RefKind,
-    name: String,
-    qualifier: Option<String>,
+    name: Name,
+    qualifier: Option<Name>,
     byte: usize,
     line: u32,
     arity: u8,
@@ -937,8 +937,8 @@ impl<'a> Skim<'a> {
         let token = self.tok(index);
         self.emitted.push(RawRef {
             kind,
-            name: self.txt(index).to_owned(),
-            qualifier,
+            name: self.txt(index).into(),
+            qualifier: qualifier.map(Into::into),
             byte: token.start as usize,
             line: token.line,
             arity,
@@ -1120,7 +1120,7 @@ impl<'a> Skim<'a> {
                         } else {
                             RefKind::Value
                         },
-                        name: self.text[used.bytes.clone()].to_owned(),
+                        name: Name::new(&self.text[used.bytes.clone()]),
                         qualifier: None,
                         line: self.line_at(used.bytes.start),
                         byte: used.bytes.start,
@@ -5406,8 +5406,8 @@ impl<'a> Skim<'a> {
         if let Some((name, qualifier)) = self.current.clone().filter(|_| copies) {
             self.emitted.push(RawRef {
                 kind: RefKind::Call,
-                name,
-                qualifier,
+                name: name.into(),
+                qualifier: qualifier.map(Into::into),
                 byte: self.byte_of(start),
                 line: self.tok(value).line,
                 arity: NO_ARITY,
@@ -7117,8 +7117,8 @@ impl<'a> Skim<'a> {
             .map(|raw| {
                 let reference = Ref {
                     kind: raw.kind,
-                    name: raw.name.into(),
-                    qualifier: raw.qualifier.map(Name::from),
+                    name: raw.name,
+                    qualifier: raw.qualifier,
                     scope: scope_of(raw.byte),
                     line: raw.line,
                     byte: u32::try_from(raw.byte).unwrap_or(NO_BYTE),

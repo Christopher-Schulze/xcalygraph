@@ -9,6 +9,7 @@ use super::{Imports, Index, Outcome, modules, scope_chain};
 use crate::domain::facts::{FLAG_DECLARATION, Facts, Ref, SymKind};
 use crate::domain::filetype::FileType;
 use crate::domain::graph::{Confidence, has_qualified_suffix};
+use std::borrow::Cow;
 
 /// Transitive include depth and the most headers made visible to one file.
 const MAX_INCLUDE_DEPTH: usize = 6;
@@ -357,15 +358,15 @@ impl Index<'_> {
     /// Owning type name of a member: its parent type (with enclosing types) or its `Type::`
     /// qualifier. A local class named like a nested class (`Handler` in a test function versus
     /// `WriteBatch::Handler`) never owns the other's methods.
-    pub(super) fn owner_name(&self, symbol: u32) -> String {
+    pub(super) fn owner_name(&self, symbol: u32) -> Cow<'_, str> {
         let symbol_record = &self.symbols[symbol as usize];
         if symbol_record.parent != super::NONE {
             let parent = &self.symbols[symbol_record.parent as usize];
             if parent.kind.is_type() {
                 return if is_cfamily(self.file_type(parent.file)) {
-                    self.type_chain_name(symbol_record.parent)
+                    Cow::Owned(self.type_chain_name(symbol_record.parent))
                 } else {
-                    parent.name.to_string()
+                    Cow::Borrowed(parent.name.as_str())
                 };
             }
         }
@@ -375,9 +376,9 @@ impl Index<'_> {
                     .symbols
                     .get((symbol - self.base[symbol_record.file as usize]) as usize)
             })
-            .map(|local| local.owner)
-            .unwrap_or_default()
-            .to_string()
+            .map_or(Cow::Borrowed(""), |local| {
+                Cow::Borrowed(local.owner.as_str())
+            })
     }
 
     /// Whether a class stands in a function, where alone it has its name.

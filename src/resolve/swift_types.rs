@@ -805,7 +805,7 @@ impl Index<'_> {
         Some(named.any(|&symbol| {
             let owner = self.owner_name(symbol);
             self.symbols[symbol as usize].parent == NONE
-                && (*owner == *own || extended.contains(&owner.as_str()))
+                && (*owner == *own || extended.contains(&&*owner))
         }))
     }
 
@@ -827,7 +827,7 @@ impl Index<'_> {
                         let symbol = &self.symbols[method as usize];
                         symbol.kind == SymKind::Method && symbol.parent == NONE && {
                             let owner = self.owner_name(method);
-                            *owner == *own || protocols.contains(&owner.as_str())
+                            *owner == *own || protocols.contains(&&*owner)
                         }
                     })
                     .collect()

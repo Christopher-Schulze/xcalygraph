@@ -486,7 +486,7 @@ fn yaml(path: &str, text: &str, facts: &mut Facts) {
         if !entry.key.is_empty()
             && let Some(kind) = entry.kind
         {
-            let mut segments = entry.path.clone();
+            let mut segments = entry.path.to_vec();
             segments.push(entry.key.clone());
             push_key(facts, &segments, kind, entry.line);
         }

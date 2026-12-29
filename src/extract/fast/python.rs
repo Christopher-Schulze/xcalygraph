@@ -145,9 +145,9 @@ struct RawDef {
 
 #[derive(Clone)]
 struct RawRef {
-    name: String,
+    name: Name,
     kind: RefKind,
-    qualifier: Option<String>,
+    qualifier: Option<Name>,
     byte: u32,
     line: u32,
     arity: u8,
@@ -2277,9 +2277,9 @@ impl<'a> Parser<'a> {
         self.tick()?;
         let token = self.toks[tok];
         self.refs.push(RawRef {
-            name,
+            name: name.into(),
             kind,
-            qualifier,
+            qualifier: qualifier.map(Into::into),
             byte: token.start,
             line: token.line,
             arity,
@@ -6088,11 +6088,11 @@ impl<'a> Parser<'a> {
                     .map(|_| target)
             })
             .collect();
-        let list_value_names: FastSet<String> = self
+        let list_value_names: FastSet<Name> = self
             .refs
             .iter()
             .filter(|raw| raw.in_list)
-            .map(|raw| raw.name.clone())
+            .map(|raw| raw.name)
             .collect();
         let mut raw_refs = std::mem::take(&mut self.refs);
         raw_refs.retain(|raw| !def_name_bytes.contains(&raw.byte));
@@ -6117,9 +6117,9 @@ impl<'a> Parser<'a> {
             .map(|symbol| symbol.name.to_string())
             .collect();
         struct FoldedRef {
-            name: String,
+            name: Name,
             kind: RefKind,
-            qualifier: Option<String>,
+            qualifier: Option<Name>,
             scope: Option<u32>,
             line: u32,
             byte: u32,
@@ -6130,7 +6130,7 @@ impl<'a> Parser<'a> {
         let mut facts_refs: Vec<FoldedRef> = Vec::with_capacity(folded.len());
         for raw in folded {
             let builtin = raw.qualifier.is_none() && (hooks.builtin)(&raw.name);
-            if builtin && !local_functions.contains(&raw.name) {
+            if builtin && !local_functions.contains(raw.name.as_str()) {
                 continue;
             }
             let mut scope = scope_of(&ranges, &parents, raw.byte);
@@ -6158,7 +6158,7 @@ impl<'a> Parser<'a> {
         }
 
         // --- python list locals, lambdas, globals ---
-        let binds_list = |text: &str, values: &FastSet<String>| {
+        let binds_list = |text: &str, values: &FastSet<Name>| {
             values.iter().any(|name| text.contains(name.as_str()))
         };
         let mut locals: Vec<(u32, String)> = Vec::new();
@@ -6200,21 +6200,21 @@ impl<'a> Parser<'a> {
                 span.1 = end;
             }
         }
-        let globals: FastSet<(Option<u32>, String)> = self
+        let globals: FastSet<(Option<u32>, Name)> = self
             .list_globals
             .iter()
-            .map(|&(pos, ref name)| (scope_of(&ranges, &parents, pos), name.clone()))
+            .map(|&(pos, ref name)| (scope_of(&ranges, &parents, pos), Name::new(name)))
             .collect();
-        let shadowed: FastSet<(Option<u32>, String)> = locals
+        let shadowed: FastSet<(Option<u32>, Name)> = locals
             .iter()
-            .map(|&(pos, ref name)| (scope_of(&ranges, &parents, pos), name.clone()))
+            .map(|&(pos, ref name)| (scope_of(&ranges, &parents, pos), Name::new(name)))
             .collect();
-        let mut definitions: crate::domain::hash::FastMap<(Option<u32>, String), u32> =
+        let mut definitions: crate::domain::hash::FastMap<(Option<u32>, Name), u32> =
             crate::domain::hash::FastMap::default();
         for symbol in &symbols {
             if symbol.kind == Some(SymKind::Fn) {
                 definitions
-                    .entry((symbol.parent, symbol.name.to_string()))
+                    .entry((symbol.parent, symbol.name))
                     .and_modify(|line| *line = (*line).min(symbol.line))
                     .or_insert(symbol.line);
             }
@@ -6252,16 +6252,17 @@ impl<'a> Parser<'a> {
                 if !field.type_name.is_empty() {
                     continue;
                 }
+                let called = Name::new(&callee);
                 let mut scope = scope_of(&ranges, &parents, field.position);
                 while let Some(current) = scope {
-                    if shadowed.contains(&(scope, callee.clone()))
-                        || definitions.contains_key(&(scope, callee.clone()))
+                    if shadowed.contains(&(scope, called))
+                        || definitions.contains_key(&(scope, called))
                     {
                         break;
                     }
                     scope = symbols[current as usize].parent;
                 }
-                if scope.is_none() && !definitions.contains_key(&(None, callee.clone())) {
+                if scope.is_none() && !definitions.contains_key(&(None, called)) {
                     field.type_name = callee;
                 }
             }
@@ -6269,7 +6270,7 @@ impl<'a> Parser<'a> {
                 if entry.kind != RefKind::Value || entry.qualifier.is_some() || !entry.in_list {
                     return true;
                 }
-                if lambda_spans.get(&entry.name).is_some_and(|spans| {
+                if lambda_spans.get(entry.name.as_str()).is_some_and(|spans| {
                     spans
                         .iter()
                         .any(|&(s, e)| s <= entry.byte && entry.byte < e)
@@ -6278,15 +6279,15 @@ impl<'a> Parser<'a> {
                 }
                 let mut scope = entry.scope;
                 loop {
-                    if shadowed.contains(&(scope, entry.name.clone())) {
+                    if shadowed.contains(&(scope, entry.name)) {
                         return false;
                     }
-                    if globals.contains(&(scope, entry.name.clone())) {
+                    if globals.contains(&(scope, entry.name)) {
                         entry.identity = Some("python-list-global".to_owned());
                         return true;
                     }
                     if definitions
-                        .get(&(scope, entry.name.clone()))
+                        .get(&(scope, entry.name))
                         .is_some_and(|&line| line < entry.line)
                     {
                         return true;

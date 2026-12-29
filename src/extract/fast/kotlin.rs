@@ -206,8 +206,8 @@ struct RawDef {
 
 struct RawRef {
     kind: RefKind,
-    name: String,
-    qualifier: Option<String>,
+    name: Name,
+    qualifier: Option<Name>,
     arity: u8,
 }
 
@@ -773,8 +773,8 @@ impl<'a> Skim<'a> {
             self.byte_of(index),
             RawRef {
                 kind,
-                name: self.text_of(index).to_owned(),
-                qualifier,
+                name: self.text_of(index).into(),
+                qualifier: qualifier.map(Into::into),
                 arity,
             },
         ));
@@ -2736,8 +2736,8 @@ impl<'a> Skim<'a> {
             }
             refs.push(Ref {
                 kind: raw.kind,
-                name: raw.name.clone().into(),
-                qualifier: raw.qualifier.clone().map(Name::from),
+                name: raw.name,
+                qualifier: raw.qualifier,
                 scope: scope_of(*byte),
                 line: self.line_at(*byte),
                 byte: u32::try_from(*byte).unwrap_or(NO_BYTE),

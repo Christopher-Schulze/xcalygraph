@@ -109,8 +109,8 @@ struct RawDef {
 #[derive(Clone)]
 struct RawRefObs {
     kind: RefKind,
-    name: String,
-    qualifier: Option<String>,
+    name: Name,
+    qualifier: Option<Name>,
     /// Dedup key: name token index plus 0 for the name token itself, 1 for a
     /// path/generic node starting at that token, 2 and up for the further functions an
     /// `impl` bound covers.
@@ -123,8 +123,8 @@ struct RawRefObs {
 
 struct RawRef {
     kind: Option<RefKind>,
-    name: String,
-    qualifier: Option<String>,
+    name: Name,
+    qualifier: Option<Name>,
     position: u32,
     line: u32,
     arity: u8,
@@ -940,8 +940,8 @@ impl<'a> Parser<'a> {
         }
         self.emit_ref(RawRefObs {
             kind: RefKind::Type,
-            name: self.tok_text(name_tok).to_owned(),
-            qualifier,
+            name: self.tok_text(name_tok).into(),
+            qualifier: qualifier.map(Into::into),
             key: (name_tok as u32, 0),
             position: self.byte_of(name_tok),
             line: self.toks[name_tok].line,
@@ -1705,8 +1705,8 @@ impl<'a> Parser<'a> {
         let arity = 0u8;
         self.emit_ref(RawRefObs {
             kind: RefKind::Implement,
-            name: crate::extract::engine::type_name(&raw),
-            qualifier,
+            name: crate::extract::engine::type_name(&raw).into(),
+            qualifier: qualifier.map(Into::into),
             key: (bound.start_tok as u32, u32::from(bound.tag)),
             position,
             line: self.toks[bound.start_tok].line,
@@ -1721,7 +1721,9 @@ impl<'a> Parser<'a> {
         }
         self.emit_ref(RawRefObs {
             kind: RefKind::Inherit,
-            name: self.tok_range_text(bound.text_range.0, bound.text_range.1),
+            name: self
+                .tok_range_text(bound.text_range.0, bound.text_range.1)
+                .into(),
             qualifier: None,
             key: (bound.start_tok as u32, u32::from(bound.tag)),
             position: self.byte_of(bound.start_tok),
@@ -2404,7 +2406,7 @@ impl<'a> Parser<'a> {
             let position = self.byte_of(param.name_tok);
             self.emit_ref(RawRefObs {
                 kind: RefKind::Implement,
-                name: param.name.clone(),
+                name: param.name.as_str().into(),
                 qualifier: None,
                 key: (param.name_tok as u32, 0),
                 position,
@@ -2930,9 +2932,11 @@ impl<'a> Parser<'a> {
         };
         self.emit_ref(RawRefObs {
             kind,
-            name: self.tok_text(tok).to_owned(),
+            name: self.tok_text(tok).into(),
             // Exported macros live at the crate root, whatever module declares them.
-            qualifier: qualifier.filter(|path| !(invoked && path == "crate")),
+            qualifier: qualifier
+                .filter(|path| !(invoked && path == "crate"))
+                .map(Into::into),
             key: (tok as u32, 0),
             position: self.byte_of(tok),
             line: self.toks[tok].line,
@@ -3122,8 +3126,8 @@ impl<'a> Parser<'a> {
         };
         self.emit_ref(RawRefObs {
             kind: RefKind::Call,
-            name: self.tok_text(last.tok).to_owned(),
-            qualifier,
+            name: self.tok_text(last.tok).into(),
+            qualifier: qualifier.map(Into::into),
             key: (last.tok as u32, 0),
             position: self.byte_of(last.tok),
             line: self.toks[last.tok].line,
@@ -3160,8 +3164,8 @@ impl<'a> Parser<'a> {
         }
         self.emit_ref(RawRefObs {
             kind: RefKind::Call,
-            name,
-            qualifier,
+            name: name.into(),
+            qualifier: qualifier.map(Into::into),
             key: (name_tok as u32, 0),
             position: name_pos,
             line: self.toks[name_tok].line,
@@ -3189,7 +3193,7 @@ impl<'a> Parser<'a> {
             .iter_mut()
             .find(|call| call.kind == RefKind::Call)
         {
-            call.qualifier = Some(owner);
+            call.qualifier = Some(owner.into());
         }
         Some(())
     }
@@ -3276,7 +3280,7 @@ impl<'a> Parser<'a> {
         }
         self.emit_ref(RawRefObs {
             kind: RefKind::Value,
-            name: text.to_owned(),
+            name: text.into(),
             qualifier: None,
             key: (tok as u32, 0),
             position: self.byte_of(tok),
@@ -3346,8 +3350,8 @@ impl<'a> Parser<'a> {
         let qualifier = self.path_qualifier(segs, true)?;
         self.emit_ref(RawRefObs {
             kind: RefKind::Value,
-            name: self.tok_text(last.tok).to_owned(),
-            qualifier,
+            name: self.tok_text(last.tok).into(),
+            qualifier: qualifier.map(Into::into),
             key: (last.tok as u32, 0),
             position: self.byte_of(last.tok),
             line: self.toks[last.tok].line,
@@ -6740,7 +6744,7 @@ impl<'a> Parser<'a> {
         for &name_tok in &self.impls[last].pending_names.clone() {
             self.emit_ref(RawRefObs {
                 kind: RefKind::Implement,
-                name: self.tok_text(name_tok).to_owned(),
+                name: self.tok_text(name_tok).into(),
                 qualifier: None,
                 key: (name_tok as u32, 0),
                 position: 0,
@@ -6831,8 +6835,8 @@ impl<'a> Parser<'a> {
                 );
                 self.emit_ref(RawRefObs {
                     kind: RefKind::Path,
-                    name: decoded.clone(),
-                    qualifier: Some(qualifier),
+                    name: decoded.as_str().into(),
+                    qualifier: Some(qualifier.into()),
                     key: (path_values[0].0 as u32, 0),
                     position: self.byte_of(start_tok),
                     line: self.toks[path_values[0].0].line,
@@ -7039,8 +7043,8 @@ pub fn macro_facts(source: &[u8], hooks: &Hooks, groups: &[usize]) -> MacroFacts
     }
     let references = parser.refs.into_iter().map(|found| MacroReference {
         kind: found.kind,
-        name: found.name,
-        qualifier: found.qualifier,
+        name: found.name.to_string(),
+        qualifier: found.qualifier.map(|it| it.to_string()),
         identity: found.identity,
         byte: found.position,
         line: found.line,
@@ -7229,7 +7233,7 @@ impl<'a> Parser<'a> {
         for obs in std::mem::take(&mut self.refs) {
             let entry = folded.entry(obs.key).or_insert_with(|| RawRef {
                 kind: None,
-                name: String::new(),
+                name: Default::default(),
                 qualifier: None,
                 position: 0,
                 line: 0,
@@ -7382,15 +7386,10 @@ impl<'a> Parser<'a> {
             });
             stack.push(index);
         }
-        let local_functions: HashSet<(String, bool)> = symbols
+        let local_functions: HashSet<(Name, bool)> = symbols
             .iter()
             .filter(|symbol| matches!(symbol.kind(), SymKind::Fn | SymKind::Macro))
-            .map(|symbol| {
-                (
-                    symbol.name.as_str().to_owned(),
-                    symbol.kind() == SymKind::Macro,
-                )
-            })
+            .map(|symbol| (symbol.name, symbol.kind() == SymKind::Macro))
             .collect();
         // `use crate::Result` and `type Result<T> = ..` rebind a prelude type for the file.
         let rebound_types: HashSet<&str> = {
@@ -7414,7 +7413,7 @@ impl<'a> Parser<'a> {
             };
             let is_builtin = raw.qualifier.is_none() && (self.hooks.builtin)(&raw.name);
             let is_macro_identity = raw.identity.as_deref() == Some("rust:macro");
-            let is_local = local_functions.contains(&(raw.name.clone(), is_macro_identity));
+            let is_local = local_functions.contains(&(raw.name, is_macro_identity));
             let rebound = kind == RefKind::Type && rebound_types.contains(raw.name.as_str());
             if is_builtin && !is_local && !rebound {
                 continue;
@@ -7423,8 +7422,8 @@ impl<'a> Parser<'a> {
             assembled.push(AssembledRef {
                 reference: Ref {
                     kind,
-                    name: Name::from(raw.name),
-                    qualifier: raw.qualifier.map(Name::from),
+                    name: raw.name,
+                    qualifier: raw.qualifier,
                     scope,
                     line: raw.line,
                     byte: raw.position,

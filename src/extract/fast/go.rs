@@ -84,8 +84,8 @@ pub(in crate::extract) fn expression(
         .into_iter()
         .map(|raw| Ref {
             kind: raw.kind,
-            name: raw.name.into(),
-            qualifier: raw.qualifier.map(crate::domain::name::Name::from),
+            name: raw.name,
+            qualifier: raw.qualifier,
             scope: None,
             line: raw.line,
             byte: raw.byte as u32,
@@ -219,8 +219,8 @@ struct Def {
 #[derive(Clone)]
 struct RawRef {
     kind: RefKind,
-    name: String,
-    qualifier: Option<String>,
+    name: crate::domain::name::Name,
+    qualifier: Option<crate::domain::name::Name>,
     byte: usize,
     line: u32,
     arity: u8,
@@ -771,7 +771,7 @@ impl<'a> Skim<'a> {
                 let line = token.map_or(1, |t| t.line);
                 self.emit_ref(RawRef {
                     kind: RefKind::Value,
-                    name,
+                    name: name.into(),
                     qualifier: None,
                     byte: *byte,
                     line,
@@ -787,8 +787,8 @@ impl<'a> Skim<'a> {
                 let line = token.map_or(1, |t| t.line);
                 self.emit_ref(RawRef {
                     kind: RefKind::Value,
-                    name,
-                    qualifier: Some(qualifier),
+                    name: name.into(),
+                    qualifier: Some(qualifier.into()),
                     byte: *name_byte,
                     line,
                     arity: crate::domain::facts::NO_ARITY,
@@ -859,8 +859,8 @@ impl<'a> Skim<'a> {
         let index = self.refs.len();
         self.refs.push(RawRef {
             kind: RefKind::Type,
-            name,
-            qualifier,
+            name: name.into(),
+            qualifier: qualifier.map(Into::into),
             byte: token.start as usize,
             line: token.line,
             arity: crate::domain::facts::NO_ARITY,
@@ -2011,7 +2011,7 @@ impl<'a> Skim<'a> {
                         let (arity, _) = self.parse_call_args(false, type_first)?;
                         self.emit_ref(RawRef {
                             kind: RefKind::Call,
-                            name,
+                            name: name.into(),
                             qualifier: None,
                             byte: *byte,
                             line,
@@ -2042,8 +2042,8 @@ impl<'a> Skim<'a> {
                         }
                         self.emit_ref(RawRef {
                             kind: RefKind::Call,
-                            name,
-                            qualifier: Some(qualifier),
+                            name: name.into(),
+                            qualifier: Some(qualifier.into()),
                             byte: *name_byte,
                             line,
                             arity,
@@ -3264,8 +3264,8 @@ impl<'a> Skim<'a> {
             rows.push((
                 Ref {
                     kind: raw.kind,
-                    name: raw.name.into(),
-                    qualifier: raw.qualifier.map(crate::domain::name::Name::from),
+                    name: raw.name,
+                    qualifier: raw.qualifier,
                     scope,
                     line: raw.line,
                     byte: raw.byte as u32,

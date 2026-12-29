@@ -48,8 +48,8 @@ struct RawDef {
 
 struct RawRef {
     kind: RefKind,
-    name: String,
-    qualifier: Option<String>,
+    name: crate::domain::name::Name,
+    qualifier: Option<crate::domain::name::Name>,
     byte: usize,
     line: u32,
     arity: u8,
@@ -526,7 +526,7 @@ impl Skim<'_> {
             }
             self.refs.push(RawRef {
                 kind: RefKind::Type,
-                name: self.txt(*cursor).to_owned(),
+                name: self.txt(*cursor).into(),
                 qualifier: None,
                 byte: self.tok(*cursor).start as usize,
                 line: self.tok(*cursor).line,
@@ -818,8 +818,8 @@ impl Skim<'_> {
     fn emit(&mut self, kind: RefKind, index: usize, qualifier: Option<String>, arity: u8) {
         self.refs.push(RawRef {
             kind,
-            name: self.txt(index).to_owned(),
-            qualifier,
+            name: self.txt(index).into(),
+            qualifier: qualifier.map(Into::into),
             byte: self.tok(index).start as usize,
             line: self.tok(index).line,
             arity,
@@ -2323,8 +2323,8 @@ impl Skim<'_> {
             rows.push((
                 Ref {
                     kind: raw.kind,
-                    name: raw.name.into(),
-                    qualifier: raw.qualifier.map(crate::domain::name::Name::from),
+                    name: raw.name,
+                    qualifier: raw.qualifier,
                     scope,
                     line: raw.line,
                     byte: u32::try_from(raw.byte).unwrap_or(NO_BYTE),

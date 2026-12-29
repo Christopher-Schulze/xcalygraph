@@ -864,12 +864,12 @@ fn compose_command_runs(
             command_words_runs(facts, scope, &words, entry.line, CommandSyntax::Process);
         }
         Some(ValueKind::Array) => {
-            let mut path = entry.path.clone();
+            let mut path = entry.path.to_vec();
             path.extend([entry.key.clone(), "[]".to_owned()]);
             let words: Vec<&str> = following
                 .iter()
                 .take_while(|item| item.document == entry.document && item.path.starts_with(&path))
-                .filter(|item| item.path == path && item.key.is_empty())
+                .filter(|item| *item.path == *path && item.key.is_empty())
                 .map(|item| {
                     if item.kind == Some(ValueKind::String) {
                         item.value.as_str()
