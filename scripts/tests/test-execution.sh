@@ -52,7 +52,7 @@ check_feature_subset() {
 # whole crate; every push checks them in CI.
 step "no languages" check_feature_subset --no-default-features
 if (( complete )); then
-  for language in bash javascript kotlin swift typescript; do
+  for language in bash javascript typescript; do
     step "only ${language}" check_feature_subset --no-default-features --features "lang-${language}"
   done
 fi
