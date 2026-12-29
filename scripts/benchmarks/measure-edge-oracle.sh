@@ -354,6 +354,7 @@ merged_names = collections.defaultdict(set)
 reference_positions = collections.defaultdict(list)
 # Every place that the compiler says anything about, names of other packages and locals included.
 named_columns = collections.defaultdict(list)
+symbol_columns = collections.defaultdict(set)
 for document in index["documents"]:
     path = document["relative_path"]
     scopes = []
@@ -386,6 +387,7 @@ for document in index["documents"]:
         symbol = occurrence["symbol"]
         point, behind = points(occurrence.get("range"), occurrence.get("TypedRange"))
         named_columns[(path, point[0] + 1)].append((point[1], behind[1] if behind[0] == point[0] else sys.maxsize))
+        symbol_columns[(path, point[0] + 1, occurrence["symbol"])].add((point[1], behind[1]))
         active = [scope for scope in active if point < scope[1]]
         while position < len(scopes) and scopes[position][0] <= point:
             scope = scopes[position]
@@ -454,6 +456,17 @@ def is_silent(path, line, name):
     columns = [match.start() for match in re.finditer(rf"(?<!\w){re.escape(name)}(?!\w)", lines[line - 1])]
     return bool(columns) and not any(start <= column < end for column in columns
                                      for start, end in named_columns.get((path, line), ()))
+
+def is_object_key(path, line, symbol):
+    # `{ send: (text) => .. }` names the member it gives a value to and calls nothing. SCIP counts
+    # characters, so the columns fit the text.
+    lines = source_lines(path)
+    places = symbol_columns.get((path, line, symbol))
+    if language not in ("typescript", "javascript") or line > len(lines) or not places:
+        return False
+    text = lines[line - 1]
+    return all(re.match(r"\s*:", text[end:]) and re.search(r"(?:^|[{,])\s*$", text[:start]) is not None
+               for start, end in places)
 
 def macro_owner(path, line, expected):
     owners = [owner for values, owner in reference_owners.get((path, line), ())
@@ -635,6 +648,8 @@ for (path, line), symbols in references.items():
         kind = kinds.get(symbol)
         if group == "recall-types" and language == "rust" and symbol.count("#") >= 2 and kind in (None, 0, 12, "EnumMember", "UnspecifiedKind"):
             group = "recall-variants"
+        if group == "recall-calls" and is_object_key(path, line, symbol):
+            continue
         if group is not None:
             pair = (group, path, symbol)
             pairs.add(pair)

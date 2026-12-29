@@ -1,0 +1,13 @@
+rows.Box -uses-> rows.Row @24
+rows.Box.show -calls?-> rows.Row.render @27
+rows.Child -uses-> rows.Row @13
+rows.byAlias -calls?-> rows.Row.render @16
+rows.byAlias -uses-> rows.Child @15
+rows.byParameter -calls?-> rows.Row.render @20
+rows.byParameter -uses-> rows.Row @19
+rows.ofBoth -calls-> rows.Cell.render @40
+rows.ofBoth -calls-> rows.Row.render @40
+rows.ofBoth -uses-> rows.Cell @39
+rows.ofBoth -uses-> rows.Row @39
+rows.ofLists -uses-> rows.Row @31
+ambiguous rows.ts 2

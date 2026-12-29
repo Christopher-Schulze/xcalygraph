@@ -531,9 +531,10 @@ fn typescript_named_unions_reach_the_arms_that_declare_the_member() -> TestResul
         assert_eq!(calls(&root, caller)?, ["a.Only.solo inferred"], "{caller}");
     }
     assert_eq!(calls(&root, "nullable")?, ["a.Left.run exact"]);
-    for caller in ["open", "listed", "missing"] {
-        assert!(calls(&root, caller)?.is_empty(), "{caller}");
-    }
+    // A list has no `run`, and what is not known of `Outside` leaves the call on `Left` possible.
+    assert_eq!(calls(&root, "open")?, ["a.Left.run inferred"]);
+    assert_eq!(calls(&root, "listed")?, ["a.Right.run inferred"]);
+    assert!(calls(&root, "missing")?.is_empty());
     fs::remove_dir_all(root)?;
     Ok(())
 }

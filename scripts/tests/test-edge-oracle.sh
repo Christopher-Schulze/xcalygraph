@@ -125,6 +125,34 @@ with tempfile.TemporaryDirectory(prefix="edge-oracle-regression.", dir=cache) as
     assert actual == expected, f"caller oracle verdicts: {actual}; expected {expected}"
     recall = next(row for row in csv.reader(caller_result.stdout.splitlines(), delimiter="\t") if row[2] == "recall-calls")
     assert recall[4:] == ["5", "3", "0", "2", "100.0"], recall
+    # A key of an object names the member it sets and is no call; `sink.send(1)` is one.
+    keys = work / "keys"
+    keys.mkdir()
+    (keys / "a.ts").write_text(
+        "interface Sink { send(n: number): void }\n"
+        "const sink: Sink = { send: (n) => {} }\n"
+        "sink.send(1)\n"
+        "const both: Sink = { send: (n) => sink.send(n) }\n"
+    )
+    member = "scip-typescript npm keys 1.0.0 `a.ts`/Sink#send()."
+    for used, wanted in (([[1, 21, 25]], None), ([[1, 21, 25], [2, 5, 9]], "3"), ([[3, 21, 25], [3, 39, 43]], "4")):
+        keys_compiler = work / "keys.json"
+        keys_compiler.write_text(json.dumps({"documents": [{
+            "language": "typescript", "relative_path": "a.ts",
+            "occurrences": [{"range": [0, 17, 21], "symbol": member, "symbol_roles": 1}]
+            + [{"range": place, "symbol": member} for place in used],
+            "symbols": [{"symbol": member, "kind": 26, "display_name": "send"}],
+        }]}))
+        keys_edges = work / "keys.edges.tsv"
+        keys_edges.write_text("")
+        keys_verdicts = work / "keys.verdicts.tsv"
+        subprocess.run(
+            [sys.executable, "-I", "-", "keys", "typescript", str(keys_compiler), str(keys_edges), str(keys_verdicts)],
+            input=program, text=True, capture_output=True, env=dict(os.environ, HOME=str(home)), check=True,
+        )
+        missed = [row[4] for row in csv.reader((work / "keys.missed.tsv").open(), delimiter="\t")]
+        assert missed == ([wanted] if wanted else []), (used, missed)
+
     # A macro invocation resolved to its definition under a generated expansion owner names the
     # target on the line without proving the caller.
     macro_compiler = work / "macro.scip.json"

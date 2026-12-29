@@ -226,6 +226,7 @@ An import follows the export lines between it and the declaration: `export { a a
 |---|---|
 | `isDisk(x)`, `x.isDisk()` | the type that the called function declares by `x is Disk`; without such a result nothing |
 | `assertDisk(x);`, `assert(x instanceof Disk);` | the same up to the end of the block |
+| `child: string \| Row`, `type Child = string \| Row \| Child[]` | the arms of the project that have the member, inferred; basic types, lists and types from outside are passed over |
 | `x.kind === "disk"`, `switch (x.kind) { case Kind.Disk: }` | the alternatives of the union whose member `kind` can have that value; named constants are compared by the literal they hold |
 | `isDisk(x) \|\| isLamp(x)`, a failed test, `default:` | the alternatives that remain |
 
@@ -1073,7 +1074,7 @@ The retained timing artifacts and exact source identities are required when comp
 
 ### Relation accuracy
 
-Measured 2026-12-29 with extraction 382 and resolution 323. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
+Measured 2026-12-29 with extraction 383 and resolution 324. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
 
 Recall counts distinct reference pairs found. Exact and inferred count right/wrong claims, including compiler-confirmed targets whose caller remains unproven in the compiler index comparison. Unjudged counts explicit unknown verdicts outside precision. Files counts extracted files of all roles across the project. Oracle scope differs by language. SQL lacks a pinned run. Bash, Groovy, Kotlin and Scala lack comparable totals.
 
@@ -1138,7 +1139,7 @@ Recall counts distinct reference pairs found. Exact and inferred count right/wro
 | swift | swift-argument-parser | 691/711 | 700/0 | 382/19 | 1228 | 255 |
 | terraform | microservices-demo | 40/40 | 40/0 | 1/0 | 0 | 339 |
 | terraform | terraform-null-label † | 944/944 | 857/0 | 0/0 | 0 | 57 |
-| typescript | hono | 1641/1667 | 4885/0 | 217/0 | 549 | 558 |
+| typescript | hono | 1636/1649 | 4885/0 | 220/0 | 551 | 558 |
 | typescript | ky | 198/198 | 516/0 | 0/0 | 1 | 110 |
 | vbnet | compactgui | 338/339 | 380/0 | 40/0 | 266 | 138 |
 | xaml | windows-appsample-customers-orders-database | 245/245 | 369/0 | 17/0 | 0 | 149 |

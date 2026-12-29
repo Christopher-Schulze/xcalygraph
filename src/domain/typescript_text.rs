@@ -220,6 +220,7 @@ pub fn plain_name(text: &str) -> Option<&str> {
     name.split('.').all(word).then_some(name)
 }
 
+#[cfg(feature = "lang-typescript")]
 pub fn plain_names<'t>(parts: &[&'t str]) -> Option<Vec<&'t str>> {
     (parts.len() > 1)
         .then(|| parts.iter().map(|part| plain_name(part)).collect())
@@ -624,9 +625,19 @@ pub fn literal_type(text: &str) -> Option<String> {
     (text.len() <= LONGEST).then_some(text)
 }
 
-/// The arms of a union of named types, as `A|B`.
+/// The arms of a union as `A|B`; one that has no name (`Row[]`, `"a"`, `() => void`) is `object`.
+/// `None` where no arm has one.
 pub fn arm_names(arms: &[&str]) -> Option<String> {
-    plain_names(arms).map(|names| names.join("|"))
+    if arms.len() < 2 {
+        return None;
+    }
+    let names: Vec<Option<&str>> = arms.iter().map(|arm| plain_name(arm)).collect();
+    names.iter().flatten().next()?;
+    let names: Vec<&str> = names
+        .into_iter()
+        .map(|name| name.unwrap_or("object"))
+        .collect();
+    Some(names.join("|"))
 }
 
 /// The arms of `type A = B | C<D>`.

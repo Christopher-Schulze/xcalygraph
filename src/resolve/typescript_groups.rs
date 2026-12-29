@@ -460,22 +460,33 @@ impl<'a> Index<'a> {
         let mut names: Vec<&str> = type_name.strip_prefix(prefix)?.split(separator).collect();
         let present = names.len();
         names.retain(|&name| name != facts::TYPESCRIPT_ABSENT_ARM);
-        let certainty = if names.len() == present {
-            Confidence::Exact
-        } else {
-            Confidence::Inferred
-        };
-        if names.len() < 2 || names.iter().any(|name| name.is_empty()) {
+        if present < 2 || names.iter().any(|name| name.is_empty()) {
             return None;
         }
         let mut types = Vec::with_capacity(names.len());
         for name in names {
-            let (mut resolved, confidence) = self.resolve_type(file, imports, scope, name)?;
+            // `string | Row`: a member of the project belongs to the row, the code has told the
+            // two apart.
+            let Some((mut resolved, confidence)) = self.resolve_type(file, imports, scope, name)
+            else {
+                if union {
+                    continue;
+                }
+                return None;
+            };
             if confidence != Confidence::Exact || resolved.len() != 1 {
                 return None;
             }
             types.push(resolved.pop()?);
         }
+        if types.is_empty() {
+            return None;
+        }
+        let certainty = if types.len() == present {
+            Confidence::Exact
+        } else {
+            Confidence::Inferred
+        };
         types.sort_unstable();
         types.dedup();
         let branches = if union {
@@ -489,9 +500,9 @@ impl<'a> Index<'a> {
         Some((branches, certainty))
     }
 
-    /// The types behind the arms of a union alias, those of nested aliases included. `None` for
-    /// every other type and unless each arm is a type of the project.
-    fn union_arms(&self, symbol: u32) -> Option<Ids> {
+    /// The types behind the arms of a union alias, those of nested aliases included, and whether
+    /// other arms are no types of the project. `None` for every other type.
+    fn union_arms(&self, symbol: u32) -> Option<(Ids, bool)> {
         let names = |symbol: u32| {
             (self.symbols[symbol as usize].kind == SymKind::Alias)
                 .then(|| {
@@ -503,6 +514,7 @@ impl<'a> Index<'a> {
         names(symbol)?;
         let mut seen: Ids = smallvec::smallvec![symbol];
         let mut arms = Ids::new();
+        let mut others = false;
         let mut next = 0;
         while let Some(&current) = seen.get(next) {
             next += 1;
@@ -513,14 +525,18 @@ impl<'a> Index<'a> {
             let file = self.symbols[current as usize].file;
             let scope = Some(current - self.base[file as usize]);
             for name in written.split('|') {
-                for arm in self.resolve_type(file, None, scope, name)?.0 {
+                let Some((found, _)) = self.resolve_type(file, None, scope, name) else {
+                    others = true;
+                    continue;
+                };
+                for arm in found {
                     if !seen.contains(&arm) {
                         seen.push(arm);
                     }
                 }
             }
         }
-        Some(arms)
+        (!arms.is_empty()).then_some((arms, others))
     }
 
     /// The arms of a union that a member `name` can belong to and whether some have none, so the
@@ -564,11 +580,10 @@ impl<'a> Index<'a> {
     /// The arms of `type A = B | C` when the only type of a receiver is such an alias.
     pub(super) fn alias_arms(&self, types: &[u32]) -> Option<Vec<Ids>> {
         let &[alias] = types else { return None };
-        let arms = self.union_arms(alias)?;
-        Some(
-            arms.into_iter()
-                .map(|arm| smallvec::smallvec![arm])
-                .collect(),
-        )
+        let (arms, others) = self.union_arms(alias)?;
+        // An arm without members: the code has to tell it apart.
+        let rest = others.then(Ids::new);
+        let arms = arms.into_iter().map(|arm| smallvec::smallvec![arm]);
+        Some(arms.chain(rest).collect())
     }
 }
