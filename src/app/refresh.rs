@@ -86,6 +86,17 @@ pub fn refresh(workspace: &Workspace, mode: Mode) -> Result<Report, AppError> {
         (stored, meta.write_time_ns)
     });
     let scan_start = now_ns();
+    let meta = Meta {
+        extraction_version: extract::extraction_version(),
+        binary_version: derive_version(),
+        root: workspace.root.to_string_lossy().into_owned(),
+        write_time_ns: scan_start,
+    };
+    // Before the long part: a build that is stopped leaves a folder that names its project.
+    let mut begun = 0;
+    if rebuilt {
+        begun = invalidate_meta(workspace, &meta)?;
+    }
     let derived_valid = derived_is_valid(workspace);
     let derived_for_scan = if !rebuilt && derived_valid {
         load_fingerprints(workspace)
@@ -114,7 +125,7 @@ pub fn refresh(workspace: &Workspace, mode: Mode) -> Result<Report, AppError> {
         changed: changes.changed.len(),
         deleted: changes.deleted.len(),
         rebuilt,
-        bytes_written: 0,
+        bytes_written: begun,
     };
     if changes.is_empty() && !rebuilt && derived_valid {
         // The process ends soon: freeing thousands of records would only delay the answer.
@@ -122,15 +133,9 @@ pub fn refresh(workspace: &Workspace, mode: Mode) -> Result<Report, AppError> {
         std::mem::forget(stored);
         return Ok(report);
     }
-    let meta = Meta {
-        extraction_version: extract::extraction_version(),
-        binary_version: derive_version(),
-        root: workspace.root.to_string_lossy().into_owned(),
-        write_time_ns: scan_start,
-    };
     stage("scan");
     store.remove_temp_leftovers();
-    if changes.has_content_changes() || rebuilt || !derived_valid {
+    if !rebuilt && (changes.has_content_changes() || !derived_valid) {
         report.bytes_written += invalidate_meta(workspace, &meta)?;
     }
     let extracted = std::mem::take(&mut changes.facts);

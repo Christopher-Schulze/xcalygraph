@@ -57,6 +57,7 @@ pub fn run(invocation: &Invocation) -> Result<String, AppError> {
         CommandName::Clean => return indexes::clean(options, &invocation.args),
         _ => {}
     }
+    crate::infra::memory_limit::watch();
     let workspace = Workspace::resolve(&invocation.options)?;
     let mode = if options.read_only && invocation.command != CommandName::Index {
         Mode::ReadOnly

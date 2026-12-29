@@ -129,6 +129,8 @@ codegen-units = 1
 # Release code without the slow link step, for tuning and the instruction guard.
 [profile.tuning]
 inherits = "release"
+# Profiles need the names; stripping in some builds only would build every dependency twice.
+strip = false
 lto = "off"
 codegen-units = 16
 incremental = true

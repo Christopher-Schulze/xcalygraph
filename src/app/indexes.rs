@@ -542,6 +542,36 @@ mod tests {
         Ok(())
     }
 
+    /// The folder of a build that ended early names its project, so that `ls` shows and `clean`
+    /// removes it.
+    #[test]
+    fn a_build_that_ended_early_is_listed_and_removed() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::app::refresh::{Mode, refresh};
+
+        let dir = TestDir::new("graphs-ended")?;
+        let base = dir.path().join("indexes");
+        // Gone between the start and the scan.
+        let root = dir.path().join("vanished");
+        let workspace = workspace::Workspace {
+            store: Store::new(store::index_dir(&base, &root)),
+            root: root.clone(),
+            default_base: None,
+        };
+        assert!(refresh(&workspace, Mode::Write).is_err());
+        let roots: Vec<PathBuf> = inventory(&base)?
+            .into_iter()
+            .map(|entry| entry.root)
+            .collect();
+        assert_eq!(roots, [root.as_path()]);
+        assert!(refresh(&workspace, Mode::ReadOnly).is_err());
+        assert!(matches!(
+            remove(&workspace.store.dir, None, true)?,
+            Removal::Deleted(_)
+        ));
+        assert!(!workspace.store.dir.exists());
+        Ok(())
+    }
+
     #[test]
     fn ages_read_compactly() {
         assert_eq!(age(None), "unused");

@@ -65,9 +65,11 @@ step "build tests" yielding cargo test --locked --no-run --jobs 1
 # Limit nested work only for correctness checks. Explicit worker-count tests
 # configure their own pools and the performance commands keep their own controls.
 export RAYON_NUM_THREADS=1
-step tests cargo test --locked --no-fail-fast
+# A walk that never ends in one test must not take the machine down.
+limited() { bash "${REPO_ROOT}/scripts/utils/run-limited.sh" 4096 2400 "$@"; }
+step tests limited cargo test --locked --no-fail-fast
 if [[ -d "${REPO_ROOT}/.cache/corpus-snapshots" ]]; then
-  step "corpus samples" cargo test --locked --bin silphscope corpus_sample_matches_engine -- --ignored
+  step "corpus samples" limited cargo test --locked --bin silphscope corpus_sample_matches_engine -- --ignored
 else
   echo "test-execution.sh: no local corpus snapshots; corpus samples unchecked" >&2
 fi
@@ -129,6 +131,7 @@ publication-paths
 release-provenance
 checkout-root
 prune-cache
+run-limited
 instruction-guard
 invalidated-build binary
 edge-oracle

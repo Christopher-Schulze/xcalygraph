@@ -3210,6 +3210,7 @@ fn python_calls_resolve_to_last_same_module_definition() -> io::Result<()> {
 fn corpus_graph(root: &Path) -> std::io::Result<Graph> {
     use crate::domain::facts::{Coverage, Facts};
 
+    crate::infra::memory_limit::watch();
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(1)
         .build()

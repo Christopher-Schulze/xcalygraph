@@ -626,8 +626,9 @@ impl Reader<'_> {
 
     fn data(&mut self, mut at: usize) -> usize {
         let words = self.words;
-        // Open items with their levels, and the file whose record follows.
-        let mut open: Vec<(u32, u32)> = Vec::new();
+        // Open items with their levels, and the file whose record follows. An unnamed one of a
+        // copybook has no symbol around it.
+        let mut open: Vec<(Option<u32>, u32)> = Vec::new();
         let mut record: Option<u32> = None;
         let mut area = String::new();
         while at < words.count() && !self.is_boundary(at) {
@@ -646,17 +647,17 @@ impl Reader<'_> {
             match word {
                 "COPY" => {
                     // The entries belong to the innermost group; an item with a picture is none.
-                    let group = open
-                        .iter()
-                        .rev()
-                        .map(|&(symbol, _)| symbol)
-                        .find(|&symbol| {
-                            let written = &self.facts.symbols[symbol as usize].signature;
-                            !written.split(' ').any(|word| {
-                                word.eq_ignore_ascii_case("PIC")
-                                    || word.eq_ignore_ascii_case("PICTURE")
-                            })
-                        });
+                    let group =
+                        open.iter()
+                            .rev()
+                            .filter_map(|&(symbol, _)| symbol)
+                            .find(|&symbol| {
+                                let written = &self.facts.symbols[symbol as usize].signature;
+                                !written.split(' ').any(|word| {
+                                    word.eq_ignore_ascii_case("PIC")
+                                        || word.eq_ignore_ascii_case("PICTURE")
+                                })
+                            });
                     let scope = group.or(record);
                     at = self.copy(at, scope);
                     continue;
@@ -717,7 +718,7 @@ impl Reader<'_> {
         at: usize,
         end: usize,
         area: &str,
-        open: &mut Vec<(u32, u32)>,
+        open: &mut Vec<(Option<u32>, u32)>,
         record: Option<u32>,
     ) {
         let words = self.words;
@@ -729,7 +730,7 @@ impl Reader<'_> {
             && words.up(name) != "FILLER";
         let program = self.programs.last().map(|program| program.symbol);
         let parent = match level {
-            88 => open.last().map(|&(symbol, _)| symbol),
+            88 => open.last().and_then(|&(symbol, _)| symbol),
             66 | 77 | 78 => {
                 open.clear();
                 None
@@ -738,7 +739,7 @@ impl Reader<'_> {
                 while open.last().is_some_and(|&(_, known)| known >= level) {
                     open.pop();
                 }
-                open.last().map(|&(symbol, _)| symbol).or(record)
+                open.last().and_then(|&(symbol, _)| symbol).or(record)
             }
         };
         let words_of = |word: &str| (at..end).any(|at| words.up(at) == word);
@@ -845,7 +846,7 @@ impl Reader<'_> {
         }
         if !matches!(level, 66 | 77 | 78 | 88) {
             // The parts of a FILLER belong to what is around it.
-            open.push((symbol.or(parent).or(program).unwrap_or(0), level));
+            open.push((symbol.or(parent).or(program), level));
         }
     }
 }
@@ -982,6 +983,19 @@ mod tests {
             .first()
             .map_or(String::new(), |it| it.identity.clone());
         (symbols.collect(), refs.collect(), stated)
+    }
+
+    /// The first entry of a copybook has no name and no program around it.
+    #[test]
+    fn unnamed_groups_of_a_copybook_own_nothing() {
+        assert!(summary("01 FILLER.\n  COPY Lib.\n").0.is_empty());
+        let (symbols, _, _) = summary(
+            "01 FILLER.\n  05 Rows-1.\n    10 Id PIC X.\n01 FILLER PIC X.\n  88 Ok VALUE 'Y'.\n01 Total PIC 9.\n",
+        );
+        assert_eq!(
+            symbols,
+            ["/Rows-1 2-2", "Rows-1/Id 3-3", "/Ok 5-5", "/Total 6-6"]
+        );
     }
 
     #[test]

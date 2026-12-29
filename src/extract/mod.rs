@@ -268,14 +268,14 @@ mod yaml;
 mod zig_values;
 
 use crate::domain::corpus::FileRecord;
-use crate::domain::facts::{Coverage, Facts};
+use crate::domain::facts::{Coverage, Facts, Symbol};
 use crate::domain::filetype::{Class, FileType};
 use crate::domain::role::{self, Role};
 
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 367;
+const EXTRACTION_VERSION: u32 = 368;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -290,7 +290,36 @@ pub fn extraction_version() -> u32 {
 
 /// Extracts the facts of one file of an extracted role.
 pub fn extract(record: &FileRecord, content: &[u8]) -> Facts {
-    extract_inner(record, content, false).facts
+    let mut facts = extract_inner(record, content, false).facts;
+    let cut = cut_parent_cycles(&mut facts.symbols);
+    debug_assert!(!cut, "a symbol of {} is around itself", record.path);
+    facts
+}
+
+/// Every pass over the graph walks from a symbol to the outermost one around it. A reader that
+/// puts a symbol into itself would keep them walking until the memory is used up.
+fn cut_parent_cycles(symbols: &mut [Symbol]) -> bool {
+    let mut cut = false;
+    for at in 0..symbols.len() {
+        // A cycle has at least one symbol that does not stand behind its parent.
+        if symbols[at]
+            .parent
+            .is_none_or(|parent| (parent as usize) < at)
+        {
+            continue;
+        }
+        let mut around = symbols[at].parent;
+        let mut steps = 0;
+        while let Some(parent) = around.filter(|_| steps <= symbols.len()) {
+            around = symbols.get(parent as usize).and_then(|outer| outer.parent);
+            steps += 1;
+        }
+        if around.is_some() {
+            symbols[at].parent = None;
+            cut = true;
+        }
+    }
+    cut
 }
 
 /// Extracts the usual facts plus transient, complete declaration identities for diff analysis.
@@ -1234,6 +1263,28 @@ mod tests {
     }
 
     #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn a_symbol_is_never_around_itself() {
+        let chain = |parents: &[Option<u32>]| -> (bool, Vec<Option<u32>>) {
+            let mut symbols: Vec<Symbol> = parents
+                .iter()
+                .map(|&parent| Symbol {
+                    parent,
+                    ..Symbol::default()
+                })
+                .collect();
+            let cut = cut_parent_cycles(&mut symbols);
+            (cut, symbols.iter().map(|symbol| symbol.parent).collect())
+        };
+        // Outer symbols may stand behind their parts.
+        let whole = [Some(2), Some(0), None, Some(1)];
+        assert_eq!(chain(&whole), (false, whole.to_vec()));
+        assert_eq!(chain(&[Some(0), Some(0)]), (true, vec![None, Some(0)]));
+        let (cut, parents) = chain(&[Some(2), Some(0), Some(1), Some(2)]);
+        assert!(cut);
+        assert_eq!(parents, [None, Some(0), Some(1), Some(2)]);
+    }
+
     #[test]
     fn typescript_overload_recovery_requires_complete_interfaces() {
         for (src, want) in [

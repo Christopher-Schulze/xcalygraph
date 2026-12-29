@@ -49,14 +49,30 @@ pub fn replace_with(target: &Path, content: &[u8], mode: u32) -> io::Result<()> 
 /// As [`replace_with`] for content in several parts.
 pub fn replace_with_parts(target: &Path, parts: &[&[u8]], mode: u32) -> io::Result<()> {
     let (temp, mut file) = create_beside(target, "tmp", mode)?;
-    let result = parts
-        .iter()
-        .try_for_each(|part| file.write_all(part))
-        .and_then(|()| fs::rename(&temp, target));
+    let result = write_parts(&mut file, parts).and_then(|()| fs::rename(&temp, target));
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+/// Writes the parts with as few calls of the system as possible: each one costs as much as the
+/// bytes of a small index.
+fn write_parts(file: &mut impl Write, parts: &[&[u8]]) -> io::Result<()> {
+    let mut slices: Vec<io::IoSlice<'_>> =
+        parts.iter().map(|part| io::IoSlice::new(part)).collect();
+    let mut rest = slices.as_mut_slice();
+    // Drops empty parts in front, after which nothing written means a full disk.
+    io::IoSlice::advance_slices(&mut rest, 0);
+    while !rest.is_empty() {
+        match file.write_vectored(rest) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(written) => io::IoSlice::advance_slices(&mut rest, written),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 /// A regular file with no other hard link; symbolic links are rejected by `symlink_metadata`.
@@ -139,6 +155,48 @@ mod tests {
         assert!(fs::symlink_metadata(&linked)?.file_type().is_symlink());
         assert_eq!(fs::read_to_string(&occupied)?, "occupied");
         assert!(!dir.path().join(format!(".derived.tmp.{pid}.2")).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn parts_are_written_whole_whatever_a_call_takes() -> io::Result<()> {
+        /// Takes up to five bytes of one part per call and is interrupted before each.
+        #[derive(Default)]
+        struct Slow {
+            written: Vec<u8>,
+            ready: bool,
+            room: usize,
+        }
+        impl Write for Slow {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.ready = !self.ready;
+                if self.ready {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let taken = bytes.len().min(5).min(self.room - self.written.len());
+                self.written.extend_from_slice(&bytes[..taken]);
+                Ok(taken)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let parts: [&[u8]; 6] = [b"", b"header", b"", b"rows of the store", b"x", b""];
+        let mut slow = Slow {
+            room: 99,
+            ..Slow::default()
+        };
+        write_parts(&mut slow, &parts)?;
+        assert_eq!(slow.written, parts.concat());
+        write_parts(&mut slow, &[b"", b""])?;
+        let mut full = Slow {
+            room: 9,
+            ..Slow::default()
+        };
+        let error = write_parts(&mut full, &parts)
+            .err()
+            .map(|error| error.kind());
+        assert_eq!(error, Some(io::ErrorKind::WriteZero));
         Ok(())
     }
 

@@ -390,7 +390,19 @@ thread_local! {
     ));
 }
 
+/// Texts up to this length are stored as they are: most shards of a small project are empty, and
+/// clearing the compressor costs more than their bytes.
+const STORED: u8 = 32;
+
 fn deflate(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    if let Some(length) = u8::try_from(bytes.len())
+        .ok()
+        .filter(|&length| length <= STORED)
+    {
+        // One last block without compression: its length, the inverted length and the bytes.
+        let head = [1, length, 0, !length, 0xff];
+        return Ok([head.as_slice(), bytes].concat());
+    }
     COMPRESSOR.with_borrow_mut(|compressor| {
         compressor.reset();
         let mut out = Vec::with_capacity(bytes.len() / 2 + 64);
@@ -510,7 +522,14 @@ mod tests {
         .collect();
         let words = b"rows of the store ".repeat(9_000);
         let first = deflate(&words)?;
-        for text in [noise.as_slice(), b"", b"row", &words] {
+        let edge = usize::from(STORED);
+        for text in [
+            &noise,
+            b"".as_slice(),
+            &words[..edge],
+            &words[..edge + 1],
+            &words,
+        ] {
             assert_eq!(inflate(&deflate(text)?).as_deref(), Some(text));
         }
         assert_eq!(deflate(&words)?, first);
