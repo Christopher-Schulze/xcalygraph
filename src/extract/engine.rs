@@ -3652,7 +3652,11 @@ fn assemble(assembly: Assembly) -> Parsed {
                 let elixir = path.ends_with(".ex") || path.ends_with(".exs");
                 compact_patterns(&written, &def.name, 160, elixir)
             } else {
-                compact_parameters(&written, &def.name, 160)
+                if path.ends_with(".rb") {
+                    compact_ruby_parameters(&written, &def.name, 160)
+                } else {
+                    compact_parameters(&written, &def.name, 160)
+                }
             };
             facts::clip(&written, 160)
         };
@@ -6909,6 +6913,26 @@ pub(in crate::extract) fn compact_parameters(signature: &str, name: &str, max: u
     compact_signature(signature, name, max, name_of_parameter)
 }
 
+/// Ruby: `key:` has to be given, `key: …` can be; `*rows`, `**`, `&` and `...` stay as they are.
+pub(in crate::extract) fn compact_ruby_parameters(
+    signature: &str,
+    name: &str,
+    max: usize,
+) -> String {
+    compact_signature(signature, name, max, |parameter| {
+        if parameter.starts_with(['*', '&', '(']) || parameter == "..." {
+            return parameter.to_owned();
+        }
+        match parameter.split_once(':') {
+            Some((key, value)) if key.chars().all(|ch| ch.is_alphanumeric() || ch == '_') => {
+                let given = if value.trim().is_empty() { "" } else { " …" };
+                format!("{key}:{given}")
+            }
+            _ => name_of_parameter(parameter),
+        }
+    })
+}
+
 /// Elixir and Erlang: `row` of `%{id: id} = row`, `opts \\ …` of a parameter with a default and `_`
 /// of a pattern without a name. Only `elixir` has defaults.
 pub(in crate::extract) fn compact_patterns(
@@ -7124,6 +7148,15 @@ fn name_of_parameter(parameter: &str) -> String {
         None => {
             let before_default = top_level_byte(parameter, b'=')
                 .map_or(parameter, |equals| parameter[..equals].trim());
+            // `int (*compare)(const void *, const void *)`
+            let pointed = ["(*", "(^"]
+                .iter()
+                .find_map(|mark| before_default.split_once(mark))
+                .and_then(|(_, name)| name.trim_start_matches(['*', ' ']).split_once(')'))
+                .filter(|(name, behind)| !name.is_empty() && behind.starts_with('('));
+            if let Some((name, _)) = pointed {
+                return with_default(parameter, name);
+            }
             before_default
                 .rsplit(|ch: char| ch.is_whitespace() || ch == '*' || ch == '&')
                 .next()
@@ -7598,6 +7631,20 @@ mod tests {
         );
         // Short signatures stay as written.
         assert_eq!(compact_parameters("fn f(a: u8)", "f", 160), "fn f(a: u8)");
+        assert_eq!(
+            compact_ruby_parameters(
+                "def load(row, size = {a: 1}, *rest, key:, kind: nil, **, &block)",
+                "load",
+                40
+            ),
+            "def load(row, size = …, *rest, key:, kind: …, **, &block)"
+        );
+        let callback =
+            "void sort(void *rows, int (*compare)(const void *, const void *), char names[8])";
+        assert_eq!(
+            compact_parameters(callback, "sort", 40),
+            "void sort(rows, compare, names[8])"
+        );
         let annotated = "@SuppressWarnings({\"a (\", \"b\"}) @Nullable public <T> T of(Reader in, Type type) throws IOException";
         assert_eq!(
             compact_types(annotated, "of", 50),

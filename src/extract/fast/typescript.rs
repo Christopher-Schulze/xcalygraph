@@ -3471,7 +3471,12 @@ impl<'a> Skim<'a> {
             }
             return Ok(None);
         }
-        if self.peek_word().is_some() && self.peek2_word("is") {
+        // `void` is no parameter: `is` on the next line is a member.
+        if self
+            .peek_word()
+            .is_some_and(|word| !is_predefined_word(word))
+            && self.peek2_word("is")
+        {
             if self.newline_after_next() {
                 return Err(());
             }
@@ -3782,7 +3787,7 @@ impl<'a> Skim<'a> {
 
     /// Type of `new Store()`, a standard container with its type arguments.
     fn constructed_type(&self, start: usize, end: usize) -> String {
-        typescript_text::constructed_container(&self.src[start..], end - start)
+        typescript_text::constructed_container(&self.written[start..], end - start)
             .unwrap_or_else(|| engine::type_name(self.slice(start, end)))
     }
 
@@ -6199,12 +6204,8 @@ impl<'a> Skim<'a> {
         self.eat_overload_separator();
         while !self.eat_punct(b'}') {
             let member = self.parse_type_member(interface)?;
-            let call = matches!(member, IfaceMember::Call(_));
             members.push(member);
             if self.eat_overload_separator() {
-                if !call {
-                    return Err(());
-                }
                 self.overloaded = true;
             } else {
                 self.end_member(Ends::Type)?;
@@ -7856,7 +7857,7 @@ impl<'a> Skim<'a> {
         engine::mark_local_exports(&facts_imports, &mut symbols);
         let mut stated = super::super::js_types::read(
             self.path,
-            self.src.as_bytes(),
+            self.written.as_bytes(),
             Some(&self.tokens),
             &symbols,
             &scope_of,

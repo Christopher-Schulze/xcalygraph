@@ -188,7 +188,14 @@ pub(in crate::extract) fn separated_overloads(source: &[u8]) -> Option<(Vec<u8>,
             .iter()
             .take_while(|&&byte| matches!(byte, b' ' | b'\t'))
             .count();
-        if width != 0 && source.get(start + width) == Some(&b'<') {
+        // Behind an operator the type goes on: `(rows: Row) =>` and `<T>(row: T) => Row`.
+        let before = source[..newline].trim_ascii_end();
+        let goes_on = before.ends_with(b"=>")
+            || matches!(
+                before.last(),
+                Some(b'=' | b'(' | b',' | b'|' | b'&' | b':' | b'?' | b'<' | b'[')
+            );
+        if width != 0 && source.get(start + width) == Some(&b'<') && !goes_on {
             positions.push(start + width - 1);
         }
     }
@@ -228,12 +235,8 @@ pub(in crate::extract) fn recover_overloads(
         while let Some(comment) = previous.filter(|node| node.kind() == "comment") {
             previous = comment.prev_named_sibling();
         }
-        if let Some(member) = previous {
-            if member.kind() != "call_signature" {
-                return None;
-            }
-            consecutive = true;
-        }
+        // Type arguments never begin on a new line, so any member can end in front of `<`.
+        consecutive |= previous.is_some();
     }
     consecutive.then_some(tree)
 }

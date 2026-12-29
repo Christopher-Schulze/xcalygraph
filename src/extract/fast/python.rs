@@ -1519,7 +1519,6 @@ impl<'a> Parser<'a> {
         let first = self.bump()?;
         let start = self.toks[first].start;
         let mut interp_items: Vec<u32> = Vec::new();
-        let mut count = 0u32;
         let mut concatenated = false;
         let mut segment = first;
         let first_raw = self.text_of(self.toks[first].start, self.toks[first].end);
@@ -1537,9 +1536,7 @@ impl<'a> Parser<'a> {
                 self.string_segment(segment, continuation, triple)?;
             self.sql_literals.push((offset, content));
             if interp_open {
-                let inner = self.parse_interp()?;
-                interp_items.push(inner);
-                count += 1;
+                self.parse_interp(&mut interp_items)?;
                 // The closing `}` punct leads back to a literal segment.
                 let next = self.bump()?;
                 if self.toks[next].kind != Tok::Str {
@@ -1563,6 +1560,7 @@ impl<'a> Parser<'a> {
             break;
         }
         let elems_start = self.elems.len() as u32;
+        let count = interp_items.len() as u32;
         self.elems.extend(interp_items);
         Some(self.mk((
             EK::StrLit,
@@ -1579,8 +1577,8 @@ impl<'a> Parser<'a> {
     /// optional `=` debug mark, optional `!conversion`, optional `:spec` with
     /// nested replacement fields, then the closing `}` token (consumed here
     /// only as a peek; the caller bumps it via the segment logic).
-    fn parse_interp(&mut self) -> Option<u32> {
-        let expr = self.parse_conditional()?;
+    fn parse_interp(&mut self, items: &mut Vec<u32>) -> Option<()> {
+        items.push(self.parse_conditional()?);
         // Optional debug `=` (a single equals that the conditional parser left).
         if let Some(index) = self.peek()
             && self.is_punct_tok(index, b'=')
@@ -1594,7 +1592,7 @@ impl<'a> Parser<'a> {
         {
             self.bump()?;
             let conversion = self.bump()?;
-            if self.toks[conversion].kind != Tok::Word {
+            if !matches!(self.tok_text(conversion), "s" | "r" | "a") {
                 return bail();
             }
         }
@@ -1612,7 +1610,7 @@ impl<'a> Parser<'a> {
                 if self.is_punct_tok(next, b'{') {
                     self.bump()?;
                     // It reads its own closing brace.
-                    self.parse_interp()?;
+                    self.parse_interp(items)?;
                     continue;
                 }
                 if self.toks[next].kind == Tok::Str {
@@ -1623,7 +1621,7 @@ impl<'a> Parser<'a> {
         }
         // The interpolation close is the next punct token.
         self.expect_punct(b'}')?;
-        Some(expr)
+        Some(())
     }
 
     /// Comprehension clauses after the element expression: one or more

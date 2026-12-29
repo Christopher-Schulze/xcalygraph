@@ -2405,7 +2405,7 @@ impl<'a> Skim<'a> {
                 .trim_end_matches(" =")
                 .to_owned();
             let signature = facts::clip(
-                &engine::compact_parameters(&format!("{prefix}{trimmed}"), &def.name, 160),
+                &engine::compact_ruby_parameters(&format!("{prefix}{trimmed}"), &def.name, 160),
                 160,
             );
             symbols.push(Symbol {

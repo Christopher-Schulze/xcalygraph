@@ -1305,6 +1305,14 @@ mod tests {
     #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]
     const TS_FIXTURES: &[(&str, &str)] = &[
         (
+            "x.ts",
+            "export const createObject: {\n  <T extends object>(prototype: T): T\n  <T extends object>(prototype: null): Partial<T>\n} = Object.create\ninterface Rows {\n  rows: {\n    <T>(a: T): T\n    <U>(a: U): U\n  }\n}\n",
+        ),
+        (
+            "x.ts",
+            "interface A {\n  a: B\n  <T>(b: T): T\n  make: abstract new () => B\n  kind: B['x']\n  <U extends B>(b: U, ...rest: string[]): B\n  (n: number): B;\n  is(b: unknown): b is B\n  <V>(b: V): V\n  get compose(): (rows: this['x']) =>\n    <W extends B>(b: W, n?: number) => Promise<void>\n  set(name: string): void\n  is(type?: string): string | false\n}\ninterface B { x: A }\n",
+        ),
+        (
             "nested.tsx",
             "const a = `${(\n  <Row a={() => { return { b: `${c({ d })}` } }}>{() => { load({}) }}</Row>\n).toString()} ${{ a }.a}`;\nfunction after() { return a }\n",
         ),
@@ -1857,8 +1865,7 @@ mod tests {
     #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]
     const TS_GRAMMAR_QUIRKS: &[(&str, &str)] = &[
         ("x.ts", "interface Box<in out T> { x: T }\n"),
-        // A semicolon is missing between other members than call signatures.
-        ("x.ts", "interface A {\n  a: B\n  <T>(b: T): T\n}\n"),
+        // A line break and a semicolon are too much for the grammar.
         (
             "x.ts",
             "interface A {\n  <T>(b: T): T;\n  <U>(b: U): U\n  <V>(b: V): V\n}\n",
@@ -2509,6 +2516,10 @@ mod tests_python {
     use crate::extract::engine::{self, Parsed};
 
     const PY_FIXTURES: &[(&str, &str)] = &[
+        (
+            "formats.py",
+            "WIDTH = 3\nclass A:\n    def f(self, prefix, items):\n        a = f\"{prefix:>{self.width}}{self.other}\"\n        b = f\"{prefix:>{WIDTH}.{self.places()}}\" f\"{self.x!r:>{self.y + 1}}\"\n        return f\"{a:{load(b).size}}\"\n",
+        ),
         (
             "generic.py",
             "type Rows[T: Row] = list[T]\ntype Alias = Row\nclass Box[T, *Ts](Base):\n    def load[U: Row](self, x: U, *, y=f\"a{z!r:>{w}}b\") -> U:\n        return x\n",
