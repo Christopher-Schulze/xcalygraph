@@ -17,6 +17,16 @@ pub fn parts(written: &str) -> (&str, Vec<&str>) {
     (written[..open].trim_end(), list(&written[open + 1..close]))
 }
 
+/// The head of [`parts`] alone.
+#[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
+pub fn head(written: &str) -> &str {
+    let written = written.trim();
+    let open = written.find('<');
+    let whole =
+        open.filter(|&open| closing(written, open).is_some_and(|at| at + 1 == written.len()));
+    whole.map_or(written, |open| written[..open].trim_end())
+}
+
 /// The parts of `String, Map<A, B>` between commas outside of brackets.
 pub fn list(text: &str) -> Vec<&str> {
     let (mut depth, mut start, mut found) = (0_usize, 0, Vec::new());

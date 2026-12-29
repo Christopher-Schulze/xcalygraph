@@ -165,3 +165,51 @@ fn erlang_flags(definition: &Definition, _context: &FileContext) -> u8 {
         0
     }
 }
+
+/// `defimpl Inspect, for: Shop.Row` is the module `Inspect.Shop.Row`, `defimpl Inspect` inside of
+/// `Shop.Row` as well. Of a list of types the first one names it.
+#[cfg(feature = "lang-elixir")]
+pub(in crate::extract) fn name_implementations(facts: &mut crate::domain::facts::Facts) {
+    let whole = |facts: &crate::domain::facts::Facts, name: &str| {
+        let (head, rest) = name
+            .split_once('.')
+            .map_or((name, ""), |(head, _)| (head, &name[head.len()..]));
+        let alias = facts
+            .imports
+            .iter()
+            .find(|import| import.alias.is_some_and(|alias| *alias == *head));
+        alias.map_or_else(
+            || name.to_owned(),
+            |import| format!("{}{rest}", import.spec),
+        )
+    };
+    for index in 0..facts.symbols.len() {
+        let symbol = &facts.symbols[index];
+        if !symbol.signature.starts_with("defimpl ") {
+            continue;
+        }
+        let around = symbol
+            .parent
+            .map(|parent| facts.symbols[parent as usize].name);
+        let stated = symbol.signature.split_once("for:").map(|(_, written)| {
+            let written = written.trim_start_matches([' ', '[']);
+            let end = written.find(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '.')));
+            &written[..end.unwrap_or(written.len())]
+        });
+        let target = match (stated, around) {
+            (Some("__MODULE__") | None, Some(around)) => around.as_str().to_owned(),
+            (Some(stated), _) if !stated.is_empty() => whole(facts, stated),
+            _ => continue,
+        };
+        let old = symbol.name;
+        let name: crate::domain::name::Name =
+            format!("{}.{target}", whole(facts, old.as_str())).into();
+        facts.symbols[index].name = name;
+        let index = u32::try_from(index).ok();
+        for member in &mut facts.symbols {
+            if member.parent == index && member.owner == old {
+                member.owner = name;
+            }
+        }
+    }
+}

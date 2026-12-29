@@ -1,7 +1,7 @@
 ; Elixir facts for the extraction engine (src/extract/engine.rs capture convention). Modules are
 ; named by their full alias (`Store.Repo`).
 
-(call target: (identifier) @_def (arguments (alias) @name) (#eq? @_def "defmodule")) @definition.class
+(call target: (identifier) @_def (arguments (alias) @name) (#any-of? @_def "defmodule" "defimpl")) @definition.class
 (call target: (identifier) @_def (arguments (alias) @name) (#eq? @_def "defprotocol")) @definition.interface
 (call
   target: (identifier) @_def

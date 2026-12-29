@@ -22,7 +22,8 @@ mod c_specifiers;
     feature = "lang-kotlin",
     feature = "lang-scala",
     feature = "lang-groovy",
-    feature = "lang-dart"
+    feature = "lang-dart",
+    feature = "lang-swift"
 ))]
 pub mod call_arguments;
 mod cobol;
@@ -276,7 +277,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 375;
+const EXTRACTION_VERSION: u32 = 377;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -887,6 +888,7 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     if record.file_type == Some(FileType::Swift) {
         let text = String::from_utf8_lossy(content);
         swift_values::add(&text, &spans, &mut facts);
+        call_arguments::add_parameters(&text, &spans, &mut facts);
         if record.role == Role::Src {
             swift_routes::add(&text, &spans, &mut facts);
         }
@@ -989,8 +991,11 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         rust_routes::add(&String::from_utf8_lossy(content), &spans, &mut facts);
     }
     #[cfg(feature = "lang-elixir")]
-    if record.file_type == Some(FileType::Elixir) && record.role == Role::Src {
-        elixir_routes::add(&String::from_utf8_lossy(content), &spans, &mut facts);
+    if record.file_type == Some(FileType::Elixir) {
+        lang::beam::name_implementations(&mut facts);
+        if record.role == Role::Src {
+            elixir_routes::add(&String::from_utf8_lossy(content), &spans, &mut facts);
+        }
     }
     #[cfg(feature = "lang-php")]
     if record.file_type == Some(FileType::Php) && record.role == Role::Src {

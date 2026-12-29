@@ -1,0 +1,7 @@
+shop.Box -uses-> shop.Row @17
+shop.Box.own -calls?-> shop.Cell.open @25
+shop.Box.own -uses-> shop.Cell @24
+shop.Use.both -calls?-> shop.Named.show @36
+shop.Use.both -calls?-> shop.Row.open @35
+shop.Use.both -uses-> shop.Named @34
+shop.Use.both -uses-> shop.Row @34

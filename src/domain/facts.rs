@@ -626,6 +626,9 @@ pub const JSDOC_TYPE_PREFIX: &str = "jsdoc:";
 /// Chain steps that are no member access: an item of a loop, an indexed element, the value inside
 /// `Some` or `Ok`, the parameter N of a closure passed to the call before it, the tuple part N.
 pub const STEP_ITEM: &str = "#item";
+/// Last step of a path of C# in front of `+ n`: the value itself, if it is one of an enum.
+#[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
+pub const STEP_SHIFT: &str = "#shift";
 /// Step of a path of C#: a part of a tuple, `#part1` for the second.
 #[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
 pub const STEP_PART: &str = "#part";

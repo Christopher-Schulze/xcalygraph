@@ -1334,11 +1334,11 @@ fn arguments(text: &str, reader: Reader) -> Option<Vec<String>> {
                 continue;
             }
             b',' => {
-                forms.push(reader.read(&text[start..at]));
+                forms.push(reader.read(without_notes(&text[start..at])));
                 start = at + 1;
             }
             b')' => {
-                forms.push(reader.read(&text[start..at]));
+                forms.push(reader.read(without_notes(&text[start..at])));
                 return Some(forms);
             }
             b';' => return None,
@@ -1350,6 +1350,27 @@ fn arguments(text: &str, reader: Reader) -> Option<Vec<String>> {
         at += 1;
     }
     None
+}
+
+/// An argument without the comments in front of it and the one in brackets behind it.
+fn without_notes(argument: &str) -> &str {
+    let mut text = argument.trim();
+    loop {
+        let rest = if text.starts_with("//") {
+            text.split_once('\n').map_or("", |(_, rest)| rest)
+        } else if text.starts_with("/*") {
+            text.split_once("*/").map_or("", |(_, rest)| rest)
+        } else {
+            break;
+        };
+        text = rest.trim_start();
+    }
+    if text.ends_with("*/")
+        && let Some(note) = text.rfind("/*")
+    {
+        text = text[..note].trim_end();
+    }
+    text
 }
 
 /// Whether the word that ends the text is written like a type.
@@ -2348,7 +2369,7 @@ mod tests {
                 "@Row.kind(),@Row.kind(),=Row",
             ),
             ("f(a[i], a.b[i][j].c(), (a) b)", "@a[],@a.b[][].c(),=a"),
-            ("f(a /* , */, // b )\n c)", "?,?"),
+            ("f(a /* , */, // b )\n c)", "@a,@c"),
             (
                 "f(a + \"x\", g(b).toString(), row.getClass(), Long.MIN_VALUE)",
                 "=String,=String,=Class,=long",

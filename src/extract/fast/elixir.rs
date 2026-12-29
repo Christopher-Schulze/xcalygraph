@@ -1182,7 +1182,7 @@ impl<'a> Parser<'a> {
             return;
         }
         let kind = match word {
-            "defmodule" => SymKind::Class,
+            "defmodule" | "defimpl" => SymKind::Class,
             "defprotocol" => SymKind::Iface,
             _ if defines_function(word) => SymKind::Fn,
             _ => return,

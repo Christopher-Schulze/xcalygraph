@@ -692,6 +692,15 @@ impl<'t> Words<'t> {
             {
                 Some((type_name(element), false))
             }
+            // `var next = level + 1;`
+            "+" | "-"
+                if self.at(index + 2) == ";"
+                    && (self.is_word(index + 1)
+                        || self.at(index + 1).bytes().all(|byte| byte.is_ascii_digit())) =>
+            {
+                let (prefix, step) = (facts::TYPEOF_PREFIX, facts::STEP_SHIFT);
+                Some((format!("{prefix}{path}.{step}"), false))
+            }
             ";" if path.ends_with("()") => Some((path, false)),
             ";" if path.contains('.') || !matches!(&*path, "default" | "null" | "this") => {
                 Some((format!("{}{path}", facts::TYPEOF_PREFIX), false))
@@ -1019,7 +1028,7 @@ mod tests {
                 "List<Row<A>> rows; var a = x.rows.First(b => b.c);",
                 Some(("a", "Row".to_owned())),
             ),
-            ("var a = b + c;", None),
+            ("var a = b + c;", Some(("a", "typeof:b.#shift".to_owned()))),
             ("var a = (b + c) * d;", None),
             ("var a = b < c;", None),
             ("var a = new Row();", None),

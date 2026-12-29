@@ -100,7 +100,7 @@ impl Index<'_> {
             return true;
         }
         let case = candidate.kind == SymKind::Const;
-        parameters(&candidate.signature, &candidate.name, case).is_none_or(|parameters| {
+        parameters(self.header(target), &candidate.name, case).is_none_or(|parameters| {
             let labels = forms
                 .split(',')
                 .filter_map(|form| form.split_once(':'))
@@ -225,7 +225,7 @@ impl Index<'_> {
             left_out: 0,
         };
         let case = candidate.kind == SymKind::Const;
-        let Some(parameters) = parameters(&candidate.signature, &candidate.name, case) else {
+        let Some(parameters) = parameters(self.header(symbol), &candidate.name, case) else {
             return Some(unseen());
         };
         let (places, left_out) = assigned(arguments.iter().map(|(label, _)| *label), &parameters)?;

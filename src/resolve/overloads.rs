@@ -1671,7 +1671,7 @@ impl Index<'_> {
                                 }
                                 // `params IEnumerable<Row> rows` takes any such list, each kind of
                                 // list also its elements.
-                                Argument::Type(..) if csharp => {
+                                Argument::Type(..) | Argument::Function(_) if csharp => {
                                     let item = if array {
                                         list.trim_end_matches('?').strip_suffix("[]")
                                     } else {

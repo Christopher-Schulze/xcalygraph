@@ -43,3 +43,21 @@ func byNumber(rows: [Row]) {
         row.open()
     }
 }
+
+struct Store {
+    var rows: [Row]
+    var cells: [Cell]
+
+    func at(_ index: Int) {}
+    func at(_ row: Row) {}
+
+    func inPath(from start: Int) {
+        let place = rows[start...].firstIndex(where: { _ in true })!
+        at(place)
+    }
+}
+
+func throughIndex(stores: [Store]) {
+    let row = stores[0].rows.first
+    row?.open()
+}

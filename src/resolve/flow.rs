@@ -11,7 +11,8 @@ use crate::domain::facts::{self, Binding, Ref, SymKind};
 use crate::domain::filetype::FileType;
 use crate::domain::graph::Confidence;
 use crate::domain::name::Name;
-use crate::domain::type_text::{last, list, parts};
+use crate::domain::type_text::{head, last, list, parts};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -54,8 +55,9 @@ type Variables<'t> = Vec<(&'t str, String)>;
 
 /// The class of a value.
 fn class_of(value: &str) -> Option<u32> {
-    let (head, _) = parts(value);
-    head.strip_prefix('#')?.parse().ok()
+    // Most values are none.
+    value.trim_start().strip_prefix('#')?;
+    head(value).strip_prefix('#')?.parse().ok()
 }
 
 /// What `foreach` gives of a value, and an index of a list.
@@ -729,8 +731,11 @@ impl Index<'_> {
 
     /// The type parameters of a class with the arguments of a value of it.
     fn flow_bound(&self, class: u32, value: &str) -> Variables<'_> {
-        let (_, arguments) = parts(value);
         let variables = self.flow_variables(class);
+        if variables.is_empty() {
+            return Vec::new();
+        }
+        let (_, arguments) = parts(value);
         let same = arguments.len() == variables.len();
         variables
             .into_iter()
@@ -1031,7 +1036,11 @@ impl Index<'_> {
         {
             return self.flow_type((file, reference.scope), &made[..open], &Vec::new(), 0);
         }
-        let text = path.replace("[]", "[0]");
+        let text = if path.contains("[]") {
+            Cow::Owned(path.replace("[]", "[0]"))
+        } else {
+            Cow::Borrowed(path)
+        };
         let steps = super::chains::indexed_steps(&text)?;
         let (head, rest) = steps.split_first()?;
         let place = (file, imports, reference);
@@ -1359,6 +1368,10 @@ impl Index<'_> {
             return self.flow_path(file, imports, reference, path);
         };
         let value = self.flow_item(place, whole)?;
+        if step == facts::STEP_SHIFT {
+            let class = class_of(&value)?;
+            return (self.symbols[class as usize].kind == SymKind::Enum).then_some(value);
+        }
         match step.strip_prefix(facts::STEP_PART) {
             Some(part) => tuple_part(&value, part.parse().ok()?),
             None => self
@@ -1509,8 +1522,50 @@ impl Index<'_> {
         }
         match reference.qualifier.as_deref() {
             Some("super") | None => None,
-            Some(path) => self.flow_path(file, imports, reference, path),
+            Some(path) => {
+                let value = self.flow_path(file, imports, reference, path)?;
+                let limit = self.flow_limit((file, reference.scope), &value, &reference.name);
+                Some(limit.unwrap_or(value))
+            }
         }
+    }
+
+    /// The bound of a type parameter of Java that has the method: `Named` for `getName` on a value
+    /// of `T extends Row & Named`. The nearest declaration of `T` counts.
+    fn flow_limit(
+        &self,
+        (file, scope): (u32, Option<u32>),
+        value: &str,
+        name: &str,
+    ) -> Option<String> {
+        if self.file_type(file) != Some(FileType::Java) || value.contains(['#', '<', '[']) {
+            return None;
+        }
+        let facts = self.facts(file)?;
+        let mut current = scope;
+        while let Some(local) = current {
+            let symbol = self.base[file as usize] + local;
+            if self.flow_variables(symbol).contains(&value) {
+                let header = self.header(symbol);
+                let start = if self.symbols[symbol as usize].kind.is_callable() {
+                    0
+                } else {
+                    let class = self.symbols[symbol as usize].name.as_str();
+                    header.find(class)? + class.len()
+                };
+                let open = start + header[start..].find('<')?;
+                let close = super::chains::closing(header.as_bytes(), open, b'<', b'>')?;
+                let bounds = list(&header[open + 1..close])
+                    .into_iter()
+                    .find_map(|part| part.trim().strip_prefix(value)?.strip_prefix(" extends "))?;
+                return bounds.split('&').find_map(|bound| {
+                    let bound = self.flow_type((file, scope), bound, &Vec::new(), 0)?;
+                    self.flow_members(&bound, name).is_some().then_some(bound)
+                });
+            }
+            current = facts.symbols.get(local as usize)?.parent;
+        }
+        None
     }
 
     /// The methods of a receiver that a call can mean.
@@ -1542,7 +1597,7 @@ impl Index<'_> {
             let symbol = &self.symbols[method as usize];
             super::dotnet::extended_type(&symbol.signature).is_some_and(|extended| {
                 above.iter().any(|value| {
-                    let (head, _) = parts(value);
+                    let head = head(value);
                     let class = head
                         .strip_prefix('#')
                         .and_then(|it| it.parse::<usize>().ok());
@@ -1578,7 +1633,7 @@ impl Index<'_> {
         };
         self.flow_path(file, imports, reference, receiver)
             .is_some_and(|value| {
-                let (head, _) = parts(&value);
+                let head = head(&value);
                 self.flow_members(&value, name).is_some()
                     || is_list(head) && matches!(name, "Add" | "Contains" | "Enqueue" | "Remove")
             })
@@ -1594,7 +1649,7 @@ impl Index<'_> {
     ) -> Option<(&'static str, u32)> {
         let value = self.flow_steps(file, imports, reference, path, true)?;
         let arrays = &value[value.trim_end_matches("[]").len()..];
-        let (head, _) = parts(&value[..value.len() - arrays.len()]);
+        let head = head(&value[..value.len() - arrays.len()]);
         let (name, class) = match head.strip_prefix('#') {
             Some(class) => {
                 let class = class.parse::<u32>().ok()?;

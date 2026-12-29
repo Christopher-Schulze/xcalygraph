@@ -32,6 +32,9 @@ use crate::domain::hash::FastSet;
 /// Removes the unqualified references of these kinds at these bytes; identities follow the moved
 /// references.
 pub(super) fn remove(wrong: &FastSet<u32>, kinds: &[RefKind], facts: &mut Facts) {
+    if wrong.is_empty() {
+        return;
+    }
     let mut kept = 0;
     let mut places: Vec<Option<u32>> = Vec::with_capacity(facts.refs.len());
     facts.refs.retain(|reference| {

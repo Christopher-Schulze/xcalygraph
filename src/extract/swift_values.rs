@@ -1488,6 +1488,19 @@ impl<'t> Words<'t> {
             while matches!(self.at(index), "?" | "!") && self.joined(index - 1) {
                 index += 1;
             }
+            // `rows[1].name`; a part `rows[1...].first` has the same elements.
+            if self.at(index) == "["
+                && self.joined(index - 1)
+                && let Some(behind) = self.behind(index)
+                && self.at(behind) == "."
+                && self.is_word(behind + 1)
+            {
+                let range = self.operator_form(index + 1, behind - 1).flatten();
+                if !range.is_some_and(|form| form.ends_with("Range")) {
+                    path.push_str("[]");
+                }
+                index = behind;
+            }
             if self.at(index) != "." || !self.is_word(index + 1) {
                 return Some((path, index));
             }
