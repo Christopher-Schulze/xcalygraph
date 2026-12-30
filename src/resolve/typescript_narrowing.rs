@@ -157,6 +157,11 @@ impl Index<'_> {
         let mut proven: Vec<Ids> = Vec::new();
         for &(callee, _) in &callees {
             let symbol = &self.symbols[callee as usize];
+            if matches!(symbol.kind, SymKind::Const | SymKind::Var) {
+                // `const isRow = predicate(Row)`
+                proven.push(self.proven_by(callee, asserted)?);
+                continue;
+            }
             let (asserts, declared) = typescript_text::predicate(&symbol.signature)?;
             if asserts != asserted {
                 return None;

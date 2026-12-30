@@ -264,7 +264,8 @@ fn typescript_field_lists_are_lossless_and_budgeted() -> Result<(), Box<dyn Erro
         ("SpecialKeys", true, json_line.as_str()),
         ("SeparateKeys", false, "f a,b"),
         ("SeparateKeys", true, "\"rel\":\"fields\",\"name\":\"a,b\""),
-        ("ComputedKey", false, "f regular"),
+        // `[unique]` is a member with a constant as its key, no field `unique`.
+        ("ComputedKey", false, "f [unique],regular"),
     ] {
         let mut args = vec!["show", name];
         if json {

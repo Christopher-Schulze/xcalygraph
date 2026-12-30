@@ -723,12 +723,26 @@ pub(in crate::extract) fn field_type(text: &str, optional: bool) -> String {
         FULL_TYPE_PREFIX, TYPESCRIPT_ABSENT_ARM, TYPESCRIPT_INTERSECTION_FIELD_TYPE_PREFIX,
         TYPESCRIPT_UNION_FIELD_TYPE_PREFIX, normalize_space,
     };
+    // `isCancel: typeof isCancel` and `Row: typeof Row` hold the function or class itself.
+    if let Some(named) = text.trim().strip_prefix("typeof ")
+        && typescript_text::plain_name(named).is_some_and(|name| name == named)
+    {
+        return format!("{}{named}", crate::domain::facts::TYPEOF_PREFIX);
+    }
     if let Some(container) = typescript_text::kept_type(text) {
         return container;
     }
     let text = normalize_space(&typescript_text::without_comments(text));
     if let Some(literals) = typescript_text::literal_type(&text) {
         return literals;
+    }
+    // `make: (id: number) => Row`
+    if text.len() <= typescript_text::LONGEST_KEPT
+        && typescript_text::function_type(&text).is_some_and(|(_, result)| {
+            typescript_text::plain_name(result).is_some() && result.starts_with(char::is_uppercase)
+        })
+    {
+        return format!("{FULL_TYPE_PREFIX}{text}");
     }
     let arms = typescript_text::arms(&text);
     let [value] = arms.as_slice() else {
@@ -749,12 +763,6 @@ pub(in crate::extract) fn field_type(text: &str, optional: bool) -> String {
                 names.join("&")
             )
         });
-    }
-    // `isCancel: typeof isCancel` holds the function itself.
-    if let Some(named) = value.strip_prefix("typeof ")
-        && typescript_text::plain_name(named).is_some_and(|name| name == named)
-    {
-        return format!("{}{named}", crate::domain::facts::TYPEOF_PREFIX);
     }
     if typescript_text::plain_name(value).is_none() {
         return String::new();
@@ -3400,9 +3408,16 @@ mod tests {
             .fields
             .iter()
             .find(|fields| *facts.symbols[fields.owner as usize].name == *"ComputedKey");
+        // The brackets stay: `[unique]` is no field `unique`.
         assert_eq!(
             computed.map(|fields| fields.names.as_slice()),
-            Some([FieldName::Text("regular".to_owned())].as_slice())
+            Some(
+                [
+                    FieldName::Text("[unique]".to_owned()),
+                    FieldName::Text("regular".to_owned())
+                ]
+                .as_slice()
+            )
         );
     }
 

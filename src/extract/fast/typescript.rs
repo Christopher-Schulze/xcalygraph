@@ -2660,7 +2660,8 @@ impl<'a> Skim<'a> {
             // A declarator inside the value has set its own.
             self.declarator_value = value_start;
             if !pattern.members.is_empty() {
-                let vis = Vis::Ancestor(self.last_end, self.current_frame());
+                let from = if scope.var { self.last_end } else { start };
+                let vis = Vis::Ancestor(from, self.current_frame());
                 let value = Some((value_start, self.last_end));
                 self.record_parts(&pattern, type_info.as_ref(), value, vis, Some(scope));
             }
@@ -2789,7 +2790,7 @@ impl<'a> Skim<'a> {
             ) => {
                 let callee = self.slice(*func_start, *func_end);
                 let import = callee == "require" && !matches!(value, Some(Shape::Await(_)));
-                (!import).then(|| (typescript_text::called(callee), true))
+                (!import).then(|| (self.called(callee, *func_end), true))
             }
             _ => None,
         };
@@ -2816,7 +2817,11 @@ impl<'a> Skim<'a> {
                 reassignment: false,
                 position: start,
                 line: self.line_at(start),
-                vis: Some(Vis::Ancestor(end, self.current_frame())),
+                // The block knows `const` and `let` in their own value as well.
+                vis: Some(Vis::Ancestor(
+                    if scope.var { end } else { start },
+                    self.current_frame(),
+                )),
                 vis_local: true,
                 vis_function_scoped: scope.var,
                 owner: self.owner_key(),
@@ -3773,7 +3778,8 @@ impl<'a> Skim<'a> {
         }
         self.expect_punct(b'<')?;
         loop {
-            while matches!(self.peek_word(), Some("const"))
+            // `<const T>`, `<in out T>`, but `<out>` and `<out extends Row>` are names.
+            while matches!(self.peek_word(), Some("const" | "in" | "out"))
                 && self.peek_code2().is_some_and(|t| t.kind == Tok::Word)
                 && !self.peek2_word("extends")
             {
@@ -3827,9 +3833,17 @@ impl<'a> Skim<'a> {
             .unwrap_or_else(|| facts::PATTERN_BINDING.to_owned())
     }
 
+    /// The function of a call that ends at `end`, in TypeScript with telling arguments.
+    fn called(&self, callee: &str, end: usize) -> String {
+        match self.written.get(end..).filter(|_| self.is_ts) {
+            Some(rest) => typescript_text::called_with(callee, rest),
+            None => typescript_text::called(callee),
+        }
+    }
+
     /// Type of `new Store()`, a standard container with its type arguments.
     fn constructed_type(&self, start: usize, end: usize) -> String {
-        typescript_text::constructed_container(&self.written[start..], end - start)
+        typescript_text::constructed_type(&self.written[start..], end - start, self.is_ts)
             .unwrap_or_else(|| engine::type_name(self.slice(start, end)))
     }
 
@@ -4055,7 +4069,7 @@ impl<'a> Skim<'a> {
                         ..
                     } => {
                         let callee = self.slice(*func_start, *func_end);
-                        (callee != "require").then(|| (Some(typescript_text::called(callee)), true))
+                        (callee != "require").then(|| (Some(self.called(callee, *func_end)), true))
                     }
                     Shape::Ident { .. } => Some((None, false)),
                     _ => None,
@@ -9063,6 +9077,10 @@ fn type_parts_local(text: &str, separator: u8) -> Vec<&str> {
 fn composite_identity(text: &str) -> Option<String> {
     let normalized = facts::normalize_space(text);
     let trimmed = normalized.trim();
+    if let Some(function) = typescript_text::kept_function(trimmed) {
+        return Some(function);
+    }
+    let trimmed = trimmed.trim_start_matches('|').trim_start();
     let plain = |part: &&str| {
         !part.is_empty()
             && part

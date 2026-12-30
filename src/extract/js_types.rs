@@ -3,6 +3,7 @@
 //! Read from the tokens, once for both extraction paths.
 
 mod handed;
+mod written;
 
 use super::fast::lexer::{Lexer, Tok, Token};
 use super::handed::Handed;
@@ -107,7 +108,8 @@ struct Declared<'s> {
     /// Name, type and `?` of the members of `type Host = { store?: Store }`.
     members: Vec<Member<'s>>,
     /// Position and value type of index signatures.
-    indexed: Vec<(usize, &'s str)>,
+    /// Position, name and type of further fields.
+    indexed: Vec<(usize, &'s str, String)>,
     calls: Vec<handed::HandedCall>,
 }
 
@@ -186,12 +188,16 @@ struct Function<'s> {
 }
 
 fn member_type(member: &Member<'_>) -> String {
+    field_type(member.declared, member.optional)
+}
+
+fn field_type(declared: &str, optional: bool) -> String {
     #[cfg(feature = "lang-typescript")]
-    return super::lang::typescript::field_type(member.declared, member.optional);
+    return super::lang::typescript::field_type(declared, optional);
     #[cfg(not(feature = "lang-typescript"))]
     {
-        let _ = member.optional;
-        member.declared.to_owned()
+        let _ = optional;
+        declared.to_owned()
     }
 }
 
@@ -418,7 +424,10 @@ fn types(
         stated.bindings.push(Binding {
             scope: scope_of(token.start as usize),
             name: reader.text(part.name).into(),
-            type_name: format!("{}{}", facts::TYPEOF_PREFIX, part.value).into(),
+            type_name: match part.value.starts_with(facts::CHAIN_QUALIFIER_PREFIX) {
+                true => part.value.into(),
+                false => format!("{}{}", facts::TYPEOF_PREFIX, part.value).into(),
+            },
             line: token.line,
             visibility: Some(start..part.end),
             value_byte: token.start,
@@ -433,9 +442,12 @@ fn types(
         )
     }));
     let indexed = declared.indexed.into_iter();
-    stated.fields.extend(indexed.map(|(position, value)| {
-        let type_name = format!("{}{value}", facts::FULL_TYPE_PREFIX);
-        (position, facts::INDEX_SIGNATURE.to_owned(), type_name)
+    stated.fields.extend(indexed.map(|(position, name, value)| {
+        let type_name = match name {
+            facts::INDEX_SIGNATURE => format!("{}{value}", facts::FULL_TYPE_PREFIX),
+            _ => value,
+        };
+        (position, name.to_owned(), type_name)
     }));
     let parameters = declared.functions.iter().map(|it| it.parameters.clone());
     let bound: FastSet<usize> = parameters
@@ -557,6 +569,8 @@ impl<'s> Reader<'s, '_> {
         let mut parameters: Option<std::ops::Range<usize>> = None;
         // The brace behind a declared result: `(): Store {`.
         let mut annotated: Option<usize> = None;
+        // `(` of the function in `const build: Handler = (host) => ..` and the type before it.
+        let mut expected: Option<(usize, &str)> = None;
         for at in 0..self.tokens.len() {
             if self.tokens[at].bad {
                 return Default::default();
@@ -652,6 +666,10 @@ impl<'s> Reader<'s, '_> {
                                     );
                                 }
                                 parts.extend(self.nested_parameters(opener, at, declared));
+                                if let Some((_, of)) = expected.take_if(|it| it.0 == opener) {
+                                    let names = self.expected_parameters(opener, at, of);
+                                    parts.extend(self.seen_inside(names, at, declared));
+                                }
                             }
                         }
                     }
@@ -719,14 +737,25 @@ impl<'s> Reader<'s, '_> {
                 "const" | "let" | "var" | "function" | "class"
                     if self.before(at).is_none_or(|at| self.text(at) != ".") =>
                 {
+                    if self.typed && text == "class" {
+                        indexed.extend(self.field_values(at).unwrap_or_default());
+                        indexed.extend(self.computed_members(at).unwrap_or_default());
+                    }
                     if self.typed
                         && let colon = self.after(self.after(at))
                         && self.text(colon) == ":"
                         && let Some((declared, sign)) = self.written_type(self.after(colon))
                         && self.text(sign) == "="
-                        && self.text(self.after(sign)) == "{"
                     {
-                        objects.push((self.after(sign), declared));
+                        let mut value = self.after(sign);
+                        if self.text(value) == "async" {
+                            value = self.after(value);
+                        }
+                        match self.text(value) {
+                            "{" => objects.push((value, declared)),
+                            "(" => expected = Some((value, declared)),
+                            _ => {}
+                        }
                     }
                     let later = self.typed && matches!(text, "let" | "var");
                     if later && self.starts_empty(at) {
@@ -746,7 +775,7 @@ impl<'s> Reader<'s, '_> {
                     } else if text == "const" || later {
                         let named = match self.alias(at) {
                             Some((name, value)) => vec![(name, value.to_owned())],
-                            None => self.taken_out(at),
+                            None => self.taken_out(at, !open.is_empty()),
                         };
                         for (name, value) in named {
                             inside.extend(open.last().map(|open| (open.0, aliases.len())));
@@ -779,7 +808,25 @@ impl<'s> Reader<'s, '_> {
                         }
                     }
                 }
-                "interface" if self.typed => indexed.extend(self.index_signature(at)),
+                "interface" if self.typed => {
+                    indexed.extend(self.index_signature(at).map(|(position, value)| {
+                        (position, facts::INDEX_SIGNATURE, value.to_owned())
+                    }));
+                    indexed.extend(self.construct_signature(at));
+                    indexed.extend(self.computed_members(at).unwrap_or_default());
+                }
+                "=" if self.typed && self.arrow(at) => {
+                    // `rows[0].map(row => row.next())`
+                    if let Some(name) = self.before(at)
+                        && self.tokens[name].kind == Tok::Word
+                        && let Some(call) = self.before(name)
+                        && let Some(found) = self
+                            .visited_pattern(name, call)
+                            .or_else(|| self.constructor_callback(call, name + 1, call))
+                    {
+                        parts.extend(self.seen_inside(found, name, None));
+                    }
+                }
                 "=" if !late.is_empty() => {
                     let named = self.assigned(at).and_then(|name| {
                         let named = late_names.get_mut(self.text(name))?;
@@ -1243,7 +1290,8 @@ impl<'s> Reader<'s, '_> {
 
     /// Names and values of `const name = stores[0]`, `this.store!` or `Object.values(stores)` and
     /// of `const [store, disk] = open()`. Every other call is a binding of its own.
-    fn taken_out(&self, keyword: usize) -> Vec<(usize, String)> {
+    /// Inside of a function (`local`) also functions and objects: `const make = () => new Row()`.
+    fn taken_out(&self, keyword: usize, local: bool) -> Vec<(usize, String)> {
         let first = self.after(keyword);
         let object = self.text(first) == "{";
         let last = match self.text(first) {
@@ -1264,6 +1312,12 @@ impl<'s> Reader<'s, '_> {
             .map(|(value, end)| (value, end, false))
             .or_else(|| {
                 let (value, end) = self.written_alternatives(first_value)?;
+                Some((value, end, true))
+            })
+            .or_else(|| {
+                let code = local || self.spreads(first_value);
+                let code = code && last == first;
+                let (value, end) = code.then(|| self.written_code(first_value))??;
                 Some((value, end, true))
             })
         else {
@@ -1312,6 +1366,37 @@ impl<'s> Reader<'s, '_> {
                 _ => self.after(at),
             };
         }
+        // `function (this: Row) {`
+        let this = self.after(open);
+        if self.text(this) == "this"
+            && let colon = self.after(this)
+            && self.text(colon) == ":"
+            && let Some((declared, _)) = self.written_type(self.after(colon))
+        {
+            found.push((this, format!("(_ as {declared})")));
+        }
+        if found.is_empty()
+            && let Some(call) = self.before(open)
+        {
+            let visited = self.visited_pattern(self.after(open), call);
+            found.extend(visited.unwrap_or_default());
+            if found.is_empty() {
+                found.extend(
+                    self.constructor_callback(open, close, call)
+                        .unwrap_or_default(),
+                );
+            }
+        }
+        self.seen_inside(found, close, declared)
+    }
+
+    /// `names` as local variables of the body behind the parameters that end at `close`.
+    fn seen_inside(
+        &self,
+        found: Vec<(usize, String)>,
+        close: usize,
+        declared: Option<usize>,
+    ) -> Vec<(Alias, u32)> {
         if found.is_empty() {
             return Vec::new();
         }
@@ -1382,7 +1467,18 @@ impl<'s> Reader<'s, '_> {
         if matches!(self.text(at), "null" | "undefined") {
             return Some((None, at));
         }
-        let (mut value, mut last) = if self.text(at) == "(" {
+        let angle = self.typed && self.text(at) == "<";
+        let (mut value, mut last) = if angle {
+            // `<Row>value`
+            let mut close = self.after(at);
+            while self.text(close) != ">" {
+                let name = self.tokens.get(close)?.kind == Tok::Word || self.text(close) == ".";
+                close = name.then(|| self.after(close))?;
+            }
+            let (_, last) = self.written_operand(self.after(close))?;
+            let declared = self.span(self.after(at), self.before(close)?)?;
+            (Some(format!("(_ as {declared})")), last)
+        } else if self.text(at) == "(" {
             let close = self.closing(at)?;
             let (value, end) = self.written_operand(self.after(at))?;
             (self.after(end) == close).then_some((value, close))?
@@ -1404,8 +1500,10 @@ impl<'s> Reader<'s, '_> {
         }
         if sign == "as" {
             let (declared, _) = self.written_type(self.after(word))?;
-            if declared != "const" {
-                value = Some(format!("(_ as {declared})"));
+            // `row as unknown as Row`: the last one counts.
+            let target = typescript_text::cast(declared).map_or(declared, |at| &declared[at..]);
+            if target != "const" {
+                value = Some(format!("(_ as {target})"));
             }
             last = self.last_of(self.after(word), declared)?;
         }
@@ -1556,9 +1654,14 @@ impl<'s> Reader<'s, '_> {
     /// A chain of members, indexes and calls as the resolver steps through it, and its last token:
     /// `this.stores![name]?.open(path)` is `this.stores[].open()`.
     fn written_value(&self, at: usize) -> Option<(String, usize)> {
+        self.written_until(at, usize::MAX)
+    }
+
+    /// The same up to the token `stop`.
+    fn written_until(&self, at: usize, stop: usize) -> Option<(String, usize)> {
         let word = self.text(at);
         if word == "await" {
-            return self.written_value(self.after(at));
+            return self.written_until(self.after(at), stop);
         }
         // `[...stores]` lists what `stores` holds.
         let (mut text, mut last) = if word == "[" && self.text(at + 1) != "." {
@@ -1577,7 +1680,7 @@ impl<'s> Reader<'s, '_> {
         } else {
             return None;
         };
-        loop {
+        while last != stop {
             let next = self.after(last);
             match self.text(next) {
                 "." => {
@@ -1615,6 +1718,13 @@ impl<'s> Reader<'s, '_> {
                     };
                     let listed = LISTED.contains(&text.as_str());
                     let first = self.after(self.after(last));
+                    let behind = self.tokens[last].end as usize;
+                    let told = self.source.get(behind..).filter(|_| self.typed && !listed);
+                    if let Some(told) = told.and_then(typescript_text::told_arguments) {
+                        text.push_str(&told);
+                        last = close;
+                        continue;
+                    }
                     text.push('(');
                     if listed {
                         text.push_str(&self.written_value(first)?.0);

@@ -2044,7 +2044,7 @@ fn collect(
                             (true, "assignment") if awaited_call(source, node.start_byte()) => {
                                 Some(format!("await:{}", facts::normalize_space(text(node))).into())
                             }
-                            _ => Some(crate::domain::typescript_text::called(text(node)).into()),
+                            _ => Some(called(path, node, source).into()),
                         };
                         entry.call = true;
                         entry.try_result = path.ends_with(".rs")
@@ -5220,6 +5220,22 @@ fn is_fixed(node: Node) -> bool {
         .any(|child| matches!(child.kind(), "const" | "readonly"))
 }
 
+/// The function of a call, in TypeScript with the arguments that may tell what it gives.
+fn called(path: &str, function: Node, source: &[u8]) -> String {
+    let text = function.utf8_text(source).unwrap_or_default();
+    #[cfg(feature = "lang-typescript")]
+    if super::lang::typescript::is_typescript_path(path)
+        && let Some(rest) = source.get(function.end_byte()..)
+    {
+        // Longer arguments are never kept.
+        let rest = String::from_utf8_lossy(&rest[..rest.len().min(4 * 240)]);
+        return crate::domain::typescript_text::called_with(text, &rest);
+    }
+    #[cfg(not(feature = "lang-typescript"))]
+    let _ = path;
+    crate::domain::typescript_text::called(text)
+}
+
 /// Type of `new Store()`, in TypeScript a standard container with its type arguments.
 fn constructed_type(path: &str, constructor: Node, source: &[u8]) -> String {
     let name = constructor.utf8_text(source).unwrap_or_default();
@@ -5230,7 +5246,8 @@ fn constructed_type(path: &str, constructor: Node, source: &[u8]) -> String {
             .and_then(|call| source.get(constructor.start_byte()..call.end_byte()))
             .and_then(|call| std::str::from_utf8(call).ok())
             .and_then(|call| {
-                crate::domain::typescript_text::constructed_container(call, name.len())
+                let typed = super::lang::typescript::is_typescript_path(path);
+                crate::domain::typescript_text::constructed_type(call, name.len(), typed)
             })
     {
         return container;
@@ -6268,6 +6285,10 @@ fn composite_type_identity(path: &str, text: &str) -> Option<String> {
     }
     let normalized = facts::normalize_space(text);
     let trimmed = normalized.trim();
+    if let Some(function) = crate::domain::typescript_text::kept_function(trimmed) {
+        return Some(function);
+    }
+    let trimmed = trimmed.trim_start_matches('|').trim_start();
     let plain = |part: &&str| {
         !part.is_empty()
             && part

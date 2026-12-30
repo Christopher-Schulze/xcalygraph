@@ -57,6 +57,8 @@ fn steps(text: &str) -> impl Iterator<Item = Step<'_>> {
             call: name.len() < step.len(),
             tries: 0,
             callback: "",
+            arguments: "",
+            made: false,
         }
     })
 }
@@ -146,9 +148,9 @@ impl Index<'_> {
         own
     }
 
-    /// The constant `name` of the file or its imports and the type written for it.
+    /// The constant that `name` means in a file and the type or value it is recorded with.
     #[cfg(feature = "lang-typescript")]
-    pub(super) fn written_constant(
+    pub(super) fn constant_named(
         &self,
         file: u32,
         imports: &Imports,
@@ -159,12 +161,20 @@ impl Index<'_> {
             Some(_) => return None,
             None => self.own_symbols(file, name),
         };
-        let &[symbol] = symbols.as_slice() else {
-            return None;
-        };
-        let written = *self.returns.get(&symbol)?;
+        self.constant_among(&symbols)
+    }
+
+    /// The same among `symbols`; `interface Row` may stand beside `const Row`.
+    #[cfg(feature = "lang-typescript")]
+    pub(super) fn constant_among(&self, symbols: &[u32]) -> Option<(u32, &str)> {
+        let mut constants = symbols.iter().filter(|&&symbol| {
+            let kind = self.symbols[symbol as usize].kind;
+            symbols.len() == 1 || !kind.is_type()
+        });
+        let &symbol = constants.next().filter(|_| constants.next().is_none())?;
         let constant = !self.symbols[symbol as usize].kind.is_callable();
-        (constant && written.starts_with(facts::FULL_TYPE_PREFIX)).then_some((symbol, written))
+        let written = self.returns.get(&symbol).copied().unwrap_or_default();
+        constant.then_some((symbol, written))
     }
 
     /// What a constant holds, a called function gives back or a named class offers.
@@ -257,6 +267,8 @@ impl Index<'_> {
             call: false,
             tries: 0,
             callback: "",
+            arguments: "",
+            made: false,
         };
         let mut rest = steps.iter().copied().map(step);
         let start = self
@@ -348,6 +360,8 @@ impl Index<'_> {
             call,
             tries: 0,
             callback: "",
+            arguments: "",
+            made: false,
         };
         let mut steps = vec![step(callee, true)];
         steps.extend(members.iter().map(|&name| step(name, false)));

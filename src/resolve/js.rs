@@ -1519,6 +1519,22 @@ impl Index<'_> {
         })
     }
 
+    /// The module that `api.kinds` means where `api` is an imported one: `export * as kinds`.
+    pub(super) fn js_module_path(&self, imports: &Imports, path: &str) -> Option<u32> {
+        let mut names = path.split('.');
+        let head = names.next()?;
+        let module = match imports.names.get(head)? {
+            Target::Module(module) => *module,
+            _ => *imports.js_namespaces.as_ref()?.get(head)?,
+        };
+        names.try_fold(module, |module, name| {
+            self.modules.modules[module as usize]
+                .key
+                .starts_with("js:")
+                .then(|| self.exported_namespace(module, name, 0))?
+        })
+    }
+
     pub(super) fn js_exported(&self, module: u32, name: &str) -> Ids {
         self.exported_at(module, name, 0, true)
     }

@@ -21,7 +21,7 @@ ref 20 Call Service qualifier=- scope=makeService args=1
 bind 7 "repo": Repo declared scope=constructor
 bind 9 "": string declared scope=find
 bind 9 "id": string declared scope=find
-bind 10 "row": this.repo.get() inferred scope=find
+bind 10 "row": this.repo.get(id)() inferred scope=find
 bind 15 "": Service declared scope=makeService
 bind 16 "repo": openRepo() inferred scope=makeService
 bind 17 "memory": MemoryRepo declared scope=makeService

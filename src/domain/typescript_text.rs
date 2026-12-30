@@ -71,6 +71,17 @@ pub fn called(function: &str) -> String {
     }
 }
 
+/// The same with the arguments that may tell what the call gives, for a call whose text goes on
+/// with `rest` behind the function.
+#[cfg(feature = "lang-typescript")]
+pub fn called_with(function: &str, rest: &str) -> String {
+    let function = called(function);
+    match told_arguments(rest) {
+        Some(told) => format!("{function}{}{told}", crate::domain::facts::ARGUMENTS_MARK),
+        None => function,
+    }
+}
+
 /// Declared type of the member `key` in the object type `{ key: Type; .. }`.
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
 pub fn member_type<'a>(object: &'a str, key: &str) -> Option<&'a str> {
@@ -328,20 +339,31 @@ fn separated(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// Longest type a fact keeps with its arguments.
-#[cfg(feature = "lang-typescript")]
-const LONGEST_KEPT: usize = 240;
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+pub const LONGEST_KEPT: usize = 240;
 
 /// A written type as the facts keep it because its name alone does not say everything: a container
 /// and `Maybe<Store>`, which may be an alias of its argument.
 #[cfg(feature = "lang-typescript")]
 pub fn kept_type(text: &str) -> Option<String> {
-    if !text.contains(['[', '<', '{']) {
+    let maker = |text: &str| text.starts_with("typeof ") || text.starts_with("new");
+    if !text.contains(['[', '<', '{']) && !maker(text) {
         return None;
     }
     let text = crate::domain::facts::normalize_space(&separated(&without_comments(text)));
     let arms = arms(&text);
     let kept = unwrapped(arms.first()?);
-    let applied = || arms.len() == 1 && kept.ends_with('>') && plain_name(kept).is_some();
+    let applied = || {
+        let parts = intersected(kept);
+        arms.len() == 1
+            && (kept.ends_with('>') && plain_name(kept).is_some()
+                || made(kept).is_some_and(|made| {
+                    // `isCancel: typeof isCancel` is the function itself.
+                    plain_name(made).is_some() && made.starts_with(char::is_uppercase)
+                })
+                || indexed_access(kept).is_some()
+                || parts.len() > 1 && parts.iter().any(|part| plain_name(part).is_some()))
+    };
     // `{ label: string }` leads to no type of the project.
     let says_nothing = kept.starts_with('{')
         && !kept
@@ -364,9 +386,12 @@ const CONSTRUCTED: [&str; 4] = ["Array", "Set", "Map", "WeakMap"];
 #[cfg(feature = "lang-typescript")]
 pub fn annotation_says_more(declared: &str, constructed: &str, fixed: bool) -> bool {
     use crate::domain::facts::{FULL_TYPE_PREFIX, TYPESCRIPT_UNION_FIELD_TYPE_PREFIX};
-    if constructed.starts_with(FULL_TYPE_PREFIX) {
-        return false;
-    }
+    // `Box` of `new Box<Row>()`, a type of the project that takes arguments.
+    let constructed = match constructed.strip_prefix(FULL_TYPE_PREFIX) {
+        Some(text) if container(text).is_some() => return false,
+        Some(text) => plain_name(text).unwrap_or(text),
+        None => constructed,
+    };
     let kept = declared.strip_prefix(FULL_TYPE_PREFIX);
     if kept.is_some_and(|kept| constructed.is_empty() || container(kept).is_some())
         || !declared.is_empty() && CONSTRUCTED.contains(&constructed)
@@ -404,14 +429,86 @@ const VAGUE: [&str; 17] = [
 ];
 
 /// The type of `new Map<string, Store>()`, read from the constructor's name of `length` bytes on.
+/// Where types are written (`typed`), also `Box<Row>` of `new Box<Row>()` and `Box<=row>` of
+/// `new Box(row)`, whose arguments may tell what the type parameters of the class are.
 #[cfg(feature = "lang-typescript")]
-pub fn constructed_container(constructor: &str, length: usize) -> Option<String> {
-    if !CONSTRUCTED.contains(&&constructor[..length]) {
+pub fn constructed_type(constructor: &str, length: usize, typed: bool) -> Option<String> {
+    let (name, rest) = constructor.split_at(length);
+    let standard = CONSTRUCTED.contains(&name);
+    if !standard && (!typed || plain_name(name).is_none()) {
         return None;
     }
-    let arguments = constructor[length..].strip_prefix('<')?;
-    let (_, end) = type_parameter_names(arguments)?;
-    kept_type(&constructor[..length + 1 + end + 1])
+    if let Some(arguments) = rest.strip_prefix('<') {
+        let (_, end) = type_parameter_names(clipped(arguments))?;
+        return kept_type(&constructor[..length + 1 + end + 1]);
+    }
+    let told = told_arguments(rest).filter(|_| !standard)?;
+    let told = told.strip_prefix('(')?.strip_suffix(')')?;
+    Some(format!(
+        "{}{name}<={told}>",
+        crate::domain::facts::FULL_TYPE_PREFIX
+    ))
+}
+
+/// The start of a text in which arguments must end to be kept.
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+fn clipped(text: &str) -> &str {
+    text.get(..text.floor_char_boundary(LONGEST_KEPT))
+        .unwrap_or(text)
+}
+
+/// The arguments behind the callee of a call where they may tell what its type parameters are:
+/// `<Row>()`, `(rows, '')`. Literals and objects tell nothing.
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+pub fn told_arguments(rest: &str) -> Option<String> {
+    const LONGEST: usize = 120;
+    const LITERALS: [&str; 4] = ["true", "false", "null", "undefined"];
+    let rest = rest.trim_start();
+    if let Some(explicit) = rest.strip_prefix('<') {
+        let (_, end) = type_parameter_names(clipped(explicit))?;
+        let named = explicit[..end].contains(char::is_uppercase);
+        return named.then(|| {
+            let explicit = crate::domain::facts::normalize_space(&explicit[..end]);
+            format!("<{explicit}>()")
+        });
+    }
+    let mut kept = String::new();
+    let mut depth = 0_usize;
+    let mut signs = rest.strip_prefix('(').map(|_| rest.chars())?;
+    while let Some(sign) = signs.next() {
+        match sign {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            '"' | '\'' => {
+                // What a literal says does not matter.
+                kept.push_str("''");
+                while signs.next().filter(|&next| next != '\\')? != sign {}
+                continue;
+            }
+            '_' | '$' | '.' | ',' | '!' | '?' | ':' | '=' | '>' => {}
+            _ if sign.is_alphanumeric() => {}
+            _ if sign.is_whitespace() => {
+                if !kept.ends_with([' ', '(']) {
+                    kept.push(' ');
+                }
+                continue;
+            }
+            _ => return None,
+        }
+        kept.push(sign);
+        if kept.len() > LONGEST {
+            return None;
+        }
+        if depth == 0 {
+            let mut words =
+                kept.split(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '$')));
+            let tells = words.any(|word| {
+                !LITERALS.contains(&word) && word.starts_with(|ch: char| !ch.is_ascii_digit())
+            });
+            return tells.then_some(kept);
+        }
+    }
+    None
 }
 
 /// The expressions whose value `a || b`, `a ?? b`, `test ? a : b` and `a ??= b` can give, the
@@ -460,7 +557,7 @@ pub fn alternatives(expression: &str) -> Vec<&str> {
 }
 
 /// Start of the type in `value as Type`.
-#[cfg(feature = "lang-typescript")]
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
 pub fn cast(expression: &str) -> Option<usize> {
     const WORD: &str = " as ";
     let at = top_level(expression, b' ')
@@ -478,7 +575,13 @@ pub fn alias_header(declaration: &str) -> String {
     if let Some((name, value)) = text.split_once("= |") {
         return alias_header(&format!("{name}={value}"));
     }
-    let Some(open) = text.find('{') else {
+    // `type Handler<E = {}> = ..`: the braces of the type parameters open nothing.
+    let parameters = text
+        .find('<')
+        .filter(|&start| !text[..start].contains(['=', '{']))
+        .and_then(|start| Some(start + 1 + type_parameter_names(&text[start + 1..])?.1))
+        .unwrap_or(0);
+    let Some(open) = text[parameters..].find('{').map(|at| at + parameters) else {
         return text.to_owned();
     };
     let head = &text[..open];
@@ -499,71 +602,6 @@ pub fn alias_header(declaration: &str) -> String {
 pub fn alias_value(declaration: &str) -> Option<&str> {
     let equals = top_level(declaration, b'=').next()?;
     Some(declaration[equals + 1..].trim().trim_end_matches(';'))
-}
-
-/// What `Maybe<Store>` stands for under `type Maybe<T> = null | undefined | T`: `null | undefined
-/// | Store`. Only for declarations that name nothing but their parameters and standard types, so
-/// that the result means the same where the alias is used.
-#[cfg(feature = "lang-typescript")]
-pub fn applied_alias(declaration: &str, application: &str) -> Option<String> {
-    let (head, _) = declaration.split_once('<')?;
-    let value = alias_value(declaration)?;
-    if head.contains('=') || value.contains(['{', '"', '\'', '`', '?', '.', '(', '=']) {
-        return None;
-    }
-    applied(declaration, value, application)
-}
-
-/// `value`, written with the type parameters of `declaration`, for the arguments of `application`.
-#[cfg(feature = "lang-typescript")]
-pub fn applied(declaration: &str, value: &str, application: &str) -> Option<String> {
-    const STANDARD: [&str; 21] = [
-        "null",
-        "undefined",
-        "readonly",
-        "Promise",
-        "Array",
-        "ReadonlyArray",
-        "Set",
-        "ReadonlySet",
-        "Iterable",
-        "IterableIterator",
-        "AsyncIterable",
-        "Map",
-        "ReadonlyMap",
-        "WeakMap",
-        "Record",
-        "string",
-        "number",
-        "Readonly",
-        "Partial",
-        "Required",
-        "NonNullable",
-    ];
-    let (_, arguments) = application.split_once('<')?;
-    let arguments = split(arguments.strip_suffix('>')?, b',');
-    let (_, parameters) = declaration.split_once('<')?;
-    let (parameters, _) = type_parameter_names(parameters)?;
-    let mut applied = String::new();
-    let separates = |ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '$'));
-    for part in value.split_inclusive(separates) {
-        let word = part.trim_end_matches(separates);
-        let behind = &part[word.len()..];
-        match parameters.iter().position(|name| *name == word) {
-            Some(position) => {
-                let argument = arguments.get(position)?;
-                if behind == "[" && argument.contains(['|', '&']) {
-                    applied.push_str(&format!("({argument})"));
-                } else {
-                    applied.push_str(argument);
-                }
-            }
-            None if word.is_empty() || STANDARD.contains(&word) => applied.push_str(word),
-            None => return None,
-        }
-        applied.push_str(behind);
-    }
-    Some(applied)
 }
 
 /// The type that a function proves by `x is Store` in its signature, or only where it returns at
@@ -653,10 +691,9 @@ pub fn type_parameters(signature: &str) -> Option<Vec<&str>> {
     }
 }
 
-/// What `T extends Row & Named = Row` lets a value of the type parameter `name` be, empty without
-/// a bound. `None` where the declaration has no such parameter.
+/// Names of the type parameters of a declaration, their list as written and what follows it.
 #[cfg(feature = "lang-typescript")]
-pub fn type_parameter_bound<'t>(signature: &'t str, name: &str) -> Option<&'t str> {
+pub fn declared_parameters(signature: &str) -> Option<(Vec<&str>, &str, &str)> {
     let (head, list) = signature.split_once('<')?;
     // `type Rows = List<Row>` and `class Rows implements List<Row>` name an argument there,
     // `const all = <T>(rows: T[]) => ..` a parameter.
@@ -670,10 +707,105 @@ pub fn type_parameter_bound<'t>(signature: &'t str, name: &str) -> Option<&'t st
         return None;
     }
     let (names, end) = type_parameter_names(list)?;
+    Some((names, &list[..end], &list[end + 1..]))
+}
+
+/// The types that a class or interface extends or implements, as written.
+#[cfg(feature = "lang-typescript")]
+pub fn heritage(signature: &str) -> Vec<&str> {
+    const WORDS: [&str; 2] = [" extends ", " implements "];
+    let clause = |at: usize| {
+        let word = WORDS
+            .iter()
+            .find(|word| signature[at..].starts_with(**word))?;
+        Some((at, at + word.len()))
+    };
+    let clauses: Vec<(usize, usize)> = top_level(signature, b' ').filter_map(clause).collect();
+    let ends = clauses.iter().skip(1).map(|clause| clause.0);
+    clauses
+        .iter()
+        .zip(ends.chain(std::iter::once(signature.len())))
+        .flat_map(|(&(_, start), end)| {
+            split(signature[start..end].trim_end_matches(['{', ' ']), b',')
+        })
+        .collect()
+}
+
+/// `Row` of `new (id: number) => Row` and of `typeof Row`, whose value makes objects.
+#[cfg(feature = "lang-typescript")]
+pub fn made(text: &str) -> Option<&str> {
+    if let Some(class) = text.strip_prefix("typeof ") {
+        return plain_name(class);
+    }
+    let text = text.strip_prefix("abstract ").unwrap_or(text);
+    text.strip_prefix("new")
+        .filter(|rest| rest.starts_with([' ', '(']))?;
+    top_level_arrow(text).map(|arrow| text[arrow + 2..].trim())
+}
+
+/// `Page` and `rows` of `Page['rows']`.
+#[cfg(feature = "lang-typescript")]
+pub fn indexed_access(text: &str) -> Option<(&str, &str)> {
+    let (owner, key) = text.strip_suffix(']')?.rsplit_once('[')?;
+    let key = key.trim();
+    let key = ['\'', '"']
+        .iter()
+        .find_map(|&mark| key.strip_prefix(mark)?.strip_suffix(mark))?;
+    (plain_name(owner).is_some() && plain_name(key).is_some()).then_some((owner, key))
+}
+
+/// Whether a callback of the list method takes one element after the other.
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+pub fn visits(method: &str) -> bool {
+    matches!(
+        method,
+        "forEach"
+            | "map"
+            | "filter"
+            | "some"
+            | "every"
+            | "find"
+            | "findIndex"
+            | "findLast"
+            | "findLastIndex"
+            | "flatMap"
+    )
+}
+
+/// `Props` of `React.FC<Props>`, a function that takes them.
+#[cfg(feature = "lang-typescript")]
+pub fn component_props(text: &str) -> Option<&str> {
+    const COMPONENTS: [&str; 3] = ["FC", "FunctionComponent", "VFC"];
+    let (name, props) = text.split_once('<')?;
+    let name = name.strip_prefix("React.").unwrap_or(name);
+    COMPONENTS
+        .contains(&name)
+        .then(|| props.strip_suffix('>'))?
+}
+
+/// `(row: Row) => void | Promise<void>` as a binding keeps it.
+#[cfg(feature = "lang-typescript")]
+pub fn kept_function(text: &str) -> Option<String> {
+    (text.len() <= LONGEST_KEPT && function_type(text).is_some()).then(|| text.to_owned())
+}
+
+/// The parameters, in brackets, and the result of `(row: Row) => Page`.
+#[cfg(feature = "lang-typescript")]
+pub fn function_type(text: &str) -> Option<(&str, &str)> {
+    let text = text.trim_start();
+    let arrow = text.starts_with('(').then(|| top_level_arrow(text))??;
+    Some((text[..arrow].trim_end(), text[arrow + 2..].trim()))
+}
+
+/// What `T extends Row & Named = Row` lets a value of the type parameter `name` be, empty without
+/// a bound. `None` where the declaration has no such parameter.
+#[cfg(feature = "lang-typescript")]
+pub fn type_parameter_bound<'t>(signature: &'t str, name: &str) -> Option<&'t str> {
+    let (names, list, _) = declared_parameters(signature)?;
     if !names.contains(&name) {
         return None;
     }
-    split(&list[..end], b',').into_iter().find_map(|part| {
+    split(list, b',').into_iter().find_map(|part| {
         let part = ["const ", "in ", "out "]
             .iter()
             .fold(part, |part, modifier| {

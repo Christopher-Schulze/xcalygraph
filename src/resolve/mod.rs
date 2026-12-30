@@ -160,7 +160,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 338;
+pub const RESOLVE_VERSION: u32 = 339;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -1441,7 +1441,12 @@ impl<'a> Index<'a> {
                         && let Some(name) = name.text()
                         && assigned.get(name) != Some(&"")
                     {
-                        self.field_types.insert((owner, name), kind.as_str());
+                        // `this.rows = new Map()` says less than `rows: Map<string, Row>`.
+                        if record_type == Some(FileType::TypeScript) {
+                            self.field_types.entry((owner, name)).or_insert(kind);
+                        } else {
+                            self.field_types.insert((owner, name), kind.as_str());
+                        }
                         if surface
                             .symbols
                             .get(fields.owner as usize)
@@ -2488,9 +2493,16 @@ impl<'a> Index<'a> {
         // `global::Shop.Row` of C#
         let name = name.strip_prefix("global::").unwrap_or(name);
         // A type kept with its arguments is found by its own name.
-        let container = name
-            .strip_prefix(facts::FULL_TYPE_PREFIX)
-            .map(crate::extract::engine::type_name);
+        let container = name.strip_prefix(facts::FULL_TYPE_PREFIX).map(|text| {
+            // `Box<Row>` and `Result<Row>` are types of their own in TypeScript.
+            #[cfg(feature = "lang-typescript")]
+            if self.is_ecmascript(file)
+                && let Some(name) = crate::domain::typescript_text::plain_name(text)
+            {
+                return name.to_owned();
+            }
+            crate::extract::engine::type_name(text)
+        });
         #[cfg(feature = "lang-typescript")]
         if container.is_some()
             && let Some(types) = self.kept_type(file, scope, name)
@@ -3566,6 +3578,14 @@ impl<'a> Index<'a> {
                 }
                 Target::External(_) => None,
             };
+        }
+        // `api.kinds.load()`
+        if qualifier.contains('.')
+            && self.is_ecmascript(file)
+            && let Some(module) = imports.and_then(|it| self.js_module_path(it, qualifier))
+        {
+            let found = self.js_exported(module, name);
+            return (!found.is_empty()).then_some(found);
         }
         // A type parameter of Swift is known only at its place.
         let place = scope.filter(|_| self.file_type(file) == Some(FileType::Swift));
@@ -6474,6 +6494,16 @@ impl<'a> Index<'a> {
                     Outcome::External | Outcome::Unresolved | Outcome::Ambiguous => self
                         .contained_member(file, imports, reference, qualifier)
                         .unwrap_or(outcome),
+                    // The members of an object literal are known, no other type has them.
+                    Outcome::Targets(_, Confidence::Inferred)
+                        if self.is_object_literal(file, reference, qualifier) =>
+                    {
+                        self.contained_member(file, imports, reference, qualifier)
+                            .unwrap_or(match qualifier.contains(['.', '(', '[']) {
+                                true => Outcome::Unresolved,
+                                false => outcome,
+                            })
+                    }
                     _ => outcome,
                 };
                 outcome
@@ -8440,8 +8470,15 @@ impl<'a> Index<'a> {
                 imports.names.get(head),
                 Some(Target::Module(_) | Target::External(_))
             );
+        let js_path = chain.len() > 1
+            && !shadowed
+            && self.is_ecmascript(file)
+            && self.js_module_path(imports, qualifier).is_some();
         if stated.is_none()
-            && ((plain_head && !rust_receiver) || python_path || (rust && qualifier.contains("::")))
+            && ((plain_head && !rust_receiver)
+                || python_path
+                || js_path
+                || (rust && qualifier.contains("::")))
             && let Some(mut found) =
                 self.qualified_symbols(file, Some(imports), reference.scope, &path, name)
         {
@@ -9005,6 +9042,18 @@ impl<'a> Index<'a> {
         {
             return extension;
         }
+        // `Object.create()`, `Number.isFinite()`: the standard library has them.
+        if static_call
+            && self.is_ecmascript(file)
+            && !imports.names.contains_key(head)
+            && !self.by_name.contains_key(head)
+        {
+            return Outcome::External;
+        }
+        #[cfg(feature = "lang-typescript")]
+        if let Some(found) = self.contained_member(file, imports, reference, qualifier) {
+            return found;
+        }
         // 7. Unique method name among the modules the file can see, inferred, unless the name is
         // common on builtin types. One rule for every language; receiver evidence above wins.
         if is_common_member(name) || self.is_laravel_member(file, name) {
@@ -9316,6 +9365,8 @@ impl<'a> Index<'a> {
                         call: false,
                         tries: 0,
                         callback: "",
+                        arguments: "",
+                        made: false,
                     };
                     self.advance_chain(&types, step)
                 })
@@ -9330,6 +9381,8 @@ impl<'a> Index<'a> {
                     call: at == 0,
                     tries: 0,
                     callback: "",
+                    arguments: "",
+                    made: false,
                 })
                 .collect();
             return match self.chain_type(file, imports, reference, &steps) {
@@ -9406,7 +9459,16 @@ impl<'a> Index<'a> {
                     Confidence::Exact,
                 )),
                 Some(types) => Some((types, Confidence::Exact)),
-                None => return Receiver::Unknown,
+                // `function (this: Row) { this.open() }`
+                None => match self
+                    .is_ecmascript(file)
+                    .then(|| self.binding(file, scope, "this", reference.line, reference.byte))
+                    .flatten()
+                    .and_then(|binding| self.bound_type(file, imports, scope, binding).flatten())
+                {
+                    Some(found) => Some(found),
+                    None => return Receiver::Unknown,
+                },
             }
         } else if (objc || self.file_type(file) == Some(FileType::R)) && head == "super" {
             // `[super m]`: the superclass named by any part of the enclosing class.
@@ -9799,6 +9861,8 @@ impl<'a> Index<'a> {
                 call: false,
                 tries: 0,
                 callback: "",
+                arguments: "",
+                made: false,
             })
             .collect();
         let value = self.rust_chain(file, imports, reference, &steps);
@@ -9873,10 +9937,17 @@ impl<'a> Index<'a> {
         {
             return Some((types, Confidence::Inferred));
         }
-        let Outcome::Targets(callees, _) = self.resolve_ref(file, imports, &reference) else {
-            return None;
+        let callee = if let ["new", class @ ..] = steps.as_slice() {
+            // `new Observable((subscriber) => ..)`
+            let class = class.join(".");
+            let (types, _) = self.resolve_type(file, Some(imports), scope, &class)?;
+            *self.members(*types.first()?, "constructor").first()?
+        } else {
+            let Outcome::Targets(callees, _) = self.resolve_ref(file, imports, &reference) else {
+                return None;
+            };
+            callees.first()?.0
         };
-        let &(callee, _) = callees.first()?;
         let callee_file = self.symbols[callee as usize].file;
         let facts = self.facts(callee_file)?;
         let local = callee - self.base[callee_file as usize];
@@ -9909,6 +9980,13 @@ impl<'a> Index<'a> {
         if let Some(first) = first
             && let Some(types) =
                 self.inferred_argument(file, imports, &reference, callee, &inner, first)
+        {
+            return Some((types, Confidence::Inferred));
+        }
+        #[cfg(feature = "lang-typescript")]
+        if let Some((chain, _)) = payload.rsplit_once(',')
+            && let Some(types) =
+                self.given_parameter(file, imports, &reference, chain, callee, &inner)
         {
             return Some((types, Confidence::Inferred));
         }
@@ -11686,7 +11764,12 @@ fn typescript_function_parameter(text: &str, index: usize) -> Option<String> {
         }
     }
     let list = &inner[..end?];
-    let part = split_type_parts(list).into_iter().nth(index)?;
+    // `(this: Host, row: Row) => void` takes one argument.
+    let taken = |part: &&str| !part.trim_start().starts_with("this:");
+    let part = split_type_parts(list)
+        .into_iter()
+        .filter(taken)
+        .nth(index)?;
     // `name: Type` or `name?: Type` at the top level; bare rest elements carry no type here.
     let mut depth = 0i32;
     let bytes = part.as_bytes();

@@ -1944,8 +1944,45 @@ mod tests {
         };
         match first_difference(&fast, &engine_parsed_ts(path, source)) {
             None => Ok(true),
+            // The grammar does not know `<in out T>`, so there is nothing to compare with.
+            Some(diff) if diff.starts_with("coverage") && states_variance(source) => Ok(false),
             Some(diff) => Err(diff),
         }
+    }
+
+    /// Whether a type parameter is marked `in` or `out`: `Box<out T>`.
+    #[cfg(feature = "lang-typescript")]
+    fn states_variance(source: &[u8]) -> bool {
+        static MARKED: std::sync::OnceLock<Option<regex::bytes::Regex>> =
+            std::sync::OnceLock::new();
+        MARKED
+            .get_or_init(|| regex::bytes::Regex::new(r"[<,]\s*(in|out)\s+[A-Za-z_$]").ok())
+            .as_ref()
+            .is_some_and(|marked| marked.is_match(source))
+    }
+
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn variance_of_type_parameters_costs_no_file() -> std::io::Result<()> {
+        let source = "interface Box<in out K, out> extends Base<K> { open(): this }\n\
+                      class Shelf<out V = Row> extends Rack<V> { row(): V { return pick() } }\n\
+                      type Take<in V> = (value: V) => void\nfunction pick<out extends Row>(x: out) {}\n";
+        let (pack, _, _) = super::super::lang::lookup(FileType::TypeScript, "x.ts")
+            .ok_or_else(|| std::io::Error::other("no pack"))?;
+        let read = super::typescript::extract("x.ts", source.as_bytes(), false, true, &pack.hooks)
+            .ok_or_else(|| std::io::Error::other("given up"))?;
+        assert_eq!(
+            read.facts.coverage,
+            crate::domain::facts::Coverage::Complete
+        );
+        let refs: Vec<&str> = read.facts.refs.iter().map(|it| it.name.as_str()).collect();
+        assert!(refs.contains(&"Base") && refs.contains(&"Rack"), "{refs:?}");
+        assert_eq!(
+            refs.iter().filter(|name| **name == "out").count(),
+            3,
+            "{refs:?}"
+        );
+        Ok(())
     }
 
     #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]

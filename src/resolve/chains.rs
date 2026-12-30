@@ -6,7 +6,7 @@ use super::rust_values::{RustValue, Site};
 use super::*;
 
 /// One step of a receiver expression.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Step<'a> {
     pub name: &'a str,
     pub call: bool,
@@ -14,6 +14,21 @@ pub(super) struct Step<'a> {
     /// Arguments of a Rust call whose callback gives the result its type or, as `::<T>`, the type
     /// the call names for it; the text of an index; empty for any other.
     pub callback: &'a str,
+    /// The type arguments and arguments of a call as written: `<Row>(1)`, `(rows)`.
+    pub arguments: &'a str,
+    /// The call stands behind `new`.
+    pub made: bool,
+}
+
+impl<'a> Step<'a> {
+    /// `.name` without a call.
+    #[cfg(feature = "lang-typescript")]
+    pub fn field(name: &'a str) -> Self {
+        Self {
+            name,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -63,6 +78,8 @@ pub(super) fn tagged_steps(payload: &str) -> Option<smallvec::SmallVec<[Step<'_>
             call,
             tries,
             callback,
+            arguments: "",
+            made: false,
         });
     }
     (!steps.is_empty()).then_some(steps)
@@ -132,6 +149,8 @@ fn index_steps<'t>(text: &'t str, position: &mut usize, steps: &mut Steps<'t>) -
                 call: false,
                 tries,
                 callback: index,
+                arguments: "",
+                made: false,
             });
         } else if let Some(previous) = steps.last_mut() {
             previous.tries += tries;
@@ -203,6 +222,7 @@ fn split_steps(qualifier: &str, indexes: bool) -> Option<Steps<'_>> {
             turbofish = &text[position..=close];
             position = close + 1;
         }
+        let behind = position;
         // `new Hono<Env>()`: type arguments of a call.
         if bytes.get(position) == Some(&b'<')
             && let Some(close) = closing(bytes, position, b'<', b'>')
@@ -223,6 +243,7 @@ fn split_steps(qualifier: &str, indexes: bool) -> Option<Steps<'_>> {
             }
             position = close + 1;
         }
+        let arguments = if call { &text[behind..position] } else { "" };
         let mut tries = 0;
         while matches!(bytes.get(position), Some(b'?' | b'!')) {
             if bytes.get(position + 1) == Some(&b'.') {
@@ -239,6 +260,8 @@ fn split_steps(qualifier: &str, indexes: bool) -> Option<Steps<'_>> {
                 call,
                 tries,
                 callback,
+                arguments,
+                made: false,
             });
         } else if let Some(previous) = steps.last_mut() {
             previous.tries += tries;
@@ -736,6 +759,8 @@ impl Index<'_> {
                         call: true,
                         tries,
                         callback,
+                        arguments: "",
+                        made: false,
                     },
                     Site::of(file, reference),
                 )?;
@@ -820,7 +845,11 @@ pub(super) fn call_binding(type_name: &str) -> Option<(&str, usize)> {
     }
     let call = type_name.trim_end_matches('?');
     let tries = type_name.len() - call.len();
-    Some((call.strip_suffix("()")?, tries))
+    let callee = call.strip_suffix("()")?;
+    let callee = callee
+        .split_once(facts::ARGUMENTS_MARK)
+        .map_or(callee, |(callee, _)| callee);
+    Some((callee, tries))
 }
 
 #[cfg(test)]

@@ -855,6 +855,8 @@ impl Index<'_> {
                     call: false,
                     tries: 0,
                     callback: "",
+                    arguments: "",
+                    made: false,
                 };
                 let result = self.rust_step(result, item, site).ok()?;
                 self.rust_held(result, "Iterator<Item = ", ">", site)
@@ -1377,6 +1379,8 @@ impl Index<'_> {
                 call: false,
                 tries: 0,
                 callback: "",
+                arguments: "",
+                made: false,
             };
             let item = Step {
                 name: facts::STEP_ITEM,
@@ -1398,6 +1402,8 @@ impl Index<'_> {
                 call: true,
                 tries,
                 callback: "",
+                arguments: "",
+                made: false,
             };
             return self.rust_head(file, imports, &reference, call);
         }

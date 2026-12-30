@@ -45,7 +45,14 @@ pub(super) fn visibility(path: &str, binding: Node<'_>) -> Option<Range<u32>> {
                 "block" | "statement_block" | "for_statement" | "for_in_statement"
             );
         if function || block || node.kind() == "program" {
-            let start = u32::try_from(binding.end_byte()).ok()?;
+            // `const timer = start(() => timer.stop())`: the block knows `const` and `let`.
+            let whole = javascript && binding.kind() == "variable_declarator" && !function_scoped;
+            let start = if whole {
+                binding.start_byte()
+            } else {
+                binding.end_byte()
+            };
+            let start = u32::try_from(start).ok()?;
             let end = u32::try_from(node.end_byte()).ok()?;
             return (start < end).then_some(start..end);
         }

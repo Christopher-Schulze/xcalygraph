@@ -462,6 +462,10 @@ pub const QUALIFIER_TEXT_BUDGET: usize = 80;
 /// `python_values`.
 pub const PYTEST_FIXTURE: &str = "%";
 
+/// Between the callee and the arguments of a call that a variable of TypeScript takes its value
+/// from, where they may tell what the type parameters of the callee are: `pick\u{3}(rows)()`.
+pub const ARGUMENTS_MARK: char = '\u{3}';
+
 /// Internal qualifier tag for member-call chains that exceed [`QUALIFIER_TEXT_BUDGET`].
 /// The payload is head-first steps joined by `,`: `name`, `name()` for calls and trailing
 /// `?` per try operator. A Rust call that takes its result type from a callback or names it keeps
@@ -739,6 +743,12 @@ pub const ASSIGNED_PREFIX: &str = "@";
 /// Field name of the index signature that is the only member of an interface.
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
 pub const INDEX_SIGNATURE: &str = "[key]";
+/// Field name of `new (): T` in an interface.
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+pub const CONSTRUCT_SIGNATURE: &str = "new";
+/// Step to the parameter at the position behind it, of a function type.
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+pub const STEP_PARAMETER: &str = "#parameter";
 /// Symbol identity of a union alias, followed by `A|B`.
 pub const TYPESCRIPT_UNION_ALIAS_PREFIX: &str = "ts-union:";
 
