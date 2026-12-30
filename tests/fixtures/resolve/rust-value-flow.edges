@@ -12,7 +12,6 @@ crate::collected -calls?-> types::Row::read @62
 crate::collected -uses-> types::Fault @61
 crate::collected -uses-> types::Row @61
 crate::converted -calls?-> types::Row::from @116
-crate::converted -calls?-> types::Row::from @116
 crate::converted -uses-> types::Row @115
 crate::entry -calls?-> types::Row::open @67
 crate::entry -uses-> types::Row @66

@@ -247,7 +247,12 @@ impl<'t> Reader<'t> {
             let word = self.code.at(at);
             if self.code.tokens[at].kind == Tok::Punct {
                 match word {
-                    "(" | "[" | "{" => self.around.push(at),
+                    "(" | "[" | "{" => {
+                        if word == "(" {
+                            self.given(at);
+                        }
+                        self.around.push(at);
+                    }
                     ")" | "]" | "}" => {
                         self.around.pop();
                     }
@@ -429,6 +434,88 @@ impl<'t> Reader<'t> {
         let value = at + 2..self.code.behind(at + 1).saturating_sub(1);
         let holds = at..self.block_end().max(at + 1);
         self.keep(RustValueKind::Item, at - 2..at - 1, value, holds);
+    }
+
+    /// `Shape::area(&row)`, `u16::from(port)`: which `impl` runs follows from the argument. The
+    /// most frequent names that have one meaning per type cost no line.
+    fn given(&mut self, open: usize) {
+        const LONGEST_ARGUMENT: usize = 24;
+        let name = self.code.before(open, 1);
+        if open < 4
+            || !self.code.is_word(open - 1)
+            || self.code.before(open, 2) != ":"
+            || self.code.before(open, 3) != ":"
+            || matches!(name, "new" | "clone" | "with_capacity" | "drop")
+        {
+            return;
+        }
+        let head = self.code.before(open, 4);
+        let first = self.code.arguments(open).into_iter().next();
+        let first = first.unwrap_or(open..open);
+        let at = open - 1;
+        if name == "default" && head == "Default" {
+            if let Some((pattern, value)) = self.wanted(at) {
+                self.lines.push(Line {
+                    at: self.code.start(at),
+                    holds: at..at,
+                    kind: RustValueKind::Given,
+                    pattern,
+                    value,
+                });
+            }
+            return;
+        }
+        if first.is_empty()
+            || first.len() > LONGEST_ARGUMENT
+            || !(head == ">"
+                || head.starts_with(|ch: char| ch.is_ascii_uppercase() || ch.is_ascii_lowercase()))
+        {
+            return;
+        }
+        self.lines.push(Line {
+            at: self.code.start(at),
+            holds: at..at,
+            kind: RustValueKind::Given,
+            pattern: at..at,
+            value: first,
+        });
+    }
+
+    /// What `Default::default()` with its name at `at` is for: the type behind `let row:`; the
+    /// field and the path of `Row { page: Default::default() }`; its own name for the result of
+    /// the function.
+    fn wanted(&self, at: usize) -> Option<(Range<usize>, Range<usize>)> {
+        // `Default::`
+        let start = at.checked_sub(3)?;
+        if self.code.before(start, 1) == "=" {
+            let sign = start - 1;
+            let word = (sign.saturating_sub(PATTERN)..sign)
+                .rev()
+                .find(|&at| matches!(self.code.at(at), "let" | ";" | "{" | "}"))
+                .filter(|&at| self.code.at(at) == "let")?;
+            let colon = self.until(word + 1..sign, |at| self.code.at(at) == ":");
+            return (colon + 1 < sign).then_some((colon + 1..sign, at..at));
+        }
+        let &open = self.around.last()?;
+        if self.code.at(open) != "{" {
+            return None;
+        }
+        if self.code.before(start, 1) == ":"
+            && self.code.is_word(start - 2)
+            && matches!(self.code.before(start, 3), "{" | ",")
+        {
+            let mut path = open;
+            while path > 0 && (self.code.is_word(path - 1) || self.code.at(path - 1) == ":") {
+                path -= 1;
+            }
+            return (path < open).then_some((start - 2..start - 1, path..open));
+        }
+        let last = self.code.behind(at + 1) + 1 == self.code.behind(open);
+        let function = (open.saturating_sub(PATTERN)..open)
+            .rev()
+            .map(|at| self.code.at(at))
+            .find(|word| matches!(*word, "fn" | ";" | "{" | "}"));
+        (last && function == Some("fn")).then_some((at..at + 1, at..at))
     }
 
     fn looped(&mut self, at: usize) {
@@ -734,10 +821,11 @@ impl<'t> Reader<'t> {
         let mut kept: Vec<(usize, String)> = Vec::new();
         for index in order {
             let line = &self.lines[index];
-            let wanted = self
-                .names(line.pattern.clone())
-                .iter()
-                .any(|name| read.contains(name));
+            let wanted = line.kind == RustValueKind::Given
+                || self
+                    .names(line.pattern.clone())
+                    .iter()
+                    .any(|name| read.contains(name));
             if !wanted || self.is_told(line, &known) {
                 continue;
             }

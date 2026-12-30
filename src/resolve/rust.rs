@@ -83,8 +83,36 @@ pub(super) fn without_type_arguments(qualifier: &str) -> Cow<'_, str> {
     Cow::Owned(path)
 }
 
+thread_local! {
+    /// Parameters behind `self` and whether there is one, by function.
+    static COUNTS: std::cell::RefCell<super::known::Declared<Option<(usize, bool)>>> =
+        std::cell::RefCell::default();
+}
+
 /// Line, type and first type argument of an `impl` header.
 pub(super) type ImplHeader = (u32, Name, Option<Name>);
+
+/// Line of the type, trait and type of `impl Shape for Row`.
+pub(super) type ImplTrait = (u32, Name, Name);
+
+/// The `impl` blocks of a file that implement a trait.
+pub(super) fn impl_traits(references: &[Ref]) -> Vec<ImplTrait> {
+    let mut found: Vec<ImplTrait> = references
+        .iter()
+        .filter(|known| known.kind == RefKind::Implement && known.scope.is_none())
+        .map(|known| {
+            // `impl fmt::Display for Row`
+            let path = known.name.as_str();
+            let path = path.split('<').next().unwrap_or(path);
+            let name = path.rsplit("::").next().unwrap_or(path);
+            // The type of `impl Shape for [u8]` has no name.
+            let owner = known.qualifier.unwrap_or_else(|| "".into());
+            (known.line, name.into(), owner)
+        })
+        .collect();
+    found.sort_unstable_by_key(|(line, ..)| *line);
+    found
+}
 
 /// Types named outside every item: the headers of `impl` blocks.
 pub(super) fn impl_headers(references: &[Ref]) -> Vec<ImplHeader> {
@@ -559,6 +587,249 @@ impl<'a> Index<'a> {
         matching.next().filter(|_| matching.next().is_none())
     }
 
+    /// The trait whose `impl` block holds a method; none for one of the type itself.
+    pub(super) fn rust_trait_of(&self, method: u32) -> Option<&str> {
+        let symbol = &self.symbols[method as usize];
+        let owner = self.rust_owner(method)?;
+        if owner.is_empty() && symbol.kind != SymKind::Method {
+            return None;
+        }
+        let traits = self.rust_impl_traits.get(&symbol.file)?;
+        let behind = traits.partition_point(|(line, ..)| *line <= symbol.line);
+        let (line, name, _) = traits[..behind].last()?;
+        // Another `impl` starts between the trait and the method: `impl Row {`.
+        let headers = self.rust_impl_arguments.get(&symbol.file)?;
+        let from = headers.partition_point(|(known, ..)| known < line);
+        let mut lines = headers[from..]
+            .iter()
+            .take_while(|(known, ..)| *known <= symbol.line)
+            .filter(|(_, known, _)| known.as_str() == owner)
+            .map(|(line, ..)| *line);
+        // `impl From<&Row> for Row` names the type twice on its line.
+        let first = lines.next();
+        lines
+            .all(|line| Some(line) == first)
+            .then_some(name.as_str())
+    }
+
+    /// Method `name` of these traits with those of their implementations, unless they are many.
+    #[cfg(feature = "lang-rust")]
+    pub(super) fn rust_dispatched(
+        &self,
+        traits: &[u32],
+        name: &str,
+        test: bool,
+    ) -> Option<Outcome> {
+        let mut found: Ids = traits
+            .iter()
+            .flat_map(|&bound| self.members(bound, name))
+            .collect();
+        if found.is_empty() {
+            return None;
+        }
+        let implementing: Ids = traits
+            .iter()
+            .flat_map(|&bound| self.rust_implementing(bound, name))
+            .filter(|&method| test || !self.is_test(method))
+            .collect();
+        if implementing.len() <= super::MAX_DISPATCH {
+            found.extend(implementing);
+        }
+        found.sort_unstable();
+        found.dedup();
+        let targets = found.iter().map(|&id| (id, Confidence::Inferred)).collect();
+        Some(Outcome::Targets(targets, Confidence::Inferred))
+    }
+
+    /// The methods `name` of the `impl` blocks of a trait, those for types of the language and of
+    /// other crates included.
+    pub(super) fn rust_implementing(&self, bound: u32, name: &str) -> impl Iterator<Item = u32> {
+        let wanted = self.symbols[bound as usize].name;
+        let known = self.by_name.get(name).into_iter().flatten().copied();
+        known.filter(move |&method| {
+            self.symbols[method as usize].kind.is_callable()
+                && self.rust_trait_of(method) == Some(wanted.as_str())
+        })
+    }
+
+    /// `self.get_mut()` with `self: Pin<&mut Self>`: the method of the pointer.
+    pub(super) fn rust_of_pin(&self, file: u32, reference: &Ref) -> bool {
+        matches!(
+            reference.name.as_str(),
+            "get_mut" | "get_ref" | "get_unchecked_mut" | "as_mut" | "as_ref" | "set"
+        ) && reference.qualifier.as_deref() == Some("self")
+            && reference.scope.is_some_and(|scope| {
+                let header = self.header(self.base[file as usize] + scope);
+                header.contains("self: Pin<") || header.contains("self: std::pin::Pin<")
+            })
+    }
+
+    /// Whether a file has `impl TRAIT for OWNER`.
+    #[cfg(feature = "lang-rust")]
+    pub(super) fn rust_implements(&self, name: &str, owner: &str) -> bool {
+        self.rust_implemented.contains(&(name.into(), owner.into()))
+    }
+
+    /// A method that the type has itself is called before one of the same name that a trait gives.
+    pub(super) fn rust_prefer_inherent(&self, methods: &mut Ids) {
+        let own = |&method: &u32| {
+            let symbol = &self.symbols[method as usize];
+            symbol.kind.is_callable()
+                && self
+                    .rust_owner(method)
+                    .is_some_and(|owner| !owner.is_empty())
+                && self.rust_trait_of(method).is_none()
+                && (symbol.parent == NONE
+                    || self.symbols[symbol.parent as usize].kind != SymKind::Trait)
+        };
+        let count = |method: u32| self.rust_parameter_count(method).map(|(count, _)| count);
+        let Some(first) = methods.iter().copied().find(|method| own(method)) else {
+            return;
+        };
+        // `fmt(&mut self)` of the type beside `fmt(&self, f)` of `Display`: the call tells.
+        methods.retain(|&mut method| own(&method) || count(method) != count(first));
+    }
+
+    /// `#[cfg(unix)] pub use unix::*;`: the build chooses between functions of one name.
+    pub(super) fn rust_build_variants(&self, found: &[u32]) -> bool {
+        found.len() > 1
+            && found.iter().all(|&id| {
+                let symbol = &self.symbols[id as usize];
+                symbol.kind == SymKind::Fn
+                    && self.file_type(symbol.file) == Some(FileType::Rust)
+                    && self.owner_name(id).is_empty()
+            })
+    }
+
+    fn rust_parameter_count(&self, symbol: u32) -> Option<(usize, bool)> {
+        super::known::declared(&COUNTS, self.generation, symbol, || {
+            #[cfg(feature = "lang-rust")]
+            let count = super::rust_text::parameter_count(self.header(symbol));
+            #[cfg(not(feature = "lang-rust"))]
+            let count = None;
+            count
+        })
+    }
+
+    /// Whether a call can hand its arguments to a function: Rust has none that are left out. The
+    /// object of `Shape::area(&row)` counts, the one of `row.area()` does not.
+    pub(super) fn rust_takes(&self, target: u32, arity: u8) -> bool {
+        if arity == facts::NO_ARITY || arity == facts::RUST_OPERATOR {
+            return true;
+        }
+        let Some(symbol) = self.symbols.get(target as usize) else {
+            return true;
+        };
+        if !symbol.kind.is_callable() || self.file_type(symbol.file) != Some(FileType::Rust) {
+            return true;
+        }
+        let Some((count, with_self)) = self.rust_parameter_count(target) else {
+            return true;
+        };
+        let given = usize::from(arity);
+        given == count || with_self && given == count + 1
+    }
+
+    /// `Values { .. }`: a struct with named fields is never called.
+    pub(super) fn rust_has_no_constructor(&self, symbol: u32) -> bool {
+        let record = &self.symbols[symbol as usize];
+        let local = symbol - self.base[record.file as usize];
+        record.kind == SymKind::Struct && self.rust_named_fields.contains(&(record.file, local))
+    }
+
+    /// What a `use` line inside of a function around `reference` brings under its name: the
+    /// function can have that name itself.
+    pub(super) fn rust_used_inside(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+    ) -> Option<Ids> {
+        let name = reference.name.as_str();
+        let Some(Target::Symbols(symbols)) = imports.names.get(name) else {
+            return None;
+        };
+        let facts = self.facts(file)?;
+        let mut lines = facts
+            .imports
+            .iter()
+            .filter(|import| import.alias.or(import.names.first().copied()) == Some(reference.name))
+            .map(|import| import.line)
+            .peekable();
+        lines.peek()?;
+        let functions: smallvec::SmallVec<[(u32, u32); 4]> = scope_chain(facts, reference.scope)
+            .map(|local| &facts.symbols[local as usize])
+            .filter(|symbol| symbol.kind().is_callable())
+            .map(|symbol| (symbol.line, symbol.end_line))
+            .collect();
+        lines
+            .any(|line| {
+                functions
+                    .iter()
+                    .any(|(start, end)| *start <= line && line <= *end)
+            })
+            .then(|| symbols.clone())
+    }
+
+    /// `use self::Frame::*;` inside of a function around `reference`: it hides what the file
+    /// imports by name.
+    pub(super) fn rust_opened_inside(&self, file: u32, imports: &Imports, reference: &Ref) -> bool {
+        self.facts(file).is_some_and(|facts| {
+            scope_chain(facts, reference.scope).any(|local| {
+                let symbol = &facts.symbols[local as usize];
+                symbol.kind().is_callable()
+                    && imports
+                        .rust_variants
+                        .iter()
+                        .any(|(line, _)| symbol.line <= *line && *line <= symbol.end_line)
+            })
+        })
+    }
+
+    /// The function that has the name of a module which an import or `mod` line names.
+    pub(super) fn rust_function_beside(&self, file: u32, name: &str) -> Option<Ids> {
+        let symbols = |target| match target {
+            Some(Target::Symbols(symbols)) => Some(symbols),
+            _ => None,
+        };
+        let facts = self.facts(file)?;
+        let imported = facts
+            .imports
+            .iter()
+            .filter(|import| {
+                import
+                    .alias
+                    .as_ref()
+                    .or(import.names.first())
+                    .map(Name::as_str)
+                    == Some(name)
+            })
+            .find_map(|import| {
+                let segments: Vec<&str> =
+                    import.spec.split("::").filter(|s| !s.is_empty()).collect();
+                let base = self.rust_path(file, &segments)?;
+                symbols(self.rust_value_member(file, &base, import.names.first()?))
+            });
+        imported.or_else(|| {
+            let own = Target::Module(self.module_of(file));
+            symbols(self.rust_value_member(file, &own, name))
+        })
+    }
+
+    /// The first type argument in the header of the `impl` around a method.
+    #[cfg(feature = "lang-rust")]
+    pub(super) fn rust_impl_argument(&self, method: u32) -> Option<&str> {
+        let symbol = &self.symbols[method as usize];
+        let owner = self.rust_owner(method)?;
+        let headers = self.rust_impl_arguments.get(&symbol.file)?;
+        let before = headers.partition_point(|(line, ..)| *line <= symbol.line);
+        let (.., argument) = headers[..before]
+            .iter()
+            .rev()
+            .find(|(_, known, _)| known.as_str() == owner)?;
+        argument.as_ref().map(Name::as_str)
+    }
+
     /// Name of the type whose `impl` block holds a method.
     pub(super) fn rust_owner(&self, member: u32) -> Option<&str> {
         let file = self.symbols[member as usize].file;
@@ -987,6 +1258,29 @@ impl<'a> Index<'a> {
         Some(target)
     }
 
+    /// Function, type or constant `name` of a target. A module of that name is something else:
+    /// `mod wrap; pub use wrap::wrap;`.
+    pub(super) fn rust_value_member(&self, file: u32, base: &Target, name: &str) -> Option<Target> {
+        let found = self.rust_member(file, base, name)?;
+        let (Target::Module(_), Target::Module(module)) = (&found, base) else {
+            return Some(found);
+        };
+        let own: Ids = self
+            .module_symbol(*module, name, None)
+            .into_iter()
+            .filter(|&symbol| {
+                self.symbols[symbol as usize].kind != SymKind::Mod
+                    && !self.rust_associated_type(symbol)
+            })
+            .collect();
+        if !own.is_empty() {
+            return Some(Target::Symbols(own));
+        }
+        self.rust_reexport(*module, name)
+            .filter(|target| matches!(target, Target::Symbols(_)))
+            .or(Some(found))
+    }
+
     /// Member `name` of a target: a symbol of a module, or an associated item of a type.
     pub(super) fn rust_member(&self, file: u32, base: &Target, name: &str) -> Option<Target> {
         match base {
@@ -1094,7 +1388,11 @@ impl<'a> Index<'a> {
     }
 
     fn rust_reexport_in(&self, files: &[u32], name: &str) -> Option<Target> {
-        // An explicit item shadows every glob, whatever the order of the `use` lines.
+        // An explicit item shadows every glob, whatever the order of the `use` lines. Several of
+        // one kind differ by the build: `#[cfg(unix)] pub use unix::*;`.
+        let mut several = Ids::new();
+        // `#[cfg(feature = "std")] pub use std::io::Write;` beside one of the project.
+        let mut external = None;
         for globs in [false, true] {
             for &file in files {
                 let Some(facts) = self.facts(file) else {
@@ -1121,16 +1419,31 @@ impl<'a> Index<'a> {
                         self.rust_path(file, &segments)
                             .filter(|base| !glob || !matches!(base, Target::External(_)))
                             .and_then(|base| {
-                                self.rust_member(file, &base, if glob { name } else { imported })
+                                self.rust_value_member(
+                                    file,
+                                    &base,
+                                    if glob { name } else { imported },
+                                )
                             })
                     };
-                    if target.is_some() {
-                        return target;
+                    match target {
+                        Some(Target::Symbols(symbols)) => several.extend(symbols),
+                        Some(target @ Target::External(_)) => external = Some(target),
+                        Some(target) if several.is_empty() => return Some(target),
+                        _ => {}
                     }
                 }
             }
+            if external.is_some() {
+                return external;
+            }
+            if !several.is_empty() {
+                break;
+            }
         }
-        None
+        several.sort_unstable();
+        several.dedup();
+        (!several.is_empty()).then_some(Target::Symbols(several))
     }
 
     /// Element type of a `const` or `static` named `name`, from its declaration `: &[&dyn T] =`.
@@ -1204,7 +1517,7 @@ impl<'a> Index<'a> {
             return (!found.is_empty()).then_some(found);
         }
         let module = self.rust_path(file, &[path])?;
-        match self.rust_member(file, &module, name)? {
+        match self.rust_value_member(file, &module, name)? {
             Target::Symbols(symbols) => Some(symbols),
             _ => None,
         }

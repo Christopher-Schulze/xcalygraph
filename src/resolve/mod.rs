@@ -160,7 +160,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 341;
+pub const RESOLVE_VERSION: u32 = 342;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -246,6 +246,13 @@ struct Index<'a> {
     rust_impl_arguments: HashMap<u32, Vec<rust::ImplHeader>>,
     /// Types with an `impl` block for one argument: `impl Builder<Ready>`.
     rust_specialized: HashSet<(u32, Name)>,
+    /// The traits of the `impl` blocks of a Rust file with the type each is for, by line.
+    rust_impl_traits: HashMap<u32, Vec<rust::ImplTrait>>,
+    /// The same as pairs of trait and type for the whole root.
+    #[cfg(feature = "lang-rust")]
+    rust_implemented: HashSet<(Name, Name)>,
+    /// The Rust types whose fields have names: `struct Row { id: u32 }`.
+    rust_named_fields: HashSet<(u32, u32)>,
     /// Traits that a type of another crate or every type with a bound has: `impl Ext for File`,
     /// `impl<R: Read> Ext for R`.
     rust_extension_traits: HashSet<u32>,
@@ -762,13 +769,17 @@ impl<'a> Index<'a> {
         let mut rust_path_refs: HashMap<(u32, u32), u32> = HashMap::default();
         let mut rust_impl_arguments = HashMap::default();
         let mut rust_specialized = HashSet::default();
+        let mut rust_impl_traits = HashMap::default();
+        let mut rust_named_fields = HashSet::default();
+        #[cfg(feature = "lang-rust")]
+        let mut rust_implemented = HashSet::default();
         for (file, surface) in input.surfaces.iter().enumerate() {
             if input.files[file].file_type != Some(FileType::Rust) {
                 continue;
             }
-            if surface.is_none() {
+            let Some(surface) = surface else {
                 continue;
-            }
+            };
             let references = lock(&input.refs[file]);
             let headers = rust::impl_headers(&references);
             rust_specialized.extend(
@@ -777,6 +788,15 @@ impl<'a> Index<'a> {
                     .filter(|(.., argument)| argument.is_some())
                     .map(|(_, owner, _)| (file as u32, *owner)),
             );
+            let named = surface.fields.iter().filter(|field| {
+                let mut names = field.names.iter();
+                names.any(|name| !name.token().starts_with(|ch: char| ch.is_ascii_digit()))
+            });
+            rust_named_fields.extend(named.map(|field| (file as u32, field.owner)));
+            let traits = rust::impl_traits(&references);
+            #[cfg(feature = "lang-rust")]
+            rust_implemented.extend(traits.iter().map(|(_, name, owner)| (*name, *owner)));
+            rust_impl_traits.insert(file as u32, traits);
             rust_impl_arguments.insert(file as u32, headers);
             for (index, reference) in references.iter().enumerate() {
                 let Some(scope) = reference.scope else {
@@ -1125,6 +1145,10 @@ impl<'a> Index<'a> {
             rust_generic_parameters,
             rust_impl_arguments,
             rust_specialized,
+            rust_impl_traits,
+            rust_named_fields,
+            #[cfg(feature = "lang-rust")]
+            rust_implemented,
             rust_extension_traits: HashSet::default(),
             rust_generic_bounds,
             rust_path_refs,
@@ -2062,6 +2086,11 @@ impl<'a> Index<'a> {
         }
         found.sort_unstable();
         found.dedup();
+        if found.len() > 1
+            && self.file_type(self.symbols[type_symbol as usize].file) == Some(FileType::Rust)
+        {
+            self.rust_prefer_inherent(&mut found);
+        }
         found
     }
 
@@ -3536,7 +3565,7 @@ impl<'a> Index<'a> {
                     })
                 })
             })?;
-            return match self.rust_member(file, &base, name)? {
+            return match self.rust_value_member(file, &base, name)? {
                 Target::Symbols(symbols) => Some(symbols),
                 _ => None,
             };
@@ -3554,10 +3583,20 @@ impl<'a> Index<'a> {
                 .and_then(|imports| imports.names.get(qualifier).cloned())
                 .or_else(|| self.rust_path(file, &[qualifier]));
             if let Some(module @ Target::Module(_)) = module
-                && let Some(Target::Symbols(symbols)) = self.rust_member(file, &module, name)
+                && let Some(Target::Symbols(symbols)) = self.rust_value_member(file, &module, name)
             {
                 return Some(symbols);
             }
+        }
+        // `ast::visit(ast)`: a value never hides the module in front of `::`.
+        if rust
+            && let Some(module @ Target::Module(_)) =
+                imports.and_then(|imports| imports.names.get(qualifier))
+        {
+            return match self.rust_value_member(file, module, name)? {
+                Target::Symbols(symbols) => Some(symbols),
+                _ => None,
+            };
         }
         if let Some(imports) = imports
             && let Some(target) = imports.names.get(qualifier)
@@ -4072,6 +4111,8 @@ impl<'a> Index<'a> {
             } else if let Some(reference_index) = julia_builtin {
                 self.resolve_julia_base_call(file, imports, facts, reference_index, reference)
             } else {
+                #[cfg(feature = "lang-rust")]
+                GUESSED.set(false);
                 match reference.kind {
                     RefKind::Call | RefKind::Type => linked_chains
                         .as_ref()
@@ -4503,10 +4544,41 @@ impl<'a> Index<'a> {
             if let Some(flow) = &rust_flow
                 && reference.kind == RefKind::Call
                 && reference.qualifier.is_some()
+                && let Some(found) = flow.path_outcome(reference, &outcome)
+            {
+                outcome = found;
+            } else if let Some(flow) = &rust_flow
+                && reference.kind == RefKind::Call
+                && reference.qualifier.is_some()
+                && let Some(found) = flow.narrowed(reference, &outcome)
+            {
+                outcome = found;
+            } else if let Some(flow) = &rust_flow
+                && reference.kind == RefKind::Call
+                && reference.qualifier.is_some()
                 && (!matches!(outcome, Outcome::Targets(..)) || flow.is_newer(reference))
                 && let Some(found) = flow.outcome(reference)
             {
                 outcome = found;
+            }
+            if file_type == Some(FileType::Rust) && reference.kind == RefKind::Call {
+                if self.rust_of_pin(file, reference) {
+                    outcome = Outcome::External;
+                }
+                #[cfg(feature = "lang-rust")]
+                if let Some(flow) = &rust_flow
+                    && GUESSED.get()
+                    && let Outcome::Targets(targets, Confidence::Inferred) = &outcome
+                    && flow.refutes(reference, targets)
+                {
+                    outcome = Outcome::External;
+                }
+                if let Outcome::Targets(targets, _) = &mut outcome {
+                    targets.retain(|(target, _)| self.rust_takes(*target, reference.arity));
+                    if targets.is_empty() {
+                        outcome = Outcome::Unresolved;
+                    }
+                }
             }
             let handed = reference.qualifier.as_deref() == Some(facts::HANDED_PREFIX);
             if handed || !matches!(outcome, Outcome::Targets(..) | Outcome::Ambiguous) {
@@ -7622,7 +7694,11 @@ impl<'a> Index<'a> {
             {
                 return false;
             }
-            if let Some(bounds) = self.source_identity_of_symbol(symbol).and_then(|identity| {
+            // Rust writes no such bounds.
+            let bounded = (self.file_type(candidate.file) != Some(FileType::Rust))
+                .then(|| self.source_identity_of_symbol(symbol))
+                .flatten();
+            if let Some(bounds) = bounded.and_then(|identity| {
                 identity
                     .strip_prefix("html-local:")
                     .or_else(|| identity.strip_prefix("js-expression:"))
@@ -7785,6 +7861,19 @@ impl<'a> Index<'a> {
                 return pick_members(self, members, Confidence::Exact, reference.arity);
             }
         }
+        if !wants_macro
+            && self.file_type(file) == Some(FileType::Rust)
+            && let Some(found) = self.rust_used_inside(file, imports, reference)
+        {
+            let wanted: Ids = found.iter().copied().filter(|&s| kind_ok(s)).collect();
+            if self.rust_build_variants(&wanted) {
+                let each = wanted.iter().map(|&id| (id, Confidence::Inferred));
+                return Outcome::Targets(each.collect(), Confidence::Inferred);
+            }
+            if !wanted.is_empty() {
+                return pick(&wanted, Confidence::Exact);
+            }
+        }
         // 1. Lexical scope: definitions of the file visible from the reference.
         let closed = (!wants_macro && self.file_type(file) == Some(FileType::Rust))
             .then(|| self.rust_closed_module(file, reference.scope))
@@ -7794,6 +7883,8 @@ impl<'a> Index<'a> {
             let chain: smallvec::SmallVec<[u32; 8]> = scope_chain(facts, reference.scope).collect();
             let mut best: Option<(usize, u32)> = None;
             let mut found: Vec<(usize, u32)> = Vec::new();
+            let rust_call =
+                reference.kind == RefKind::Call && self.file_type(file) == Some(FileType::Rust);
             let typescript = self.file_type(file) == Some(FileType::TypeScript);
             let in_ambient = typescript
                 && chain
@@ -7844,6 +7935,14 @@ impl<'a> Index<'a> {
                         None => continue,
                     },
                 };
+                // `drop(row)` is no `fn drop(&mut self)` of an `impl` around it.
+                if rust_call
+                    && (!symbol.owner.is_empty()
+                        || self.rust_has_no_constructor(id)
+                        || self.rust_associated_type(id))
+                {
+                    continue;
+                }
                 let canonical = self.canonical_interface(id);
                 found.push((depth, canonical));
                 if best.is_none_or(|(best_depth, _)| depth > best_depth) {
@@ -7948,7 +8047,8 @@ impl<'a> Index<'a> {
         }
         if !wants_macro
             && !imports.rust_variants.is_empty()
-            && !imports.names.contains_key(name)
+            && (!imports.names.contains_key(name)
+                || self.rust_opened_inside(file, imports, reference))
             && let Some(variant) = self.rust_glob_variant(file, imports, name, reference.line)
         {
             return exact(variant);
@@ -7971,10 +8071,26 @@ impl<'a> Index<'a> {
                         .filter(|&s| kind_ok(s) || exported(s))
                         .collect();
                     self.retain_values(js_like, wants_type, &mut wanted);
-                    if self.overload_set(&wanted) {
+                    if self.rust_build_variants(&wanted) {
+                        let each = wanted.iter().map(|&id| (id, Confidence::Inferred));
+                        Outcome::Targets(each.collect(), Confidence::Inferred)
+                    } else if self.overload_set(&wanted) {
                         pick_members(self, wanted, Confidence::Exact, reference.arity)
                     } else {
                         pick(&wanted, Confidence::Exact)
+                    }
+                }
+                // `use crate::wrap;` brings the function `wrap` beside the module of that name.
+                Target::Module(_)
+                    if !wants_type
+                        && !wants_macro
+                        && self.file_type(file) == Some(FileType::Rust) =>
+                {
+                    let found = self.rust_function_beside(file, name).unwrap_or_default();
+                    let wanted: Ids = found.into_iter().filter(|&s| kind_ok(s)).collect();
+                    match wanted.is_empty() {
+                        true => Outcome::External,
+                        false => pick(&wanted, Confidence::Exact),
                     }
                 }
                 Target::Module(_) | Target::External(_) => Outcome::External,
@@ -8367,7 +8483,7 @@ impl<'a> Index<'a> {
             );
         }
         if rust
-            && qualifier == "(**self)"
+            && matches!(qualifier, "(**self)" | "self.as_ref()")
             && let Some(found) = self.rust_wrapped_self(file, imports, reference.scope, name)
         {
             return pick(&found, Confidence::Exact);
@@ -8559,6 +8675,10 @@ impl<'a> Index<'a> {
         {
             self.retain_named(file, reference.kind, &mut found);
             self.retain_own_class(file, &path, &mut found);
+            if rust && self.rust_build_variants(&found) {
+                let each = found.iter().map(|&id| (id, Confidence::Inferred)).collect();
+                return Outcome::Targets(each, Confidence::Inferred);
+            }
             let found = match found.len() {
                 2.. if rust => self
                     .rust_impl_by_argument(qualifier, &found)
@@ -8978,6 +9098,10 @@ impl<'a> Index<'a> {
                             if virtual_member {
                                 self.cpp_retain_overrides(&direct, &mut members);
                             }
+                            // A method of the type itself is none of its trait.
+                            if self.file_type(file) == Some(FileType::Rust) {
+                                members.retain(|member| self.rust_trait_of(*member).is_some());
+                            }
                             // `run(row)` of an interface is no `run(row, 1)` of a class.
                             if matches!(
                                 self.file_type(file),
@@ -8991,6 +9115,17 @@ impl<'a> Index<'a> {
                                 dispatched += 1;
                             }
                             fan_out.extend(members);
+                        }
+                        // `impl Shape for u8`: no class of the project stands for that one.
+                        if self.file_type(file) == Some(FileType::Rust) {
+                            let more = self
+                                .rust_implementing(type_symbol, name)
+                                .filter(|&method| caller_is_test || !self.is_test(method));
+                            for method in more {
+                                if !fan_out.contains(&method) {
+                                    fan_out.push(method);
+                                }
+                            }
                         }
                         // Methods of interface-annotated object literals (`const h: Handler`).
                         if let Some(methods) = self.literal_implementations.get(&type_symbol) {
@@ -9171,6 +9306,8 @@ impl<'a> Index<'a> {
                         || symbol.parent != NONE && self.ruby_loads(file, symbol.file))
                         && self.ruby_takes(s, reference.arity))
         });
+        #[cfg(feature = "lang-rust")]
+        GUESSED.set(true);
         // A parameter of a script has no type: `res.download()` is the one method of that name
         // which the imports of the file lead to, over as many modules as it takes.
         if matches!(found, Outcome::Unresolved)
@@ -9317,7 +9454,13 @@ impl<'a> Index<'a> {
         let accepting: Ids = candidates
             .iter()
             .copied()
-            .filter(|&candidate| arity != facts::NO_ARITY && self.takes_count(candidate, arity))
+            .filter(|&candidate| {
+                arity != facts::NO_ARITY
+                    && match language {
+                        Some(FileType::Rust) => self.rust_takes(candidate, arity),
+                        _ => self.takes_count(candidate, arity),
+                    }
+            })
             .collect();
         // `with()` means the method without parameters, whatever `with(Row...)` would take.
         if arity == 0 && accepting.len() > 1 && jvm::is_class_based(language) {
@@ -11665,6 +11808,9 @@ thread_local! {
 
 thread_local! {
     static RESOLVING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a method was taken for its name alone since the last reset (`refutes`).
+    #[cfg(feature = "lang-rust")]
+    static GUESSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Answers are kept only while the finished index resolves one file.
@@ -12184,6 +12330,15 @@ fn pick_members(index: &Index, found: Ids, confidence: Confidence, arity: u8) ->
     found.dedup();
     if let Some(preferred) = prefer_definitions(index, &found) {
         found = preferred;
+    }
+    // Rust leaves no argument out: `fmt(&mut self)` of a type is not `fmt(&self, f)` of `Display`.
+    if found.len() > 1
+        && index.file_type(index.symbols[found[0] as usize].file) == Some(FileType::Rust)
+    {
+        let taking = |&target: &u32| index.rust_takes(target, arity);
+        if found.iter().any(taking) {
+            found.retain(|target| taking(target));
+        }
     }
     // .NET partial types: the parts of one type collapse to its first part.
     if found.len() > 1 {

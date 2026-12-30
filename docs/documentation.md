@@ -626,6 +626,15 @@ An update resolves other files again when a fact changes that they can read: dec
 
 Rust receivers that the receiver chains leave open are read as expressions with the arguments of their types (`src/resolve/rust_flow.rs`, texts in `src/resolve/rust_text.rs`): own generic types (`stack.pop()` of a `Stack<Row>`), what closures and function values give, `Rc::new(row)`, tuples, lists and what is pushed into them, `Event::Row { row, .. }`, `Err(e)`, `Deref`, operators of the project, turbofish, blocks and branches as values. `src/extract/rust_values.rs` keeps the text of the value behind each such name with the place where the name holds; a value over 400 characters keeps what its blocks give, a longer one is unknown. A name of a type in front of `::` is no value, and of several methods of one name only the one for the type arguments counts.
 
+A Rust call through a path reaches the `impl` that its first argument or its type tells: `Shape::area(&row)`, `<Row as Shape>::area(row)`, `u16::from(port)` among several `impl From<..>`, `R::rows(self)` with `R: Shape`, `Default::default()` by the field, the declared type or the result it stands for. Which method of a name counts:
+
+- One of the type itself comes before one that a trait gives, if both take as many arguments. A function that cannot take the number of arguments is never a target; Rust leaves none out.
+- `impl Call<Head>` and `impl Call<Body>` have methods of their own; the type argument of the receiver chooses, also when a macro makes `Head` and no symbol exists. A receiver with an open argument keeps all of them, inferred.
+- A method of a trait reaches the declaration and its implementations, those for types of the language included (`impl Shape for u8`); a method of the same name in an `impl` without a trait is none of them.
+- Functions of one name that differ by the build (`#[cfg(unix)] pub use unix::*;`) are all targets, inferred. A re-export of another crate beside one of the project proves nothing.
+- A module and a function can share a name (`use crate::wrap; wrap(1)`, `ast::visit(ast)`): in front of `::` stands the module, a call means the function. A struct with named fields is never called.
+- A receiver that is known to be of the language or its library (`text.len().max(1)`) never reaches a method of a type of the project by its name alone.
+
 Java, C#, Dart and Kotlin follow type arguments (`src/resolve/flow.rs`, for Dart also `src/resolve/dart_flow.rs`, for Kotlin `src/resolve/kotlin_flow.rs`): the elements of lists, arrays, maps, tuples and streams, the results of generic methods whose type parameters the receiver, an argument (`make(Row.class)`), a written `<Row>` or the result of a lambda tells, the parameters of lambdas by the function type that the callee takes, and the types that a class states above itself (`class Rows extends Base<Row>`). `src/extract/written_types.rs` keeps the types of fields and local names with their arguments. Tables name what collections, `Optional`, streams, LINQ, tasks and the hosting packages of .NET give and take. Calls are read in the order of the source, so that a chain goes on from the method that was found. In Dart this covers futures with and without `await`, function types (`void Function(Row)`), aliases of them, closures under a named argument (`onTap: (row) { .. }`), getters, methods that an extension adds and constants outside of a class. Such a receiver is inferred; an unknown argument ends the way without an answer.
 
 Values of Java, C# and Kotlin that are no path are read as expressions (`src/resolve/flow_expression.rs`): `wide ? row : other`, `??`, `?:`, casts, `new Row[] { .. }`, `new Two<>(row, page)`, tuples with the names of their parts, `if`, `when`, `switch` and `try` as values, `(from row in rows select row.Page)`, `row + other` of Kotlin. Branches give what they agree on, or the type above the others, and nothing where they differ. Patterns give their parts (`value is Frame { Sheet: var sheet }`, `Line(var row, _)`, `var (sheet, cell) = frame`), type parameters their bound (`where T : Row`), and `maker()` what the function in a field gives.
@@ -1090,7 +1099,7 @@ The retained timing artifacts and exact source identities are required when comp
 
 ### Relation accuracy
 
-Measured 2026-12-30 with extraction 403 and resolution 341. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
+Measured 2026-12-30 with extraction 404 and resolution 342. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
 
 Recall counts distinct reference pairs found. Exact and inferred count right/wrong claims, including compiler-confirmed targets whose caller remains unproven in the compiler index comparison. Unjudged counts explicit unknown verdicts outside precision. Files counts extracted files of all roles across the project. Oracle scope differs by language. SQL lacks a pinned run. Bash, Groovy, Kotlin and Scala lack comparable totals.
 
@@ -1148,7 +1157,7 @@ Recall counts distinct reference pairs found. Exact and inferred count right/wro
 | robot | webdemo † | 21/21 | 21/0 | 0/0 | 0 | 19 |
 | ruby | grape † | 2323/2568 | 1274/0 | 1456/13 | 1034 | 472 |
 | ruby | rack | 836/955 | 734/0 | 330/4 | 215 | 177 |
-| rust | ripgrep | 3309/3332 | 7479/0 | 2392/2 | 463 | 204 |
+| rust | ripgrep | 3320/3332 | 7484/0 | 2406/2 | 534 | 204 |
 | solidity | solidity-erc721 † | 149/149 | 237/0 | 0/0 | 18 | 76 |
 | solidity | solmate | 92/92 | 149/0 | 0/0 | 1644 | 67 |
 | swift | SwiftFormat † | 3419/3444 | 2392/0 | 3012/29 | 13792 | 702 |

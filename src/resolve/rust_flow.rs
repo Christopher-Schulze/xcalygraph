@@ -13,6 +13,7 @@ use crate::domain::facts::{
     self, Binding, Ref, RefKind, RustValueKind, SourceIdentityKind, SymKind,
 };
 use crate::domain::graph::Confidence;
+use crate::domain::role::Role;
 use crate::domain::type_text::list;
 use std::cell::{Cell, OnceCell, RefCell};
 
@@ -85,6 +86,12 @@ pub(super) struct RustFlow<'x, 'a> {
     references: &'x [Ref],
     lines: Vec<Line<'a>>,
     names: HashMap<&'a str, Vec<u32>>,
+    /// The first arguments of calls through a path, by the place of the name.
+    given: HashMap<u32, u32>,
+    /// The type of the first parameter of a method, for the choice between many `impl From<..>`.
+    taken: RefCell<HashMap<u32, Option<String>>>,
+    /// The function around the call that is asked for.
+    around: Cell<Option<u32>>,
     /// The calls of the file by their place.
     calls: OnceCell<HashMap<u32, u32>>,
     values: RefCell<HashMap<(u32, &'a str), Option<String>>>,
@@ -99,7 +106,48 @@ pub(super) struct RustFlow<'x, 'a> {
 }
 
 fn known(value: String) -> Option<String> {
-    (value != "_" && !value.is_empty()).then_some(value)
+    (value != "_" && !value.is_empty() && !value.starts_with(UNDECLARED)).then_some(value)
+}
+
+/// Before the name of a type argument that nothing declares, as a macro makes it:
+/// `Call<~Prepare>`. Only the choice between `impl` blocks reads it, all else is unknown.
+const UNDECLARED: char = '~';
+
+const PRIMITIVES: [&str; 17] = [
+    "bool", "char", "f32", "f64", "i8", "i16", "i32", "i64", "i128", "isize", "str", "u8", "u16",
+    "u32", "u64", "u128", "usize",
+];
+
+/// The name that the `impl` blocks of a type of the language or another crate have for it.
+fn foreign(value: &str) -> Option<&str> {
+    let name = split(value).0;
+    (!name.is_empty() && name != "_" && !name.starts_with(['#', '$', '(', '[', UNDECLARED]))
+        .then_some(name)
+}
+
+/// Whether an argument can be handed to a parameter; `_` says nothing.
+fn fits(parameter: &str, argument: &str) -> bool {
+    let open = |value: &str| value == "_" || value.starts_with(UNDECLARED);
+    if parameter == argument || open(parameter) || open(argument) {
+        return true;
+    }
+    // A number without a type is what is asked for.
+    if argument == "i32" && rust_text::INTEGERS.contains(&parameter) {
+        return true;
+    }
+    let inner = |text: &'_ str| -> Option<String> {
+        Some(text.strip_prefix('[')?.strip_suffix(']')?.to_owned())
+    };
+    if let (Some(one), Some(other)) = (inner(parameter), inner(argument)) {
+        return fits(&one, &other);
+    }
+    let ((head, parts), (other, given)) = (split(parameter), split(argument));
+    head == other
+        && !head.starts_with(['[', '('])
+        && parts
+            .iter()
+            .zip(&given)
+            .all(|(one, other)| fits(one, other))
 }
 
 fn class_of(value: &str) -> Option<u32> {
@@ -235,6 +283,7 @@ impl<'x, 'a> RustFlow<'x, 'a> {
             .and_then(|facts| facts.source_identity(SourceIdentityKind::WrittenLocals, 0));
         let mut lines = Vec::new();
         let mut names: HashMap<&'a str, Vec<u32>> = HashMap::default();
+        let mut given: HashMap<u32, u32> = HashMap::default();
         for text in text.unwrap_or_default().lines() {
             let mut parts = text.splitn(7, '\t');
             let mut number = || parts.next()?.parse::<u32>().ok();
@@ -251,6 +300,9 @@ impl<'x, 'a> RustFlow<'x, 'a> {
                 continue;
             };
             let index = lines.len() as u32;
+            if kind == RustValueKind::Given {
+                given.insert(at, index);
+            }
             for name in rust_text::names(pattern) {
                 let of = names.entry(name).or_default();
                 if of.last() != Some(&index) {
@@ -274,6 +326,9 @@ impl<'x, 'a> RustFlow<'x, 'a> {
             references,
             lines,
             names,
+            given,
+            taken: RefCell::default(),
+            around: Cell::new(None),
             calls: OnceCell::new(),
             values: RefCell::default(),
             called: RefCell::default(),
@@ -285,6 +340,27 @@ impl<'x, 'a> RustFlow<'x, 'a> {
         }
     }
 
+    /// Which of several methods of one type runs, `write` of `Call<Head>` or of `Call<Body>`.
+    pub(super) fn narrowed(&self, reference: &Ref, before: &Outcome) -> Option<Outcome> {
+        let Outcome::Targets(known, confidence) = before else {
+            return None;
+        };
+        if known.len() < 2 {
+            return None;
+        }
+        let found = self.outcome(reference)?;
+        let Outcome::Targets(targets, _) = &found else {
+            return None;
+        };
+        let part: super::Targets = known
+            .iter()
+            .filter(|(known, _)| targets.iter().any(|(target, _)| target == known))
+            .copied()
+            .collect();
+        (!part.is_empty() && part.len() == targets.len() && part.len() < known.len())
+            .then_some(Outcome::Targets(part, *confidence))
+    }
+
     /// The method that a call on a value runs, when the type of the value tells it.
     pub(super) fn outcome(&self, reference: &Ref) -> Option<Outcome> {
         let name = reference.name.as_str();
@@ -292,6 +368,7 @@ impl<'x, 'a> RustFlow<'x, 'a> {
         self.index.by_name.get(name)?.iter().find(callable)?;
         self.steps.set(0);
         self.limited.set(false);
+        self.around.set(reference.scope);
         let qualifier = reference.qualifier.as_deref()?;
         if rust_text::is_path(qualifier) {
             // `Row::from(1)` and `mem::take(row)` name a type and a module, no value.
@@ -304,31 +381,383 @@ impl<'x, 'a> RustFlow<'x, 'a> {
                 return None;
             }
         }
+        if qualifier == "self"
+            && let Some(found) = self.unnamed(reference)
+        {
+            return Some(found);
+        }
         let value = self.receiver(reference)?;
         self.behind(value)
             .into_iter()
             .find_map(|value| match class_of(&value) {
                 Some(class) => self.found(&value, class, name),
-                None => self.implemented(&value, name),
+                None => self
+                    .implemented(&value, name)
+                    .or_else(|| self.added(&value, name, reference)),
             })
+    }
+
+    /// `self.take(1)` in `impl Source for [u8]`: the methods of such a block have no owner, its own
+    /// are the nearest of that name.
+    fn unnamed(&self, reference: &Ref) -> Option<Outcome> {
+        let symbols = &self.index.symbols;
+        let around = reference.scope? + self.index.base[self.file as usize];
+        let of_block = |method: u32| {
+            let record = &symbols[method as usize];
+            record.file == self.file
+                && record.kind == SymKind::Method
+                && record.parent == symbols[around as usize].parent
+                && self.index.rust_owner(method) == Some("")
+        };
+        if !of_block(around) {
+            return None;
+        }
+        let line = symbols[around as usize].line;
+        let known = self
+            .index
+            .by_name
+            .get(reference.name.as_str())?
+            .iter()
+            .copied();
+        let nearest = known
+            .filter(|&method| of_block(method))
+            .min_by_key(|&method| symbols[method as usize].line.abs_diff(line));
+        nearest.map(|method| super::pick(&[method], Confidence::Inferred))
+    }
+
+    /// The `impl` that a call through a path runs, when its first argument or the type in front
+    /// tells more than the names: `Shape::area(&row)`, `<Row as Shape>::area(row)`,
+    /// `u16::from(port)`, `R::rows(self)` with `R: Shape`.
+    pub(super) fn path_outcome(&self, reference: &Ref, before: &Outcome) -> Option<Outcome> {
+        let qualifier = reference.qualifier.as_deref()?;
+        let cast = qualifier
+            .strip_prefix('<')
+            .and_then(|rest| rest.strip_suffix('>'))
+            .and_then(rust_text::cast);
+        if cast.is_none() && !rust_text::is_path(qualifier) {
+            return None;
+        }
+        let name = reference.name.as_str();
+        let callable = |&&symbol: &&u32| self.index.symbols[symbol as usize].kind.is_callable();
+        self.index.by_name.get(name)?.iter().find(callable)?;
+        let line = self.given.get(&reference.byte).copied();
+        let line = line.map(|line| self.lines[line as usize]);
+        self.steps.set(0);
+        self.limited.set(false);
+        self.around.set(reference.scope);
+        let site = Site {
+            scope: reference.scope,
+            line: reference.line,
+            byte: reference.byte,
+            names: None,
+        };
+        let last = |path: &'_ str| -> String { crate::extract::engine::type_name(path) };
+        if let Some((written, bound)) = cast {
+            let value = self.plain(written, self.here(site), 0);
+            let found = self.of_trait(&value, &last(bound), name, Confidence::Exact);
+            // `<T as Shape>::area(..)`: what `T` is stays open.
+            return found.or_else(|| {
+                let traits = self.index.resolve_type(
+                    self.file,
+                    Some(self.imports),
+                    site.scope,
+                    &last(bound),
+                );
+                self.index.rust_dispatched(&traits?.0, name, false)
+            });
+        }
+        let head = qualifier.rsplit("::").next()?;
+        if !head.starts_with(|ch: char| ch.is_alphabetic()) {
+            return None;
+        }
+        let base = self.index.base[self.file as usize];
+        let test = self.index.input.files[self.file as usize].role == Role::Test
+            || site
+                .scope
+                .is_some_and(|scope| self.index.is_test(base + scope));
+        if head == qualifier
+            && let Some(traits) = self.index.rust_owner_bound(self.file, site.scope, head)
+        {
+            return self.index.rust_dispatched(&traits, name, test);
+        }
+        // `I::Bound::least()` with `I: Interval`: the trait that bounds the associated type.
+        if let Some((value, _)) = qualifier.rsplit_once("::")
+            && (value == "Self"
+                || self
+                    .index
+                    .rust_owner_bound(self.file, site.scope, value)
+                    .is_some())
+            && let Some(class) = class_of(&self.plain(qualifier, self.here(site), 0))
+        {
+            return match self.index.symbols[class as usize].kind {
+                SymKind::Trait => self.index.rust_dispatched(&[class], name, test),
+                _ => self.index.chain_targets(&[class], name),
+            };
+        }
+        let line = line?;
+        if qualifier == "Default" && name == "default" {
+            let wanted = self.wanted(line, site)?;
+            return self.of_trait(&wanted, "Default", name, Confidence::Inferred);
+        }
+        let own = matches!(
+            line.value,
+            "self" | "&self" | "*self" | "&mut self" | "&*self"
+        );
+        let argument = self.expression(&mut Text::new(line.value), site, true)?;
+        let targets = match before {
+            Outcome::Targets(targets, _) => targets.as_slice(),
+            _ => &[],
+        };
+        let symbols = &self.index.symbols;
+        // `Shape::area(..)`: a trait of the project or of another crate stands in front.
+        let of_trait = |target: u32| {
+            let parent = symbols[target as usize].parent;
+            parent != NONE && symbols[parent as usize].kind == SymKind::Trait
+        };
+        let project = targets.iter().any(|&(target, _)| {
+            (target as usize) < symbols.len()
+                && (of_trait(target) || self.index.rust_trait_of(target) == Some(head))
+        });
+        if project || targets.is_empty() {
+            let confidence = match own {
+                true => Confidence::Exact,
+                false => Confidence::Inferred,
+            };
+            let found = self
+                .behind(argument.clone())
+                .into_iter()
+                .find_map(|value| self.of_trait(&value, head, name, confidence));
+            if found.is_some() {
+                return found;
+            }
+        }
+        if argument == "_" {
+            return None;
+        }
+        // `Row::from(port)`: several `impl From<..>` of one type.
+        let several: Ids = match targets.len() {
+            0 => self.methods_of(head, name).collect(),
+            // The others can come out of a macro.
+            1 if !matches!(name, "from" | "try_from") => return None,
+            _ => targets.iter().map(|&(target, _)| target).collect(),
+        };
+        let fitting: Ids = several
+            .iter()
+            .copied()
+            .filter(|&method| {
+                method < symbols.len() as u32
+                    && self
+                        .first_taken(method)
+                        .is_some_and(|taken| fits(&taken, &argument))
+            })
+            .collect();
+        if fitting.is_empty() {
+            return (targets.len() == 1).then_some(Outcome::Unresolved);
+        }
+        let confidence = match (fitting.len(), before) {
+            (1, Outcome::Targets(targets, known)) if targets.len() == 1 => *known,
+            _ => Confidence::Inferred,
+        };
+        let found = fitting.iter().map(|&id| (id, confidence)).collect();
+        Some(Outcome::Targets(found, confidence))
+    }
+
+    fn first_taken(&self, method: u32) -> Option<String> {
+        if let Some(known) = self.taken.borrow().get(&method) {
+            return known.clone();
+        }
+        let parameters = rust_text::parameters(self.index.header(method));
+        let taken = parameters
+            .first()
+            .map(|(_, written)| self.plain(written, self.written_in(method, None, &[]), 0));
+        self.taken.borrow_mut().insert(method, taken.clone());
+        taken
+    }
+
+    /// What `Default::default()` has to give: `let row: Row =`, `Row { page: .. }`, the result.
+    fn wanted(&self, line: Line<'_>, site: Site<'_>) -> Option<String> {
+        if line.pattern == "default" {
+            let scope = site.scope? + self.index.base[self.file as usize];
+            let result = *self.index.returns.get(&scope)?;
+            return known(self.plain(result, self.here(site), 0));
+        }
+        if line.value.is_empty() {
+            return known(self.plain(line.pattern, self.here(site), 0));
+        }
+        let owner = known(self.plain(line.value, self.here(site), 0))?;
+        self.field(&owner, line.pattern)
+    }
+
+    /// Whether the receiver is of the language or its library, so that a method of a type of the
+    /// project, found by its name, is not meant: `text.len().max(1)`.
+    pub(super) fn refutes(&self, reference: &Ref, targets: &[(u32, Confidence)]) -> bool {
+        let Some(qualifier) = reference.qualifier.as_deref() else {
+            return false;
+        };
+        let is_name = rust_text::is_path(qualifier);
+        if is_name && (qualifier.contains("::") || !self.is_local(qualifier, reference)) {
+            return false;
+        }
+        let of_project = |&(target, _): &(u32, Confidence)| {
+            let owner = self.index.rust_owner(target).unwrap_or_default();
+            let kinds = |wanted: fn(SymKind) -> bool| {
+                let named = self.index.by_name.get(owner).into_iter().flatten();
+                named
+                    .copied()
+                    .any(|id| wanted(self.index.symbols[id as usize].kind))
+            };
+            // A trait can be implemented for any type.
+            (target as usize) < self.index.symbols.len()
+                && kinds(SymKind::is_type)
+                && !kinds(|kind| kind == SymKind::Trait)
+        };
+        if !targets.iter().all(of_project) {
+            return false;
+        }
+        self.steps.set(0);
+        self.limited.set(false);
+        self.around.set(reference.scope);
+        let Some(value) = self.receiver(reference) else {
+            return false;
+        };
+        let head = split(&value).0;
+        value.starts_with(['[', '('])
+            || PRIMITIVES.contains(&head)
+            || matches!(
+                head,
+                "String"
+                    | "Option"
+                    | "Result"
+                    | "Iterator"
+                    | "HashMap"
+                    | "BTreeMap"
+                    | "HashSet"
+                    | "BTreeSet"
+            )
+    }
+
+    /// The callables `name` in the `impl` blocks of a type that the project does not declare.
+    fn methods_of<'s>(&'s self, owner: &'s str, name: &str) -> impl Iterator<Item = u32> + 's {
+        let known = self.index.by_name.get(name).into_iter().flatten().copied();
+        // A type of the project that has the name is another one.
+        let taken = self.index.by_name.get(owner).is_some_and(|named| {
+            named
+                .iter()
+                .any(|&id| self.index.symbols[id as usize].kind.is_type())
+        });
+        known.filter(move |&method| {
+            self.index.symbols[method as usize].kind.is_callable()
+                && self.index.rust_owner(method).is_some_and(|known| {
+                    match known.rsplit_once("::") {
+                        Some((_, last)) => last == owner,
+                        None => known == owner && !taken,
+                    }
+                })
+        })
+    }
+
+    /// The method `name` of `impl TRAIT for` the type of a value.
+    fn of_trait(
+        &self,
+        value: &str,
+        name_of_trait: &str,
+        name: &str,
+        confidence: Confidence,
+    ) -> Option<Outcome> {
+        let of_trait = |method: &u32| self.index.rust_trait_of(*method) == Some(name_of_trait);
+        let found: Ids = match class_of(value) {
+            Some(class) => {
+                let all = self.index.members_direct(class, name);
+                all.into_iter().filter(of_trait).collect()
+            }
+            None => self
+                .methods_of(foreign(value)?, name)
+                .filter(of_trait)
+                .collect(),
+        };
+        match found.as_slice() {
+            [] => None,
+            [_] => Some(super::pick(&found, confidence)),
+            // `impl Shape for str` and `impl Shape for &str`.
+            several => Some(Outcome::Targets(
+                several
+                    .iter()
+                    .map(|&id| (id, Confidence::Inferred))
+                    .collect(),
+                Confidence::Inferred,
+            )),
+        }
+    }
+
+    /// The method that a trait of the project adds to a type of the language or another crate:
+    /// `self.size()` in `impl Size for [u8]`, `text.width()` of a `str`. A default method counts
+    /// where the trait is implemented for the type.
+    fn added(&self, value: &str, name: &str, reference: &Ref) -> Option<Outcome> {
+        // `text[1..]`: which `impl Index` runs depends on what stands in the brackets.
+        if matches!(name, "index" | "index_mut") {
+            return None;
+        }
+        let owner = foreign(value)?;
+        let mut found: Ids = self.methods_of(owner, name).collect();
+        if found.len() > 1 {
+            // Two traits, or `&[u8]` and `[u8]`: the `impl` around the call has the nearest.
+            let around = reference.scope? + self.index.base[self.file as usize];
+            let near = self.index.rust_trait_of(around);
+            found.retain(|&mut method| {
+                self.index.rust_trait_of(method) == near
+                    && self.index.symbols[method as usize].file == self.file
+            });
+            let line = self.index.symbols[around as usize].line;
+            if let Some(&nearest) = found
+                .iter()
+                .min_by_key(|&&method| self.index.symbols[method as usize].line.abs_diff(line))
+            {
+                found = smallvec::smallvec![nearest];
+            }
+        }
+        if found.is_empty() {
+            let declared = self.index.by_name.get(name)?.iter().copied();
+            found = declared
+                .filter(|&method| {
+                    let parent = self.index.symbols[method as usize].parent;
+                    parent != NONE
+                        && self.index.symbols[parent as usize].kind == SymKind::Trait
+                        && self.index.rust_implements(
+                            self.index.symbols[parent as usize].name.as_str(),
+                            owner,
+                        )
+                })
+                .collect();
+        }
+        match found.as_slice() {
+            [_] => Some(super::pick(&found, Confidence::Inferred)),
+            _ => None,
+        }
     }
 
     /// The method of a class. Of several, as `AsRef<Row>` and `AsRef<Page>` of one type have, the
     /// one for the type arguments of the value, or all that differ by the build alone.
     fn found(&self, value: &str, class: u32, name: &str) -> Option<Outcome> {
+        if self.index.symbols[class as usize].kind == SymKind::Trait {
+            let around = self.around.get();
+            let base = self.index.base[self.file as usize];
+            let test = self.index.input.files[self.file as usize].role == Role::Test
+                || around.is_some_and(|scope| self.index.is_test(base + scope));
+            return self.index.rust_dispatched(&[class], name, test);
+        }
         let methods = self.index.members(class, name);
         if methods.len() > 1 {
+            // `impl Call<Head>` and `impl Call<Body>` can have methods with equal headers.
+            let chosen = self.applied(value, &methods);
+            if let Some(method) = chosen {
+                return Some(super::pick(&[method], Confidence::Inferred));
+            }
             let header = |method: &u32| self.index.header(*method);
             let same = methods
                 .iter()
                 .all(|other| header(other) == header(&methods[0]));
             if !same {
-                let argument = class_of(split(value).1.first()?)?;
-                let argument = self.index.symbols[argument as usize].name;
-                let method = self
-                    .index
-                    .rust_applied_member(&methods, argument.as_str())?;
-                return Some(super::pick(&[method], Confidence::Inferred));
+                return None;
             }
         }
         self.index.chain_targets(&[class], name)
@@ -613,7 +1042,7 @@ impl<'x, 'a> RustFlow<'x, 'a> {
             } else if text.starts("[") {
                 let index = text.group();
                 value = value.and_then(|value| {
-                    if index.contains("..") {
+                    if rust_text::is_range(index) {
                         Some(value)
                     } else {
                         self.indexed(&value, site)
@@ -753,7 +1182,7 @@ impl<'x, 'a> RustFlow<'x, 'a> {
         };
         let types: Ids = smallvec::smallvec![class];
         let Some((declared, file, scope)) = self.index.rust_agreed_type(&types, name) else {
-            return "_".to_owned();
+            return self.bound_of_associated(class, name);
         };
         let Some(_deeper) = self.enter() else {
             return "_".to_owned();
@@ -766,6 +1195,45 @@ impl<'x, 'a> RustFlow<'x, 'a> {
             variables: &variables,
         };
         self.plain(declared, place, 0)
+    }
+
+    /// The trait of `type Item: Shape;`, or of `where T::Item: Shape` of the function around.
+    fn bound_of_associated(&self, class: u32, name: &str) -> String {
+        let unknown = || "_".to_owned();
+        if self.index.symbols[class as usize].kind != SymKind::Trait {
+            return unknown();
+        }
+        let Some(_deeper) = self.enter() else {
+            return unknown();
+        };
+        let mut scope = self.around.get();
+        while let Some(local) = scope {
+            let symbol = self.index.base[self.file as usize] + local;
+            if let Some(bound) = rust_text::associated_bound(self.index.header(symbol), name) {
+                let place = self.written_in(symbol, None, &[]);
+                return self.plain(bound, place, 0);
+            }
+            let facts = self.index.facts(self.file);
+            scope = facts.and_then(|facts| facts.symbols.get(local as usize)?.parent);
+        }
+        let stated = self
+            .index
+            .by_name
+            .get(name)
+            .into_iter()
+            .flatten()
+            .find(|&&alias| {
+                let record = &self.index.symbols[alias as usize];
+                record.kind == SymKind::Alias && record.parent == class
+            });
+        let Some(&stated) = stated else {
+            return unknown();
+        };
+        let signature = self.index.symbols[stated as usize].signature.as_str();
+        match signature.trim_end_matches([';', ' ']).split_once(':') {
+            Some((_, bound)) => self.plain(bound.trim(), self.written_in(class, None, &[]), 0),
+            None => unknown(),
+        }
     }
 
     /// What the type parameters of the type of a value stand for, under the names that `method`
@@ -892,6 +1360,17 @@ impl<'x, 'a> RustFlow<'x, 'a> {
         None
     }
 
+    /// The one of several methods that stands in the `impl` for the first argument of a type.
+    fn applied(&self, value: &str, methods: &[u32]) -> Option<u32> {
+        let (_, arguments) = split(value);
+        let one = arguments.first()?;
+        let argument = match class_of(one) {
+            Some(class) => self.index.symbols[class as usize].name.as_str(),
+            None => one.strip_prefix(UNDECLARED)?,
+        };
+        self.index.rust_applied_member(methods, argument)
+    }
+
     /// The method `name` of the type of a value.
     fn method_named(&self, value: &str, name: &str) -> Option<u32> {
         let class = class_of(value)?;
@@ -901,11 +1380,7 @@ impl<'x, 'a> RustFlow<'x, 'a> {
             [] => None,
             &[method] => Some(method),
             several => {
-                let argument = split(value).1.first().and_then(|one| class_of(one));
-                let chosen = argument.and_then(|class| {
-                    let name = self.index.symbols[class as usize].name;
-                    self.index.rust_applied_member(several, name.as_str())
-                });
+                let chosen = self.applied(value, several);
                 let result = |method: &u32| self.index.returns.get(method);
                 let same = several
                     .iter()
@@ -939,6 +1414,12 @@ impl<'x, 'a> RustFlow<'x, 'a> {
         site: Site<'_>,
     ) -> Option<String> {
         let result = *self.index.returns.get(&target)?;
+        // `Call::new()` runs a function of `impl Call<Head>`.
+        let stated = this
+            .filter(|this| split(this).1.first() == Some(&"_"))
+            .and_then(class_of)
+            .and_then(|class| self.in_own_impl(class, self.written_in(target, None, &[])));
+        let this = stated.as_deref().or(this);
         let mut variables = this
             .map(|this| self.variables(this, Some(target)))
             .unwrap_or_default();
@@ -1181,6 +1662,11 @@ impl<'x, 'a> RustFlow<'x, 'a> {
         }
         let iterator = |item: &str| Some(format!("Iterator<Item = {item}>"));
         match (head, name) {
+            ("str" | "String", "as_bytes" | "into_bytes" | "as_bytes_mut" | "to_vec") => {
+                return Some("[u8]".to_owned());
+            }
+            ("str" | "String", "chars") => return iterator("char"),
+            ("str" | "String", "bytes") => return iterator("u8"),
             ("bool", "then") => return Some(format!("Option<{}>", gives())),
             ("bool", "then_some") => {
                 let value = given.first()?.value.as_deref().unwrap_or("_");
@@ -1633,10 +2119,18 @@ impl<'x, 'a> RustFlow<'x, 'a> {
                 qualifier,
                 name,
             )?,
-            None => match self.imports.names.get(path)? {
-                super::Target::Symbols(symbols) => symbols.iter().copied().collect(),
-                _ => return None,
-            },
+            None => {
+                let opened = self
+                    .index
+                    .rust_glob_variant(self.file, self.imports, path, site.line);
+                match (opened, self.imports.names.get(path)) {
+                    (Some(variant), _) => smallvec::smallvec![variant],
+                    (None, Some(super::Target::Symbols(symbols))) => {
+                        symbols.iter().copied().collect()
+                    }
+                    _ => return None,
+                }
+            }
         };
         found.iter().find_map(|&symbol| {
             let record = &self.index.symbols[symbol as usize];
@@ -1695,13 +2189,66 @@ impl<'x, 'a> RustFlow<'x, 'a> {
         None
     }
 
+    /// The type of `self` in `impl Call<Head>`, which states the argument.
+    fn in_own_impl(&self, owner: u32, place: Written<'_>) -> Option<String> {
+        let method = place.scope? + self.index.base[place.file as usize];
+        let argument = self.index.rust_impl_argument(method)?;
+        let first = generics(self.index.header(owner)).first().copied()?;
+        let value = self.argument(argument, place, 0);
+        let states = match class_of(&value) {
+            Some(class) => self.index.symbols[class as usize].kind != SymKind::Trait,
+            None => value.starts_with(UNDECLARED),
+        };
+        states.then(|| self.with_arguments(owner, &[(first.to_owned(), value)]))
+    }
+
     fn this(&self, site: Site<'_>) -> Option<String> {
-        let owners = self.index.owner_type(self.file, site.scope)?;
+        let Some(owners) = self.index.owner_type(self.file, site.scope) else {
+            // `impl Size for [u8]`
+            let method = site.scope? + self.index.base[self.file as usize];
+            let owner = self
+                .index
+                .rust_owner(method)
+                .filter(|owner| !owner.is_empty())?;
+            return known(owner.to_owned());
+        };
         let &[owner] = owners.as_slice() else {
             return None;
         };
-        // Inside of its own `impl` a type keeps its parameters open.
-        Some(self.open_class(owner))
+        // Inside of its own `impl` the parameters of a type are what bounds them.
+        let method = site.scope? + self.index.base[self.file as usize];
+        let names = self
+            .index
+            .rust_generic_parameters
+            .get(&(self.file, site.scope?));
+        let own = generics(self.index.header(owner));
+        if let Some(stated) = self.in_own_impl(owner, self.here(site)) {
+            return Some(stated);
+        }
+        let bounded: Vec<(String, String)> = own
+            .iter()
+            .enumerate()
+            .filter_map(|(place, name)| {
+                let names = names?;
+                // The parameters of the block come before those of the method.
+                let here = match names.iter().any(|known| **known == **name) {
+                    true => name,
+                    false => names.get(place)?.as_ref(),
+                };
+                let imports = self.imports;
+                let traits = self.index.rust_generic_bound_types(
+                    self.file,
+                    imports,
+                    Some(method - self.index.base[self.file as usize]),
+                    here,
+                )?;
+                match traits.as_slice() {
+                    &[bound] => Some(((*name).to_owned(), self.open_class(bound))),
+                    _ => None,
+                }
+            })
+            .collect();
+        Some(self.with_arguments(owner, &bounded))
     }
 
     /// The type in front of the last `::` of a path.
@@ -2306,7 +2853,7 @@ impl<'x, 'a> RustFlow<'x, 'a> {
                 .filter(|part| !part.starts_with('\''))
                 .map(|part| match rust_text::stated(part) {
                     Some((name, written)) => format!("{name} = {}", next(written)),
-                    None => next(part),
+                    None => self.argument(part, place, depth + 1),
                 })
                 .collect()
         };
@@ -2317,7 +2864,9 @@ impl<'x, 'a> RustFlow<'x, 'a> {
             }
             let owners = self.index.owner_type(place.file, place.scope);
             return match owners.as_deref() {
-                Some(&[owner]) => self.open_class(owner),
+                Some(&[owner]) => self
+                    .in_own_impl(owner, place)
+                    .unwrap_or_else(|| self.open_class(owner)),
                 _ => unknown(),
             };
         }
@@ -2435,6 +2984,28 @@ impl<'x, 'a> RustFlow<'x, 'a> {
                 }
             }
         }
+    }
+
+    /// A type argument; of a name that nothing declares the name (`UNDECLARED`).
+    fn argument(&self, written: &str, place: Written<'_>, depth: u32) -> String {
+        let value = self.plain(written, place, depth);
+        let parameter = || {
+            place.variables.iter().any(|(name, _)| name == written)
+                || place.scope.is_some_and(|scope| {
+                    self.index
+                        .rust_generic_parameters
+                        .get(&(place.file, scope))
+                        .is_some_and(|names| names.iter().any(|name| **name == *written))
+                })
+        };
+        let named = written.starts_with(|ch: char| ch.is_ascii_uppercase())
+            && written
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+        if value == "_" && named && written != "Self" && !parameter() {
+            return format!("{UNDECLARED}{written}");
+        }
+        value
     }
 
     /// What is known of a type parameter: the function type or the trait that bounds it.

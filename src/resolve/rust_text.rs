@@ -68,6 +68,10 @@ fn closed(text: &str) -> Option<usize> {
     None
 }
 
+pub(super) const INTEGERS: [&str; 12] = [
+    "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize",
+];
+
 /// The length of the `<..>` at the start of a text.
 fn angled(text: &str) -> Option<usize> {
     let mut depth = 0_usize;
@@ -269,10 +273,11 @@ impl<'t> Text<'t> {
                     .unwrap_or(self.rest.len() - length);
             }
             let number = self.pass(length);
-            return Some(if broken || number.ends_with("f64") {
-                "f64"
-            } else {
-                "i32"
+            let stated = INTEGERS.iter().chain(&["f32", "f64"]);
+            return Some(match stated.copied().find(|kind| number.ends_with(kind)) {
+                Some(kind) => kind,
+                None if broken => "f64",
+                None => "i32",
             });
         }
         if matches!(first, '"' | '\'') {
@@ -420,6 +425,19 @@ fn parts_at(text: &str, sign: char) -> Vec<&str> {
     parts
 }
 
+/// Whether brackets hold a range: `[..at]`, but not `[rows[..at].len()]`.
+pub(super) fn is_range(index: &str) -> bool {
+    let mut depth = 0_i32;
+    index.char_indices().any(|(at, ch)| {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            _ => {}
+        }
+        depth == 0 && index[at..].starts_with("..")
+    })
+}
+
 /// The type behind references, lifetimes, `dyn`, `impl` and `for<'a>`.
 pub(super) fn pointee(written: &str) -> &str {
     let mut rest = written.trim();
@@ -527,8 +545,14 @@ pub(super) fn stated(argument: &str) -> Option<(&str, &str)> {
 
 /// Where the parameters of a function or the body of a type start.
 fn head_of(header: &str) -> &str {
-    let open = header.find('<').unwrap_or(header.len());
-    let end = header.find(['(', '{', '=']).unwrap_or(header.len());
+    // The bracket of `pub(crate)` opens no parameters.
+    let from = header
+        .strip_prefix("pub(")
+        .and_then(|rest| rest.find(')'))
+        .map_or(0, |close| "pub(".len() + close + 1);
+    let behind = |found: Option<usize>| found.map_or(header.len(), |at| from + at);
+    let open = behind(header[from..].find('<'));
+    let end = behind(header[from..].find(['(', '{', '=']));
     if open > end {
         return &header[..end];
     }
@@ -572,7 +596,28 @@ pub(super) fn bound_of<'h>(header: &'h str, name: &str) -> Option<&'h str> {
 fn parameter_list(header: &str) -> Vec<&str> {
     let rest = header[head_of(header).len()..].trim_start();
     let close = rest.starts_with('(').then(|| closed(rest)).flatten();
-    close.map_or_else(Vec::new, |close| list(&rest[1..close - 1]))
+    let mut parts = close.map_or_else(Vec::new, |close| list(&rest[1..close - 1]));
+    parts.retain(|part| !part.trim().is_empty());
+    parts
+}
+
+/// The number of parameters behind `self` and whether there is one; none for a cut header.
+pub(super) fn parameter_count(header: &str) -> Option<(usize, bool)> {
+    let rest = header[head_of(header).len()..].trim_start();
+    closed(rest).filter(|_| rest.starts_with('('))?;
+    Some((parameters(header).len(), takes_self(header)))
+}
+
+/// `Shape` of `where <T as Source>::Item: Shape` or `T::Item: Shape` for `Item`, whatever `T` is.
+pub(super) fn associated_bound<'h>(header: &'h str, item: &str) -> Option<&'h str> {
+    let (_, clause) = header.rsplit_once(" where ")?;
+    list(clause.trim_end_matches(['{', ' ', ',']))
+        .into_iter()
+        .find_map(|part| {
+            let (left, bound) = part.rsplit_once(": ")?;
+            let (_, name) = left.rsplit_once("::")?;
+            (name.trim() == item).then(|| bound.trim())
+        })
 }
 
 fn is_receiver(parameter: &str) -> bool {
@@ -783,6 +828,9 @@ mod tests {
 
     #[test]
     fn headers_tell_their_parameters_and_bounds() {
+        assert_eq!(parameters("pub(crate) fn load(id: u32,)"), [("id", "u32")]);
+        assert_eq!(generics("pub(in crate::a) fn load<T>(id: T)"), ["T"]);
+        assert!(is_range("..at") && !is_range("rows[..at].len()"));
         let header = "pub fn run<'a, F, const N: usize>(&'a self, rows: &[Row; 2], work: F) -> F::Output where F: FnMut(&Row, u32) -> Option<Page> + Send";
         assert_eq!(generics(header), ["F"]);
         assert!(takes_self(header));

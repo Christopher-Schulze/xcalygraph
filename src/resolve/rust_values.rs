@@ -262,9 +262,8 @@ pub(super) fn method_result(kind: Container, parts: &[&str], method: &str) -> Op
                 "get" | "get_mut" | "remove" | "insert" => option(value),
                 "values" | "values_mut" | "into_values" => iterator(value),
                 "keys" | "into_keys" => iterator(first),
-                "iter" | "iter_mut" | "into_iter" | "drain" | "range" | "par_iter" => {
-                    iterator(&format!("({first}, {value})"))
-                }
+                "iter" | "iter_mut" | "iter_mut2" | "into_iter" | "drain" | "range"
+                | "par_iter" => iterator(&format!("({first}, {value})")),
                 "get_key_value" | "first_key_value" | "last_key_value" | "pop_first"
                 | "pop_last" | "remove_entry" | "get_index" | "get_index_mut" | "first"
                 | "first_mut" | "last" | "last_mut" | "pop" => {
@@ -1097,6 +1096,8 @@ impl Index<'_> {
                     let alias = &self.symbols[candidate as usize];
                     if alias.kind != SymKind::Alias
                         || alias.file != owner.file
+                        // `impl Source for [u8]` stands under the name of the trait.
+                        || owner.kind == SymKind::Trait && alias.parent != type_symbol
                         || *self.owner_name(candidate) != *owner.name
                     {
                         return None;

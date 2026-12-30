@@ -833,16 +833,20 @@ pub enum RustValueKind {
     Held,
     /// `NAME.push(VALUE)`: an item of what a name holds.
     Item,
+    /// `Shape::area(VALUE)`: the first argument of a call through a path, at its name. For
+    /// `Default::default()` the pattern tells what is wanted.
+    Given,
 }
 
 #[cfg(feature = "lang-rust")]
 impl RustValueKind {
-    const SIGNS: [(Self, &str); 5] = [
+    const SIGNS: [(Self, &str); 6] = [
         (Self::Value, "="),
         (Self::Loop, "in"),
         (Self::Closure, "|"),
         (Self::Held, "+"),
         (Self::Item, "+["),
+        (Self::Given, "("),
     ];
 
     pub fn sign(self) -> &'static str {
