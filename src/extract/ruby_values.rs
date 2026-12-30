@@ -2,10 +2,12 @@
 //! variable, an `attr_reader` and an RSpec `let` hold: `res = MockRequest.new(app).get("/")`.
 
 mod checks;
+mod documented;
 mod handed;
 mod lists;
 mod made_classes;
 
+use self::documented::{Comments, Stated};
 use super::constant_reads::{Scopes, line_symbol, value};
 use super::engine::Spans;
 use super::fast::lexer::{Lexer, Tok, Token};
@@ -251,8 +253,25 @@ impl<'t> std::ops::Deref for Words<'t> {
 }
 
 pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
+    let mut comments = Comments::default();
+    let typed = ["@param", "@return"]
+        .iter()
+        .any(|tag| memchr::memmem::find(source.as_bytes(), tag.as_bytes()).is_some());
     let tokens: Vec<Token> = Lexer::new_rb(source.as_bytes())
-        .filter(|token| !matches!(token.kind, Tok::LineComment | Tok::BlockComment))
+        .filter(|token| {
+            let start = token.start as usize;
+            let alone = || {
+                let line = source
+                    .get(..start)
+                    .and_then(|text| text.rsplit('\n').next());
+                line.is_some_and(|line| line.trim().is_empty())
+            };
+            if typed && token.kind == Tok::LineComment && alone() {
+                let text = source.get(token.start as usize..token.end as usize);
+                comments.add(token.line, text.unwrap_or_default());
+            }
+            !matches!(token.kind, Tok::LineComment | Tok::BlockComment)
+        })
         .collect();
     let mut words = Words {
         words: TokenText::new(source, tokens),
@@ -326,9 +345,10 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     words.bare_names(&scopes, facts);
     words.block_calls(spans, facts);
     words.other_names(facts);
-    words.results(spans, facts);
-    words.assignments(&scopes, facts);
-    words.list_items(&scopes, facts);
+    let stated = words.documented(&comments, &scopes, facts);
+    words.results(spans, facts, &stated);
+    words.assignments(&scopes, facts, &stated);
+    words.list_items(&scopes, facts, &stated);
     words.handed(&scopes, &made, facts);
 }
 
@@ -1905,7 +1925,7 @@ impl<'t> Words<'t> {
     }
 
     /// A method gives back its last expression and what it returns before.
-    fn results(&self, spans: &Spans, facts: &mut Facts) {
+    fn results(&self, spans: &Spans, facts: &mut Facts, stated: &Stated) {
         for (index, &(start, end)) in spans.iter().enumerate() {
             let Some(symbol) = facts.symbols.get(index) else {
                 break;
@@ -1949,7 +1969,8 @@ impl<'t> Words<'t> {
                     declared: false,
                 });
             }
-            let Some(mut result) = self.result(from, to) else {
+            let documented = scope.and_then(|scope| stated.results.get(&scope));
+            let Some(mut result) = self.result(from, to).or_else(|| documented.cloned()) else {
                 continue;
             };
             // `new(1)` in a method of the class itself.
@@ -1957,6 +1978,10 @@ impl<'t> Words<'t> {
                 "self".clone_into(&mut result);
             } else if result.starts_with("new().") && !symbol.owner.is_empty() {
                 result = format!("{}.{result}", symbol.owner);
+            }
+            // The comment speaks where nothing follows from the code.
+            if let Some(documented) = documented.filter(|documented| **documented != result) {
+                result = format!("{result}{}{documented}", facts::HANDED_MARK);
             }
             facts.bindings.push(Binding {
                 scope,
@@ -2075,17 +2100,32 @@ impl<'t> Words<'t> {
         Some(result)
     }
 
-    fn assignments(&self, scopes: &Scopes<'_>, facts: &mut Facts) {
+    fn assignments(&self, scopes: &Scopes<'_>, facts: &mut Facts, stated: &Stated) {
         // Instance variables of a class: one type, whatever method sets it.
         let mut held: FastMap<(u32, &str), Held> = FastMap::default();
         let readers = self.readers(scopes, facts);
-        let mut found: Vec<Binding> = Vec::new();
+        let (_, handed_over) = self.parameters(scopes);
+        let mut found: Vec<Binding> = stated.parameters.clone();
+        let documented: FastMap<(Option<u32>, String), String> = found
+            .iter()
+            .map(|it| ((it.scope, it.name.to_string()), it.type_name.to_string()))
+            .collect();
+        let comments = stated;
+        // The calls may tell which of the classes below the stated one it is.
+        for binding in &mut found {
+            if let Some(scope) = binding.scope
+                && handed_over.contains(&(scope, binding.name.as_str()))
+            {
+                let (stated, name) = (binding.type_name, binding.name);
+                let (from, mark) = (facts::HANDED_PREFIX, facts::HANDED_MARK);
+                binding.type_name = format!("{from}{scope}:{name}{mark}{stated}").into();
+            }
+        }
         // Where a group says what its `subject` is.
         let mut stated: Vec<usize> = Vec::new();
         // Parameters without a type, and the block of those that a block takes.
         let mut untyped: Vec<(usize, Option<usize>)> = Vec::new();
         let mut parameters: FastSet<(Option<u32>, &str)> = FastSet::default();
-        let (_, handed_over) = self.parameters(scopes);
         let mut read = 0;
         for at in 0..self.tokens.len() {
             let word = self.at(at);
@@ -2189,7 +2229,8 @@ impl<'t> Words<'t> {
                     // A path that begins with a local of the method means nothing outside of it,
                     // but the calls of the method tell what a parameter is.
                     let handed = written.as_deref().and_then(|written| {
-                        handed::from_parameter(written, scopes.at(start), &handed_over)
+                        let scope = scopes.at(start);
+                        handed::from_parameter(written, scope, &handed_over, &documented)
                     });
                     let written = written
                         .filter(|written| written.starts_with(|ch: char| ch.is_ascii_uppercase()));
@@ -2384,6 +2425,7 @@ impl<'t> Words<'t> {
                 reference.qualifier = Some(kept.into());
             }
         }
+        let mut fields: FastSet<(u32, &str)> = FastSet::default();
         for ((class, name), written) in held {
             let unsure = written.unsure;
             let [written] = written.types.as_slice() else {
@@ -2399,8 +2441,15 @@ impl<'t> Words<'t> {
                 declared: false,
             });
             let known = is_constant(written) || written.starts_with(facts::HANDED_PREFIX);
+            fields.insert((class, name));
             if known && !unsure && readers.contains(&(class, name)) {
                 add_field(facts, class, name, written.clone());
+            }
+        }
+        // `# @return [Row]` in front of `attr_reader :row`, where the code does not tell.
+        for (class, name, written) in &comments.fields {
+            if !fields.contains(&(*class, name.as_str())) {
+                add_field(facts, *class, name, written.clone());
             }
         }
     }

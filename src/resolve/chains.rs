@@ -385,7 +385,10 @@ impl Index<'_> {
             return self.resolve_type(file, None, Some(scope), path);
         }
         if let Some(value) = result.strip_prefix(facts::VALUE_PREFIX) {
+            // One call of several: which of their classes comes back is open.
+            let one = |types: &Ids| types.len() == 1 || !value.starts_with(facts::HANDED_PREFIX);
             self.value_types(file, scope, value)
+                .filter(one)
                 .map(|types| (types, Confidence::Inferred))
         } else if self.file_type(file) == Some(FileType::Rust) {
             let (result, _) = self.rust_result(file, scope, result);
@@ -416,6 +419,13 @@ impl Index<'_> {
             return self
                 .owner_type(file, scope)
                 .map(|types| (types, Confidence::Inferred));
+        }
+        // What a comment states counts where nothing follows from the code.
+        if let Some((code, stated)) = result.split_once(facts::HANDED_MARK) {
+            return self
+                .ruby_result(file, scope, code)
+                .or_else(|| self.ruby_result(file, scope, stated))
+                .map(|(types, _)| (types, Confidence::Inferred));
         }
         if self.returns_any_argument(file, scope?, result) {
             return None;

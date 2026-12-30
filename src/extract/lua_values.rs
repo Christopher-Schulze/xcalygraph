@@ -1,6 +1,8 @@
 //! Lua: the methods that a file makes under a computed name, `Date[c] = function(self) .. end`, as
 //! far as the file states the names: in a loop over a list, or in a function that gets the list.
 
+mod handed;
+
 use super::constant_reads::Scopes;
 use super::engine::Spans;
 use super::fast::lexer::{Tok, Token};
@@ -20,6 +22,7 @@ const DEPTH: usize = 12;
 
 pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     mark_methods(source, facts);
+    handed::add(source, spans, facts);
     let computed = memchr::memmem::find_iter(source.as_bytes(), b"function").any(|at| {
         source[..at]
             .trim_end()

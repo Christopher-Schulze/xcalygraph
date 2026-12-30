@@ -2,7 +2,9 @@
 //! `ROWS = { a: Row.new }`. The parameter of a block on such a list, `rows.first` and `rows[0]` are
 //! one of its items. A list that anything else gets into says nothing.
 
-use super::{Binding, Facts, FastMap, FastSet, NO_BYTE, Scopes, Words, is_constant, type_of};
+use super::{
+    Binding, Facts, FastMap, FastSet, NO_BYTE, Scopes, Stated, Words, is_constant, type_of,
+};
 
 /// An item can also come from elsewhere, so it is made by a call: an inferred type.
 fn made(held: Held) -> String {
@@ -136,8 +138,14 @@ impl Lists<'_> {
 
 impl<'t> Words<'t> {
     /// Binds the names that take items out of a list of the file.
-    pub(super) fn list_items(&self, scopes: &Scopes<'_>, facts: &mut Facts) {
-        let lists = self.filled(scopes, facts);
+    pub(super) fn list_items(&self, scopes: &Scopes<'_>, facts: &mut Facts, stated: &Stated) {
+        let mut lists = self.filled(scopes, facts);
+        // `# @param [Array<Row>] rows`
+        for (scope, name, item) in &stated.lists {
+            let item = item.clone();
+            let held = Some(Held { item, hash: false });
+            lists.held.insert((Some(*scope), name.clone()), held);
+        }
         if lists.held.values().all(Option::is_none) {
             return;
         }

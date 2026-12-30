@@ -1313,6 +1313,18 @@ impl Index<'_> {
         }
     }
 
+    /// `lib/index.js` of `"main": "lib/index.js"` in the package of a folder.
+    fn package_main(&self, folder: &str) -> Option<String> {
+        let &package = self.path_index.get(join(folder, "package.json").as_str())?;
+        let entry = self
+            .facts(package)?
+            .manifest
+            .as_ref()?
+            .source_roots
+            .first()?;
+        normalize_in_root(folder, entry)
+    }
+
     fn js_import_target_unmapped(
         &self,
         file: u32,
@@ -1327,32 +1339,23 @@ impl Index<'_> {
         if spec.starts_with('.') {
             if require && !typescript && self.commonjs_context(file) {
                 let base = normalize_in_root(dir, spec)?;
-                // Explicit directories cannot select a sibling file. A package
-                // entry can override index.js, so do not guess through one.
+                // Explicit directories cannot select a sibling file.
                 if matches!(spec.rsplit('/').next(), Some("" | "." | "..")) {
-                    if let Some(&package) =
-                        self.path_index.get(join(&base, "package.json").as_str())
-                    {
-                        let manifest = self.facts(package)?.manifest.as_ref()?;
-                        if manifest.source_roots.first().is_some_and(|entry| {
-                            !matches!(
-                                entry.as_str(),
-                                "index.js" | "./index.js" | "index" | "./index"
-                            )
-                        }) {
-                            return None;
-                        }
-                    }
-                    bases.push(join(&base, "index.js"));
+                    let main = self.package_main(&base);
+                    bases.push(main.unwrap_or_else(|| join(&base, "index.js")));
                 } else {
                     bases.push(base);
                 }
             } else {
                 let base = normalize(&join(dir, spec));
-                // `.`, `..` and `./dir/` name a directory, never the file beside it.
-                bases.push(match spec.rsplit('/').next() {
-                    Some("" | "." | "..") => join(&base, "index"),
-                    _ => base,
+                // `.`, `..` and `./dir/` name a directory, never the file beside it: what its
+                // package calls its main file, else the index.
+                let folder = matches!(spec.rsplit('/').next(), Some("" | "." | ".."));
+                let main = folder.then(|| self.package_main(&base)).flatten();
+                bases.extend(main);
+                bases.push(match folder {
+                    true => join(&base, "index"),
+                    false => base,
                 });
             }
         } else {

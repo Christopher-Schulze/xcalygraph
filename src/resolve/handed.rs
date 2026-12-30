@@ -4,7 +4,7 @@
 
 use super::python_types::{PythonHands, parameter_key};
 use super::{Binding, FileMemory, Ids, Index, MAX_DISPATCH, NONE, SymKind, chains, facts, ruby};
-use crate::domain::facts::SourceIdentityKind;
+use crate::domain::facts::{Ref, RefKind, SourceIdentityKind};
 use crate::domain::filetype::FileType;
 use crate::domain::hash::{FastMap as HashMap, FastSet as HashSet};
 use crate::domain::name::Name;
@@ -68,11 +68,11 @@ impl<'a> Index<'a> {
             return;
         }
         self.takes = takes;
-        let (calls, python): (Vec<_>, Vec<_>) = calls
+        let (python, calls): (Vec<_>, Vec<_>) = calls
             .into_iter()
-            .partition(|call| self.file_type(call.file) == Some(FileType::Ruby));
+            .partition(|call| self.file_type(call.file) == Some(FileType::Python));
         self.link_python(python);
-        self.link_ruby(calls);
+        self.link_types(calls);
     }
 
     fn link_python(&mut self, mut calls: Vec<Call<'a>>) {
@@ -126,7 +126,8 @@ impl<'a> Index<'a> {
         }
     }
 
-    fn link_ruby(&mut self, mut calls: Vec<Call<'a>>) {
+    /// The same for Ruby and JavaScript, whose values are types alone.
+    fn link_types(&mut self, mut calls: Vec<Call<'a>>) {
         let named: HashSet<&str> = self
             .takes
             .keys()
@@ -140,13 +141,22 @@ impl<'a> Index<'a> {
             })
             .collect();
         calls.retain(|call| {
-            named.contains(call.name) || call.name == "initialize" && named.contains("new")
+            named.contains(call.name)
+                || call.name == "initialize" && named.contains("new")
+                // `import { open as start }`, a function that makes objects.
+                || self.is_ecmascript(call.file)
+                    && (call.name == "constructor"
+                        || call.receiver.is_empty() && !self.by_name.contains_key(call.name))
         });
         for _ in 0..ROUNDS {
             let found = self.handed_round(&calls);
             if found == self.handed {
                 break;
             }
+            let heads = found.keys().map(|(_, name)| *name);
+            self.handed_heads = heads
+                .map(|name| name.split(['.', '(']).next().unwrap_or(name))
+                .collect();
             self.handed = found;
         }
         // A field that no call gives a type has none.
@@ -187,7 +197,16 @@ impl<'a> Index<'a> {
     fn handed_by(&self, call: &Call<'a>) -> Vec<((u32, &'a str), Ids)> {
         let mut found = Vec::new();
         let role = |file: u32| self.input.files[file as usize].role;
-        for function in self.ruby_callees(call.file, call.scope, call.receiver, call.name) {
+        let callees = if self.is_ecmascript(call.file) {
+            self.js_callees(call)
+        } else if self.file_type(call.file) == Some(FileType::Php) {
+            self.php_callees(call)
+        } else if self.file_type(call.file) == Some(FileType::Lua) {
+            self.lua_named(call.file, call.scope, call.name, call.receiver)
+        } else {
+            self.ruby_callees(call.file, call.scope, call.receiver, call.name)
+        };
+        for function in callees {
             let Some(parameters) = self.takes.get(&function) else {
                 continue;
             };
@@ -216,10 +235,48 @@ impl<'a> Index<'a> {
         let _guard = super::DepthGuard::enter()?;
         if let Some(parameter) = value.strip_prefix(facts::HANDED_PREFIX) {
             let (function, path) = parameter.split_once(':')?;
+            // `@param [Row] row`: a row, or what the calls hand over.
+            let (path, stated) = match path.split_once(facts::HANDED_MARK) {
+                Some((path, stated)) => {
+                    let method = function.parse::<u32>().ok();
+                    (path, self.ruby_constant(file, method, stated))
+                }
+                None => (path, None),
+            };
             let function = self.base[file as usize] + function.parse::<u32>().ok()?;
+            // `options.store` of `build({ store })` is a parameter of its own.
+            let member = path
+                .match_indices('.')
+                .nth(1)
+                .map_or(path, |(at, _)| &path[..at]);
+            if path.contains('.')
+                && let Some(types) = self.handed.get(&(function, member))
+            {
+                let rest = member.rfind('.').map_or(path, |dot| &path[dot + 1..]);
+                return self.after(types.clone(), rest);
+            }
             let name = path.split('.').next()?;
-            let types = self.handed.get(&(function, name))?.clone();
+            let given = self.handed.get(&(function, name));
+            let mut types = given.cloned().or_else(|| stated.clone())?;
+            types.extend(stated.into_iter().flatten());
+            types.sort_unstable();
+            types.dedup();
             return self.after(types, path);
+        }
+        if self.is_ecmascript(file) {
+            return self
+                .value_types(file, scope, value)
+                .or_else(|| self.js_function(file, scope, value));
+        }
+        if self.file_type(file) == Some(FileType::Lua) {
+            let (name, held) = value
+                .split_once(facts::HANDED_MARK)
+                .map_or((value, ""), |(name, _)| (name, &value[name.len()..]));
+            let found = self.lua_named(file, scope, name, held);
+            return (!found.is_empty()).then_some(found);
+        }
+        if value == "$this" || value.starts_with("$this.") {
+            return self.after(self.owner_type(file, scope)?, value);
         }
         if value == "self" || value.starts_with("self.") {
             let mut types = self.owner_type(file, scope)?;
@@ -300,14 +357,216 @@ impl<'a> Index<'a> {
         while around != NONE {
             let symbol = &self.symbols[around as usize];
             if symbol.kind.is_callable() {
-                return self.handed.get(&(around, name)).cloned();
-            }
-            if symbol.kind.is_type() || symbol.kind == SymKind::Op {
+                let types = self.handed.get(&(around, name));
+                // A function inside of another one sees its names; `def` in Ruby does not.
+                if types.is_some() || !self.is_ecmascript(file) {
+                    return types.cloned();
+                }
+            } else if symbol.kind.is_type() || symbol.kind == SymKind::Op {
                 return None;
             }
             around = symbol.parent;
         }
         None
+    }
+
+    /// The functions that a call `done(row)` of a parameter runs, `options.done(row)` of a member of
+    /// one and `this.done(row)` of a field that holds one.
+    pub(super) fn handed_functions(&self, file: u32, reference: &Ref) -> Option<Ids> {
+        let name = reference.name.as_str();
+        let qualifier = reference.qualifier.as_deref();
+        let head = qualifier.filter(|&object| self.is_ecmascript(file) && object != "this");
+        let head = head.filter(|&object| object != facts::HANDED_PREFIX);
+        if reference.kind != RefKind::Call
+            || self.handed.is_empty()
+            || !(qualifier == Some("this") || self.handed_heads.contains(head.unwrap_or(name)))
+        {
+            return None;
+        }
+        let types = match qualifier {
+            Some(facts::HANDED_PREFIX) => {
+                self.handed_name(file, reference.scope, &format!("{name}()"), None)
+            }
+            Some("this") if self.is_ecmascript(file) => {
+                let class = *self.owner_type(file, reference.scope)?.first()?;
+                let written = self.field_types.get(&(class, name))?;
+                let written = written
+                    .starts_with(facts::HANDED_PREFIX)
+                    .then_some(written)?;
+                self.handed_value(file, reference.scope, written)
+            }
+            Some(object) if self.is_ecmascript(file) && super::is_identifier(object) => {
+                let bound = self.binding(
+                    file,
+                    reference.scope,
+                    object,
+                    reference.line,
+                    reference.byte,
+                );
+                self.handed_name(file, reference.scope, &format!("{object}.{name}"), bound)
+            }
+            // What a Lua name holds that no value is known of, or that a call gave back:
+            // `fun = function_arg(1, fun)` runs `fun` as well.
+            Some(held) if self.file_type(file) == Some(FileType::Lua) => {
+                let held = held.strip_prefix(facts::LUA_LOCAL_PREFIX)?;
+                (held.is_empty() || held.starts_with('('))
+                    .then(|| self.handed_name(file, reference.scope, name, None))
+                    .flatten()
+            }
+            _ => None,
+        };
+        let mut found = types?;
+        found.retain(|function| self.symbols[*function as usize].kind.is_callable());
+        (!found.is_empty()).then_some(found)
+    }
+
+    /// The functions that a Lua name means, with what stands in front of it as `handed.rs` of the
+    /// extraction writes it.
+    fn lua_named(&self, file: u32, scope: Option<u32>, name: &str, held: &str) -> Ids {
+        let Some(imports) = self.file_imports.get(file as usize) else {
+            return Ids::new();
+        };
+        let held = held.strip_prefix(facts::HANDED_MARK).unwrap_or(held);
+        let (qualifier, local) = match held.strip_prefix('~') {
+            Some(local) => (
+                Some(format!("{}{local}", facts::LUA_LOCAL_PREFIX)),
+                Some(local),
+            ),
+            None => ((!held.is_empty()).then(|| held.to_owned()), None),
+        };
+        let reference = Ref {
+            kind: RefKind::Call,
+            name: name.into(),
+            qualifier: qualifier.map(Name::from),
+            scope,
+            line: u32::MAX,
+            byte: facts::NO_BYTE,
+            arity: facts::NO_ARITY,
+        };
+        let outcome = match local {
+            Some(local) => self.lua_call(file, imports, &reference, local),
+            None => self.resolve_ref(file, imports, &reference),
+        };
+        match outcome {
+            super::Outcome::Targets(targets, _) if targets.len() <= MAX_DISPATCH => targets
+                .iter()
+                .map(|&(function, _)| function)
+                .filter(|&function| self.symbols[function as usize].kind.is_callable())
+                .collect(),
+            _ => Ids::new(),
+        }
+    }
+
+    /// The function that a value of JavaScript names: `done`, `store.open`, `this.open.bind()`.
+    fn js_function(&self, file: u32, scope: Option<u32>, value: &str) -> Option<Ids> {
+        let value = value.strip_suffix(".bind()").unwrap_or(value);
+        if value.contains('(') {
+            return None;
+        }
+        let imports = self.file_imports.get(file as usize)?;
+        if let Some((object, name)) = value.rsplit_once('.')
+            && let Some(types) = self.value_types(file, scope, object)
+        {
+            let found: Ids = types
+                .iter()
+                .flat_map(|&class| self.members(class, name))
+                .filter(|&member| self.symbols[member as usize].kind.is_callable())
+                .collect();
+            return (!found.is_empty()).then_some(found);
+        }
+        let reference = super::receiver_call(value, scope, u32::MAX, facts::NO_BYTE);
+        match self.resolve_ref(file, imports, &reference) {
+            super::Outcome::Targets(targets, super::Confidence::Exact) => Some(
+                targets
+                    .iter()
+                    .map(|&(function, _)| function)
+                    .filter(|&function| self.symbols[function as usize].kind.is_callable())
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
+    /// The functions and methods that a call of PHP runs.
+    fn php_callees(&self, call: &Call<'a>) -> Ids {
+        let file = call.file;
+        let Some(imports) = self.file_imports.get(file as usize) else {
+            return Ids::new();
+        };
+        let types = if let Some(class) = call.receiver.strip_prefix("new ") {
+            self.resolve_type(file, Some(imports), call.scope, class)
+                .map(|(types, _)| types)
+        } else if call.receiver.starts_with('$') || call.receiver.contains([':', '.', '(']) {
+            self.handed_value(file, call.scope, call.receiver)
+        } else {
+            // `build(..)`, `self::build(..)`, `Shop::build(..)`
+            let whole = match call.receiver {
+                "" => call.name.to_owned(),
+                class => format!("{class}.{}", call.name),
+            };
+            let reference = super::receiver_call(&whole, call.scope, u32::MAX, facts::NO_BYTE);
+            return match self.resolve_ref(file, imports, &reference) {
+                super::Outcome::Targets(targets, _) if targets.len() == 1 => {
+                    targets.iter().map(|&(function, _)| function).collect()
+                }
+                _ => Ids::new(),
+            };
+        };
+        let types = types.unwrap_or_default();
+        types
+            .iter()
+            .flat_map(|&class| self.members(class, call.name))
+            .take(MAX_DISPATCH)
+            .collect()
+    }
+
+    /// The functions that a call of JavaScript runs.
+    fn js_callees(&self, call: &Call<'a>) -> Ids {
+        let file = call.file;
+        let Some(imports) = self.file_imports.get(file as usize) else {
+            return Ids::new();
+        };
+        if let Some(class) = call.receiver.strip_prefix("new ") {
+            let types = match self.resolve_type(file, Some(imports), None, class) {
+                Some((types, _)) => types,
+                // `function Store(disk) { this.disk = disk }`
+                None => {
+                    return self
+                        .js_constructor(file, imports.names.get(class), class)
+                        .into_iter()
+                        .collect();
+                }
+            };
+            return types
+                .iter()
+                .flat_map(
+                    |&class| match self.symbols[class as usize].kind.is_callable() {
+                        true => smallvec::smallvec![class],
+                        false => self.members(class, "constructor"),
+                    },
+                )
+                .collect();
+        }
+        if !call.receiver.is_empty()
+            && let Some(types) = self.handed_value(file, call.scope, call.receiver)
+        {
+            return types
+                .iter()
+                .flat_map(|&class| self.members(class, call.name))
+                .collect();
+        }
+        let whole = match call.receiver {
+            "" => call.name.to_owned(),
+            space if space.contains(['(', ':']) => return Ids::new(),
+            space => format!("{space}.{}", call.name),
+        };
+        let reference = super::receiver_call(&whole, call.scope, u32::MAX, facts::NO_BYTE);
+        match self.resolve_ref(file, imports, &reference) {
+            super::Outcome::Targets(targets, super::Confidence::Exact) => {
+                targets.iter().map(|&(function, _)| function).collect()
+            }
+            _ => Ids::new(),
+        }
     }
 
     /// The methods that a call can run, by what the source says about its receiver alone.

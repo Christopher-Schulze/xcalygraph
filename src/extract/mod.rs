@@ -166,7 +166,14 @@ mod paired;
 #[cfg(test)]
 mod proven;
 pub use paired::Lexed;
-#[cfg(any(feature = "lang-python", feature = "lang-ruby"))]
+#[cfg(any(
+    feature = "lang-javascript",
+    feature = "lang-lua",
+    feature = "lang-php",
+    feature = "lang-python",
+    feature = "lang-ruby",
+    feature = "lang-typescript"
+))]
 mod handed;
 #[cfg(feature = "lang-pascal")]
 mod pascal_values;
@@ -295,7 +302,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 399;
+const EXTRACTION_VERSION: u32 = 400;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.

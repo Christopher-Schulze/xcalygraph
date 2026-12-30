@@ -384,13 +384,27 @@ impl<'a> Index<'a> {
         } else {
             self.ruby_full_name(around)
         };
+        // The program does not know what only its tests declare: `class String` in a spec that
+        // adds a method.
+        let own = self.input.files[file as usize].role;
+        let seen = |parts: &Ids| -> Option<Ids> {
+            let mut parts = parts.clone();
+            if own != Role::Test {
+                parts.retain(|&mut part| {
+                    let part = self.symbols[part as usize].file;
+                    self.input.files[part as usize].role != Role::Test
+                });
+            }
+            (!parts.is_empty()).then_some(parts)
+        };
         while !module.is_empty() {
-            if let Some(found) = classes.parts.get(&format!("{module}::{path}")) {
-                return Some(found.clone());
+            let inner = classes.parts.get(&format!("{module}::{path}"));
+            if let Some(found) = inner.and_then(seen) {
+                return Some(found);
             }
             module.truncate(module.rfind("::").unwrap_or(0));
         }
-        classes.parts.get(path).cloned()
+        classes.parts.get(path).and_then(seen)
     }
 
     /// The constant `LIMIT` of the modules around the reference, innermost first, or `Row::LIMIT`.

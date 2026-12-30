@@ -160,7 +160,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 337;
+pub const RESOLVE_VERSION: u32 = 338;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -228,6 +228,8 @@ struct Index<'a> {
     function_pointers: function_pointers::FunctionPointers,
     /// What the calls hand over as parameters without a type.
     handed: handed::Handed<'a>,
+    /// The names among them, without the member of `options.store`: most receivers are none.
+    handed_heads: HashSet<&'a str>,
     python_handed: python_types::PythonHanded<'a>,
     takes: handed::Takes<'a>,
     /// Root-relative path -> file index.
@@ -1025,6 +1027,7 @@ impl<'a> Index<'a> {
             #[cfg(any(feature = "lang-c", feature = "lang-cpp", feature = "lang-objc"))]
             function_pointers: function_pointers::FunctionPointers::default(),
             handed: handed::Handed::default(),
+            handed_heads: HashSet::default(),
             python_handed: python_types::PythonHanded::default(),
             takes: handed::Takes::default(),
             python_import_sources,
@@ -2853,11 +2856,12 @@ impl<'a> Index<'a> {
                 return Some((types, Confidence::Exact));
             }
         }
-        // A Rust `use` of an external crate leaf shadows every wider fallback in that
-        // file: `use tree_sitter::Node` makes `Node` the external type, never a project
-        // type found by bare name.
-        if (self.file_type(file) == Some(FileType::Rust)
-            || jvm::is_class_based(self.file_type(file)))
+        // An import from outside shadows every wider fallback in that file: `use tree_sitter::Node`
+        // and `const Config = require('@npmcli/config')` name the external type, never a project
+        // type found by its bare name. In Python it can also be the package around the root.
+        let language = self.file_type(file);
+        if (matches!(language, Some(FileType::Rust | FileType::JavaScript))
+            || jvm::is_class_based(language))
             && matches!(imported, Some(Target::External(_)))
         {
             return None;
@@ -2933,7 +2937,11 @@ impl<'a> Index<'a> {
                     || self.file_type(self.symbols[s as usize].file) == Some(FileType::Rust)
             })
             .collect();
+        // The program does not know what only its tests declare.
+        let own =
+            self.input.files[file as usize].role == Role::Test || self.caller_is_test(file, scope);
         unique(&candidates, |s| self.is_test(s))
+            .filter(|&symbol| own || !self.is_test(symbol))
             .map(|symbol| (smallvec::smallvec![symbol], Confidence::Inferred))
     }
 
@@ -4424,6 +4432,21 @@ impl<'a> Index<'a> {
                 && let Some(found) = flow.outcome(reference)
             {
                 outcome = found;
+            }
+            let handed = reference.qualifier.as_deref() == Some(facts::HANDED_PREFIX);
+            if handed || !matches!(outcome, Outcome::Targets(..) | Outcome::Ambiguous) {
+                match self.handed_functions(file, reference) {
+                    // Each of them is what some call hands over.
+                    Some(functions) => {
+                        let functions = functions.iter();
+                        outcome = Outcome::Targets(
+                            functions.map(|&it| (it, Confidence::Inferred)).collect(),
+                            Confidence::Inferred,
+                        );
+                    }
+                    None if handed => outcome = Outcome::External,
+                    None => {}
+                }
             }
             if reference.kind == RefKind::Call
                 && matches!(file_type, Some(FileType::Elixir | FileType::Erlang))
@@ -9430,7 +9453,16 @@ impl<'a> Index<'a> {
                 return Receiver::External;
             }
             Some((supers, Confidence::Exact))
-        } else if !self.handed.is_empty()
+        } else if self.handed_heads.contains(head)
+            && chain.len() > 1
+            && self.is_ecmascript(file)
+            && let bound = self.binding(file, scope, head, reference.line, reference.byte)
+            && let member = format!("{head}.{}", chain[1])
+            && let Some(types) = self.handed_name(file, scope, &member, bound)
+        {
+            fields = &chain[2..];
+            Some((types, Confidence::Inferred))
+        } else if self.handed_heads.contains(head)
             && let bound = self.binding(file, scope, head, reference.line, reference.byte)
             && let Some(types) = self.handed_name(file, scope, head, bound)
         {
@@ -9478,7 +9510,12 @@ impl<'a> Index<'a> {
                 }
                 // No call tells what the parameter is.
                 None if binding.type_name.starts_with(facts::HANDED_PREFIX) => {
-                    return Receiver::Unknown;
+                    // `@param [String] text` states a class of another library.
+                    return if binding.type_name.contains(facts::HANDED_MARK) {
+                        Receiver::External
+                    } else {
+                        Receiver::Unknown
+                    };
                 }
                 None if chain.len() > 1
                     && let Some((callee, _)) = chains::call_binding(&binding.type_name)

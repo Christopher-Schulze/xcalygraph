@@ -7907,6 +7907,7 @@ impl<'a> Skim<'a> {
         // A name of a loaded module is an import, no value to follow.
         let free = |binding: &Binding| bound.binary_search(&(binding.value_byte as usize)).is_err();
         stated.bindings.retain(free);
+        source_identities.extend(stated.handed.identity());
         let fields = stated.fields.into_iter();
         self.fields
             .extend(fields.map(|(position, name, type_name)| RawField {

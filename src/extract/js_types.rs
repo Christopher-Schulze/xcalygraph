@@ -2,7 +2,10 @@
 //! fields and results, and the values that bodies return, store in a field or give a constant.
 //! Read from the tokens, once for both extraction paths.
 
+mod handed;
+
 use super::fast::lexer::{Lexer, Tok, Token};
+use super::handed::Handed;
 use crate::domain::facts::{self, Binding, Import, Ref, RefKind, SymKind, Symbol};
 use crate::domain::hash::{FastMap, FastSet};
 use crate::domain::name::Name;
@@ -105,6 +108,7 @@ struct Declared<'s> {
     members: Vec<Member<'s>>,
     /// Position and value type of index signatures.
     indexed: Vec<(usize, &'s str)>,
+    calls: Vec<handed::HandedCall>,
 }
 
 /// What a name means at the place that is read.
@@ -172,6 +176,8 @@ struct Function<'s> {
     returned: Returned<'s>,
     /// `this.field = value` as token of the field, class or variable and whether it is a class.
     fields: Vec<(usize, &'s str, bool)>,
+    /// `this.field = options.store` as token of the field and what starts with a parameter.
+    given: Vec<(usize, String)>,
     generator: bool,
     /// Its declared result.
     declared: Option<&'s str>,
@@ -270,6 +276,8 @@ pub(super) struct Stated {
     pub fields: Vec<(usize, String, String)>,
     /// `util.inherits(Truck, Car)`, assignments of a prototype and members read as values.
     pub refs: Vec<Ref>,
+    /// Parameters without a type and what calls hand over.
+    pub handed: Handed,
 }
 
 /// The function that `this` of a field outside a class belongs to: `function Store() {}` for its
@@ -352,6 +360,9 @@ fn types(
                     ".apply(",
                     "typeof ",
                     "instanceof",
+                    "new ",
+                    "=>",
+                    "function",
                 ],
             ))
     {
@@ -368,7 +379,9 @@ fn types(
             &lexed
         }
     };
+    let mates = mates(text, tokens);
     let reader = Reader {
+        mates: &mates,
         source: text,
         tokens,
         typed,
@@ -378,7 +391,8 @@ fn types(
         let scope = scope_of(guard.position);
         guard.binding(source, scope)
     }));
-    let declared = reader.declarations();
+    let owner = |function: &Function<'_>| reader.symbol(function, symbols, scope_of);
+    let declared = reader.declarations(&owner);
     reader.literal_members(&declared.objects, symbols, scope_of, &mut stated.refs);
     reader.member_reads(scope_of, &mut stated.refs);
     for function in &declared.functions {
@@ -423,6 +437,24 @@ fn types(
         let type_name = format!("{}{value}", facts::FULL_TYPE_PREFIX);
         (position, facts::INDEX_SIGNATURE.to_owned(), type_name)
     }));
+    let parameters = declared.functions.iter().map(|it| it.parameters.clone());
+    let bound: FastSet<usize> = parameters
+        .flat_map(|range| reader.taken(range).into_iter().map(|it| it.at))
+        .collect();
+    for function in &declared.functions {
+        if let Some(scope) = owner(function) {
+            reader.hands(
+                function,
+                scope,
+                &bound,
+                &mut stated.handed,
+                &mut stated.refs,
+            );
+        }
+    }
+    for call in &declared.calls {
+        reader.gives(call, scope_of, &mut stated.handed);
+    }
     if typed {
         return stated;
     }
@@ -435,8 +467,41 @@ fn types(
 pub(super) struct Reader<'s, 't> {
     pub(super) source: &'s str,
     pub(super) tokens: &'t [Token],
+    /// The bracket that closes each open one, found once: `describe(.., () => { .. })` holds a
+    /// whole file and would be passed over by every call around a place. `UNCLOSED` without one.
+    mates: &'t [u32],
     /// TypeScript: declared types win and comments state none.
     pub(super) typed: bool,
+}
+
+const UNCLOSED: u32 = u32::MAX;
+
+fn mates(text: &str, tokens: &[Token]) -> Vec<u32> {
+    let mut mates = vec![UNCLOSED; tokens.len()];
+    let mut open: Vec<usize> = Vec::new();
+    for (at, token) in tokens.iter().enumerate() {
+        let (start, end) = (token.start as usize, token.end as usize);
+        match token.kind {
+            Tok::RawStr
+                if text
+                    .get(start..end)
+                    .is_some_and(|text| text.ends_with("${")) =>
+            {
+                open.push(at);
+            }
+            Tok::Punct => match text.as_bytes().get(start) {
+                Some(b'(' | b'[' | b'{') => open.push(at),
+                Some(b')' | b']' | b'}') => {
+                    if let Some(start) = open.pop() {
+                        mates[start] = u32::try_from(at).unwrap_or(UNCLOSED);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    mates
 }
 
 impl<'s> Reader<'s, '_> {
@@ -469,7 +534,7 @@ impl<'s> Reader<'s, '_> {
     }
 
     /// What the file declares, or nothing where its tokens do not pair up.
-    fn declarations(&self) -> Declared<'s> {
+    fn declarations(&self, owner: &dyn Fn(&Function<'s>) -> Option<u32>) -> Declared<'s> {
         let mut functions: Vec<Function<'s>> = Vec::new();
         let mut constants = Vec::new();
         let mut aliases: Vec<Alias> = Vec::new();
@@ -480,6 +545,7 @@ impl<'s> Reader<'s, '_> {
         // The late variables by name, innermost last.
         let mut late_names: FastMap<&str, Vec<usize>> = FastMap::default();
         let mut indexed = Vec::new();
+        let mut calls = Vec::new();
         // Tokens of the parameters with the name of a late variable.
         let mut bound: Vec<usize> = Vec::new();
         // The open bracket each of them stands in, innermost last.
@@ -520,7 +586,12 @@ impl<'s> Reader<'s, '_> {
             let template = self.tokens[at].kind == Tok::RawStr && text.ends_with("${");
             match text {
                 _ if template => open.push((at, None)),
-                "(" | "[" => open.push((at, None)),
+                "(" | "[" => {
+                    if text == "(" {
+                        calls.extend(self.handed_call(at, &names));
+                    }
+                    open.push((at, None));
+                }
                 "{" => {
                     let body = parameters
                         .take_if(|_| annotated.is_none_or(|body| body == at))
@@ -533,6 +604,16 @@ impl<'s> Reader<'s, '_> {
                             functions.push(function);
                             functions.len() - 1
                         });
+                    if let Some(body) = body.filter(|_| !self.typed)
+                        && let Some(scope) = owner(&functions[body])
+                    {
+                        // What the calls of the function hand over.
+                        for it in self.taken(functions[body].parameters.clone()) {
+                            let value = format!("{}{scope}:{}", facts::HANDED_PREFIX, it.name);
+                            let (at, value) = (it.at, Some(value));
+                            names.declare(it.name, Local { body, at, value });
+                        }
+                    }
                     names.bodies.extend(body);
                     open.push((at, body));
                 }
@@ -577,7 +658,7 @@ impl<'s> Reader<'s, '_> {
                     if annotated.is_none()
                         && self.arrow(next)
                         && let Some(parameters) = &parameters
-                        && let Some(returned) = self.arrow_result(next, &names)
+                        && let Some(returned) = self.arrow_returned(next, &names)
                     {
                         functions.push(Function {
                             returned,
@@ -611,6 +692,13 @@ impl<'s> Reader<'s, '_> {
                 }
                 "this" if self.text(at + 1) == "." && self.text(at + 3) == "=" => {
                     let value = self.after(at + 3);
+                    if let Some(&body) = names.bodies.last()
+                        && !self.typed
+                        && let Some(given) = self.value(value, &names)
+                        && given.starts_with(facts::HANDED_PREFIX)
+                    {
+                        functions[body].given.push((at + 2, given));
+                    }
                     let named = self
                         .tokens
                         .get(value)
@@ -721,19 +809,20 @@ impl<'s> Reader<'s, '_> {
             }
             // `(a) => {` and `a => {`: a brace behind an arrow opens a body.
             if self.arrow(at) {
+                let own = at - usize::from(at > 0)..at;
                 if parameters.is_none() && at > 0 {
                     names.hide(self.text(at - 1));
                     if late_names.contains_key(self.text(at - 1)) {
                         bound.push(at - 1);
                     }
-                    if let Some(returned) = self.arrow_result(at, &names) {
+                    if let Some(returned) = self.arrow_returned(at, &names) {
                         functions.push(Function {
                             returned,
-                            ..self.function(at..at)
+                            ..self.function(own.clone())
                         });
                     }
                 }
-                parameters = Some(parameters.unwrap_or(at..at));
+                parameters = Some(parameters.unwrap_or(own));
             } else if annotated.is_none() && (text != ">" || at == 0 || !self.arrow(at - 1)) {
                 parameters = None;
             }
@@ -753,6 +842,7 @@ impl<'s> Reader<'s, '_> {
                 objects,
                 members,
                 indexed,
+                calls,
             }
         } else {
             Default::default()
@@ -1071,23 +1161,8 @@ impl<'s> Reader<'s, '_> {
 
     /// The bracket that closes the one at `open`.
     fn closing(&self, open: usize) -> Option<usize> {
-        let mut depth = 0_usize;
-        for at in open..self.tokens.len() {
-            match self.text(at) {
-                _ if self.tokens[at].kind == Tok::RawStr && self.text(at).ends_with("${") => {
-                    depth += 1;
-                }
-                "(" | "[" | "{" => depth += 1,
-                ")" | "]" | "}" => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(at);
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
+        let close = *self.mates.get(open)? as usize;
+        (close < self.tokens.len()).then_some(close)
     }
 
     /// The names that parameters bind; their types and default values name something else.
@@ -1648,6 +1723,13 @@ impl<'s> Reader<'s, '_> {
         })
     }
 
+    /// The same for a function that counts whatever it gives back: its calls hand it something.
+    fn arrow_returned(&self, arrow: usize, names: &Names<'s>) -> Option<Returned<'s>> {
+        let body = self.text(self.after(self.after(arrow))) == "{";
+        let known = self.arrow_result(arrow, names);
+        known.or_else(|| (!body).then_some(Returned::Unknown))
+    }
+
     /// The whole expression at `at` in the form of [`facts::VALUE_PREFIX`].
     fn value(&self, at: usize, names: &Names<'s>) -> Option<String> {
         let (text, last) = self.operand(at, names, 0)?;
@@ -1824,6 +1906,7 @@ impl<'s> Reader<'s, '_> {
                 .filter(|_| !self.typed),
             returned: Returned::Nothing,
             fields: Vec::new(),
+            given: Vec::new(),
             generator,
             declared: None,
             end: 0,
@@ -1983,13 +2066,8 @@ impl<'s> Reader<'s, '_> {
             }
             Returned::Nothing | Returned::Unknown => documented(),
         };
-        let declared = function.names.iter().flatten().find_map(|&name| {
-            let scope = scope_of(self.tokens[name].start as usize)?;
-            let symbol = &symbols[scope as usize];
-            let same =
-                symbol.name.as_str() == self.text(name) && symbol.line <= self.tokens[name].line;
-            same.then_some((scope, symbol))
-        });
+        let declared = self.symbol(function, symbols, scope_of);
+        let declared = declared.map(|scope| (scope, &symbols[scope as usize]));
         if let Some(result) =
             returned.filter(|_| !function.generator && !function.declared.is_some())
             && let Some((scope, symbol)) = declared
@@ -2018,11 +2096,20 @@ impl<'s> Reader<'s, '_> {
                     .and_then(|doc| parameter_type(doc, value))
                     .map(|name| name.to_string())
             };
+            let given = function.given.iter().find(|given| given.0 == field);
+            let written = written.or_else(|| given.map(|given| given.1.clone()));
             if let Some(type_name) = written {
                 let position = self.tokens[field].start as usize;
                 stated
                     .fields
                     .push((position, self.text(field).to_owned(), type_name));
+            }
+        }
+        for (field, given) in &function.given {
+            if !function.fields.iter().any(|known| known.0 == *field) {
+                let (position, name) = (self.tokens[*field].start, self.text(*field));
+                let field = (position as usize, name.to_owned(), given.clone());
+                stated.fields.push(field);
             }
         }
         let Some(doc) = function.doc else {
@@ -2047,6 +2134,22 @@ impl<'s> Reader<'s, '_> {
                 declared: false,
             });
         }
+    }
+
+    /// The symbol that a function is.
+    fn symbol(
+        &self,
+        function: &Function<'_>,
+        symbols: &[Symbol],
+        scope_of: &dyn Fn(usize) -> Option<u32>,
+    ) -> Option<u32> {
+        function.names.iter().flatten().find_map(|&name| {
+            let scope = scope_of(self.tokens[name].start as usize)?;
+            let symbol = &symbols[scope as usize];
+            let same =
+                symbol.name.as_str() == self.text(name) && symbol.line <= self.tokens[name].line;
+            same.then_some(scope)
+        })
     }
 
     /// What a constant of the module holds, for the files that import it.

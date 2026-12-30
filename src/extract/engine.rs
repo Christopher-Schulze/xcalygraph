@@ -2793,6 +2793,7 @@ fn collect(
                     .take()
                     .map_or_else(Vec::new, |items| items.into_vec());
                 identities.push(identity);
+                identities.sort_by_key(|item| (item.kind, item.index));
                 parsed.facts.source_identities = Some(identities.into_boxed_slice());
             }
         }
@@ -2811,6 +2812,7 @@ fn collect(
             .take()
             .map_or_else(Vec::new, |items| items.into_vec());
         identities.push(values);
+        identities.sort_by_key(|item| (item.kind, item.index));
         parsed.facts.source_identities = Some(identities.into_boxed_slice());
     }
     #[cfg(feature = "lang-typescript")]
@@ -4621,7 +4623,7 @@ fn assemble(assembly: Assembly) -> Parsed {
         Spans::new()
     };
     mark_local_exports(&facts_imports, &mut symbols);
-    Parsed {
+    let parsed = Parsed {
         facts: Facts {
             package,
             symbols,
@@ -4639,7 +4641,14 @@ fn assemble(assembly: Assembly) -> Parsed {
         spans,
         identities,
         incomplete: false,
-    }
+    };
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    let parsed = {
+        let mut parsed = parsed;
+        stated.handed.finish(&mut parsed.facts);
+        parsed
+    };
+    parsed
 }
 
 pub(super) fn mark_local_exports(imports: &[Import], symbols: &mut [Symbol]) {

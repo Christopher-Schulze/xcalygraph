@@ -2,6 +2,8 @@
 //! results of calls (`$row = $this->load()`), elements of a collection (`foreach ($rows as $row)`,
 //! `$rows[0]`), `catch`, `instanceof` and properties set in a constructor.
 
+mod handed;
+
 use super::constant_reads::Scopes;
 use super::engine::Spans;
 use super::fast::lexer::{Lexer, Tok, Token};
@@ -312,7 +314,9 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     let mut found = words.documented(&docs, &scopes, spans, facts, &mut elements);
     words.filled(&scopes, facts, &mut elements);
     words.given_back(&scopes, facts, &mut elements);
-    words.properties(&scopes, facts, &mut elements);
+    let untyped = words.untyped(&scopes, facts, &found);
+    words.properties(&scopes, facts, &mut elements, &untyped);
+    words.bind_untyped(&untyped, &scopes, &mut found);
     share_items(facts, &elements);
     // Behind the last class without a name: `self` in it is not the class around it.
     let mut nameless = 0;
@@ -496,6 +500,7 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     }
     words.unions(facts);
     words.keep_apart(&scopes, facts, renewed);
+    words.hand_over(&untyped, facts);
 }
 
 /// The tokens of PHP: the lexer of C-like languages without the `# comments`, which it does not
@@ -977,7 +982,13 @@ impl Words<'_> {
 
     /// `$this->rows = new Rows()` and `$this->rows = $rows` with a typed parameter, for a property
     /// that states no type.
-    fn properties(&self, scopes: &Scopes<'_>, facts: &mut Facts, elements: &mut Elements) {
+    fn properties(
+        &self,
+        scopes: &Scopes<'_>,
+        facts: &mut Facts,
+        elements: &mut Elements,
+        untyped: &[handed::Untyped],
+    ) {
         // `private Row $row;` holds rows, whatever gives them.
         let stated: FastSet<(u32, String)> = facts
             .fields
@@ -1018,6 +1029,7 @@ impl Words<'_> {
                     .find(|known| known.scope == Some(method) && known.name == name.as_str())
                     .map(|known| known.type_name.to_string())
                     .filter(|written| class_of(written).is_some() && !written.contains([':', '(']))
+                    .or_else(|| self.handed_property(untyped, method, self.at(at + 7)))
             } else {
                 None
             };
@@ -3155,10 +3167,11 @@ fn set_field(facts: &mut Facts, owner: u32, name: &str, written: String) {
         .position(|known| known.text() == Some(name))
     {
         Some(known) => {
-            if matches!(
-                group.types[known].as_str(),
-                "" | "array" | "mixed" | "object" | "iterable"
-            ) {
+            let before = group.types[known].as_str();
+            // What the code states says more than what calls hand over.
+            if matches!(before, "" | "array" | "mixed" | "object" | "iterable")
+                || before.starts_with(facts::HANDED_PREFIX)
+            {
                 group.types[known] = written;
             }
         }

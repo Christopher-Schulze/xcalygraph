@@ -7,6 +7,7 @@ sym 22-25 method spare parent=Drive owner=Drive pub flags=0 sig="spare()" doc=""
 import 1 "./disk" names=Disk alias=- reexport=false
 ref 9 Call open qualifier=disk scope=read args=1
 ref 23 Call Drive qualifier=- scope=spare args=0
+bind 8 "": value:handed:0:disk.open() declared scope=read
 bind 8 "disk": jsdoc:Disk inferred scope=read
 bind 8 "label": jsdoc:Label inferred scope=read
 bind 13 "": this declared scope=mount

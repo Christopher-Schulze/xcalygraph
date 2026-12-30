@@ -81,6 +81,12 @@ impl Index<'_> {
             let object = Value::Object(file, &text[..end]);
             return self.value_steps(object, steps(&text[end..]));
         }
+        if text.starts_with(facts::HANDED_PREFIX) {
+            return self
+                .handed_value(file, scope, text)
+                .map(Value::Types)
+                .ok_or(ChainFailure::Unknown);
+        }
         if let Some(constructed) = text.strip_prefix("new ") {
             let end = constructed.find("()").ok_or(ChainFailure::Unknown)?;
             let class = &constructed[..end];
@@ -183,7 +189,16 @@ impl Index<'_> {
         let file = self.symbols[symbol as usize].file;
         let scope = Some(symbol - self.base[file as usize]);
         if let Some(value) = result.strip_prefix(facts::VALUE_PREFIX) {
-            return self.value(file, scope, value);
+            let found = self.value(file, scope, value)?;
+            // One call of several: which of their classes comes back is open.
+            return match &found {
+                Value::Types(types)
+                    if value.starts_with(facts::HANDED_PREFIX) && types.len() > 1 =>
+                {
+                    Err(ChainFailure::Unknown)
+                }
+                _ => Ok(found),
+            };
         }
         if self.returns_receiver(file, result) {
             return receiver

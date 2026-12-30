@@ -36,21 +36,26 @@ impl Handed {
         self.lines.insert(line);
     }
 
-    pub(super) fn finish(self, facts: &mut Facts) {
-        if self.lines.is_empty() {
-            return;
-        }
+    /// The identity that holds the lines.
+    pub(super) fn identity(self) -> Option<SourceIdentity> {
         let lines: Vec<String> = self.lines.into_iter().collect();
+        (!lines.is_empty()).then(|| SourceIdentity {
+            kind: SourceIdentityKind::HandedArguments,
+            index: 0,
+            identity: lines.join("\n"),
+        })
+    }
+
+    pub(super) fn finish(self, facts: &mut Facts) {
+        let Some(identity) = self.identity() else {
+            return;
+        };
         let mut identities = facts
             .source_identities
             .take()
             .unwrap_or_default()
             .into_vec();
-        identities.push(SourceIdentity {
-            kind: SourceIdentityKind::HandedArguments,
-            index: 0,
-            identity: lines.join("\n"),
-        });
+        identities.push(identity);
         identities.sort_by_key(|item| (item.kind, item.index));
         facts.source_identities = Some(identities.into_boxed_slice());
     }

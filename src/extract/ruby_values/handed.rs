@@ -367,6 +367,9 @@ impl<'t> Words<'t> {
         match binding {
             Some(binding) if binding.type_name.as_str() != facts::HIDING_BINDING => {
                 let before = written_path(&binding.type_name)?;
+                if let Some((path, stated)) = before.split_once(facts::HANDED_MARK) {
+                    return Some(format!("{path}{rest}{}{stated}", facts::HANDED_MARK));
+                }
                 if before.starts_with(facts::HANDED_PREFIX) {
                     return Some(before + rest);
                 }
@@ -412,12 +415,19 @@ pub(super) fn from_parameter(
     written: &str,
     scope: Option<u32>,
     parameters: &Parameters<'_>,
+    documented: &FastMap<(Option<u32>, String), String>,
 ) -> Option<String> {
     let path = written
         .strip_prefix(facts::TYPEOF_PREFIX)
         .unwrap_or(written);
     let head = path.split(['.', '(']).next().unwrap_or_default();
     let scope = scope.filter(|&scope| parameters.contains(&(scope, head)))?;
-    (!path[head.len()..].starts_with('('))
-        .then(|| format!("{}{scope}:{path}", facts::HANDED_PREFIX))
+    if path[head.len()..].starts_with('(') {
+        return None;
+    }
+    let handed = format!("{}{scope}:{path}", facts::HANDED_PREFIX);
+    Some(match documented.get(&(Some(scope), head.to_owned())) {
+        Some(stated) => format!("{handed}{}{stated}", facts::HANDED_MARK),
+        None => handed,
+    })
 }

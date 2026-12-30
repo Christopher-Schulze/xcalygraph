@@ -522,6 +522,10 @@ pub const JS_PART_SYMBOL_IDENTITY: &str = "js:part:";
 pub const TYPEOF_PREFIX: &str = "typeof:";
 /// `handed:12:row.page()`: what starts with the parameter `row` of the function 12 of the file.
 pub const HANDED_PREFIX: &str = "handed:";
+/// Between a function that is handed over and what stands in front of its name, and between what
+/// the code of Ruby says about a value and the class that a comment states for it:
+/// `handed:12:row.page()` and `Row` of `@param [Row] row`.
+pub const HANDED_MARK: char = '\u{2}';
 /// What a Ruby method hands to the block of its call: `yield:store.open()`.
 pub const YIELD_PREFIX: &str = "yield:";
 /// Qualifier of a name alone in a Ruby block that runs on another object: `do:120:Shop::Row` has
