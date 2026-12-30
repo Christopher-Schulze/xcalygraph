@@ -624,6 +624,8 @@ Rust receivers that the receiver chains leave open are read as expressions with 
 
 Java, C#, Dart and Kotlin follow type arguments (`src/resolve/flow.rs`, for Dart also `src/resolve/dart_flow.rs`, for Kotlin `src/resolve/kotlin_flow.rs`): the elements of lists, arrays, maps, tuples and streams, the results of generic methods whose type parameters the receiver, an argument (`make(Row.class)`), a written `<Row>` or the result of a lambda tells, the parameters of lambdas by the function type that the callee takes, and the types that a class states above itself (`class Rows extends Base<Row>`). `src/extract/written_types.rs` keeps the types of fields and local names with their arguments. Tables name what collections, `Optional`, streams, LINQ, tasks and the hosting packages of .NET give and take. Calls are read in the order of the source, so that a chain goes on from the method that was found. In Dart this covers futures with and without `await`, function types (`void Function(Row)`), aliases of them, closures under a named argument (`onTap: (row) { .. }`), getters, methods that an extension adds and constants outside of a class. Such a receiver is inferred; an unknown argument ends the way without an answer.
 
+Values of Java, C# and Kotlin that are no path are read as expressions (`src/resolve/flow_expression.rs`): `wide ? row : other`, `??`, `?:`, casts, `new Row[] { .. }`, `new Two<>(row, page)`, tuples with the names of their parts, `if`, `when`, `switch` and `try` as values, `(from row in rows select row.Page)`, `row + other` of Kotlin. Branches give what they agree on, or the type above the others, and nothing where they differ. Patterns give their parts (`value is Frame { Sheet: var sheet }`, `Line(var row, _)`, `var (sheet, cell) = frame`), type parameters their bound (`where T : Row`), and `maker()` what the function in a field gives.
+
 In Kotlin (`src/extract/kotlin_values.rs`) this covers `it` and named or taken apart parameters of lambdas, also behind the brackets of a call; what a lambda gives back (`cats.map { it.dog }`, `groupBy`, `let`, `run`, `with`); properties and functions whose value alone states the type (`private val foxes = listOf(Fox())`, `by lazy { Fox() }`, `fun makeFox() = Fox()`); loops over lists and maps; bounds of type parameters; and checks (`if (pet is Cat)`, `pet is Cat && ..`, `when (pet) { is Cat -> .. }`, `if (pet !is Cat) return`), which prove a type exactly. A lambda with a receiver, of `apply`, `run`, `with` or of a function that declares `Fox.() -> Unit`, calls the members of that receiver before those of the class around it. An extension of `String` or another basic type is stated for a receiver of that type only, once classes have a method of the name.
 
 ## Query semantics
@@ -1084,7 +1086,7 @@ The retained timing artifacts and exact source identities are required when comp
 
 ### Relation accuracy
 
-Measured 2026-12-30 with extraction 395 and resolution 333. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
+Measured 2026-12-30 with extraction 396 and resolution 334. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
 
 Recall counts distinct reference pairs found. Exact and inferred count right/wrong claims, including compiler-confirmed targets whose caller remains unproven in the compiler index comparison. Unjudged counts explicit unknown verdicts outside precision. Files counts extracted files of all roles across the project. Oracle scope differs by language. SQL lacks a pinned run. Bash, Groovy, Kotlin and Scala lack comparable totals.
 
@@ -1097,8 +1099,8 @@ Recall counts distinct reference pairs found. Exact and inferred count right/wro
 | cobol | cobol-programming-course | 1036/1036 | 984/0 | 2/0 | 0 | 362 |
 | cpp | leveldb | 1140/1157 | 1969/0 | 774/2 | 4927 | 147 |
 | csharp | eshoponweb | 285/286 | 373/0 | 49/0 | 71 | 426 |
-| csharp | mediatr | 414/416 | 614/0 | 87/2 | 456 | 192 |
-| csharp | serilog † | 3307/3338 | 6009/0 | 1115/18 | 965 | 1052 |
+| csharp | mediatr | 414/416 | 614/0 | 87/2 | 457 | 192 |
+| csharp | serilog † | 3311/3338 | 6013/0 | 1117/18 | 968 | 1052 |
 | dart | http † | 2258/2276 | 3123/0 | 341/0 | 442 | 641 |
 | dart | shelf | 315/324 | 333/0 | 27/0 | 142 | 191 |
 | ejs | ejs-sample † | 8/8 | 8/0 | 0/0 | 0 | 8 |
@@ -1111,7 +1113,7 @@ Recall counts distinct reference pairs found. Exact and inferred count right/wro
 | fortran | json-fortran | 821/833 | 892/0 | 86/0 | 803 | 109 |
 | go | cobra | 619/619 | 2533/0 | 1/0 | 6 | 63 |
 | go | sqlc | 6035/6035 | 11018/0 | 676/0 | 98 | 852 |
-| java | gson | 2860/2862 | 7836/0 | 213/13 | 510 | 305 |
+| java | gson | 2860/2862 | 7836/0 | 213/13 | 512 | 305 |
 | java | guice † | 6885/6896 | 14687/0 | 4274/12 | 2395 | 752 |
 | javascript | axios | 192/201 | 723/0 | 0/0 | 298 | 511 |
 | javascript | express | 63/64 | 92/0 | 1/0 | 528 | 187 |

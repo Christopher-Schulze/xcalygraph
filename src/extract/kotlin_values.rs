@@ -11,6 +11,7 @@ use super::paired::Paired;
 use crate::domain::facts::{self, Binding, Facts, SourceIdentity, SourceIdentityKind};
 use crate::domain::filetype::FileType;
 use crate::domain::hash::{FastMap, FastSet};
+use crate::domain::type_text::list;
 
 /// Tokens of a type or an expression that are read, characters that are kept.
 const LONGEST_VALUE: usize = 256;
@@ -106,6 +107,8 @@ struct Reader<'t> {
     chains: String,
     /// Bindings of the reader whose type the value states.
     stated: Vec<(usize, String)>,
+    /// The bodies of `object : Row() { .. }` (`SourceIdentityKind::AnonymousBodies`).
+    bodies: String,
     /// Where `it` stands.
     its: Vec<usize>,
     found: Vec<Binding>,
@@ -118,6 +121,7 @@ pub(super) fn add(text: &str, spans: &Spans, facts: &mut Facts) {
         .collect();
     let mut reader = Reader {
         its,
+        bodies: String::new(),
         stated: Vec::new(),
         names: Names::new(code, FileType::Kotlin),
         fields: String::new(),
@@ -133,6 +137,7 @@ pub(super) fn add(text: &str, spans: &Spans, facts: &mut Facts) {
         chains,
         stated,
         found,
+        bodies,
         ..
     } = reader;
     for (index, written) in stated {
@@ -156,6 +161,7 @@ pub(super) fn add(text: &str, spans: &Spans, facts: &mut Facts) {
         super::call_arguments::push(facts, SourceIdentityKind::CallChains, chains);
     }
     let added: Vec<SourceIdentity> = [
+        (SourceIdentityKind::AnonymousBodies, bodies),
         (SourceIdentityKind::WrittenFields, fields),
         (SourceIdentityKind::WrittenLocals, locals),
     ]
@@ -192,7 +198,11 @@ impl<'t> Reader<'t> {
                 "{" => self.lambda_names(scopes, at),
                 "is" => self.checked(scopes, at),
                 "fun" => self.result(scopes, facts, at),
-                "val" | "var" => self.property(scopes, facts, at),
+                "object" => self.anonymous(at),
+                "val" | "var" => {
+                    self.reassigned(&known, facts, at);
+                    self.property(scopes, facts, at);
+                }
                 _ if matches!(self.names.code.at(at + 1), "(" | "{" | "<")
                     && self.names.code.is_word(at) =>
                 {
@@ -467,6 +477,69 @@ impl<'t> Reader<'t> {
         None
     }
 
+    /// `object : Row(1), Named { .. }`: calls in the body reach the class behind the colon.
+    fn anonymous(&mut self, at: usize) {
+        let code = &self.names.code;
+        if code.at(at + 1) != ":" || !code.is_word(at + 2) {
+            return;
+        }
+        let mut class = at + 2;
+        while code.at(class + 1) == "." && code.is_word(class + 2) {
+            class += 2;
+        }
+        let limit = at + 64;
+        let mut open = class + 1;
+        while open < limit && open < code.count() && code.at(open) != "{" {
+            open = if code.opens(open) {
+                code.behind(open)
+            } else {
+                open + 1
+            };
+        }
+        if code.at(open) != "{" || !code.opens(open) {
+            return;
+        }
+        let last = code.behind(open) - 1;
+        self.bodies.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\n",
+            code.start(open),
+            code.start(last) + 1,
+            code.line(open),
+            code.line(last),
+            code.at(class),
+        ));
+    }
+
+    /// `var pet: Pet = Cat()` that gets another value later is a `Pet`, no `Cat`.
+    fn reassigned(&mut self, known: &FastMap<(&str, u32), usize>, facts: &Facts, at: usize) {
+        const FURTHEST: usize = 512;
+        let code = &self.names.code;
+        let name = code.at(at + 1);
+        if code.at(at) != "var"
+            || code.at(at + 2) != ":"
+            || code.at(at + 4) != "="
+            || !code.is_word(at + 5)
+        {
+            return;
+        }
+        let Some(&index) = known.get(&(name, code.line(at + 1))) else {
+            return;
+        };
+        let (written, made) = (code.at(at + 3), code.at(at + 5));
+        if facts.bindings[index].type_name.as_str() != made || written == made {
+            return;
+        }
+        let again = (at + 6..(at + FURTHEST).min(code.count())).any(|at| {
+            code.at(at) == name
+                && code.at(at + 1) == "="
+                && code.at(at + 2) != "="
+                && !matches!(code.before(at, 1), "." | "val" | "var" | "(" | ",")
+        });
+        if again {
+            self.stated.push((index, written.to_owned()));
+        }
+    }
+
     /// `val cat = cats.first()`, `for (cat in cats)`, `val (cat, dog) = pair`.
     fn valued(&mut self, scopes: &Scopes<'_>, at: usize) {
         let code = &self.names.code;
@@ -502,8 +575,24 @@ impl<'t> Reader<'t> {
             }
             _ => return,
         };
-        let Some((Value::Path(mut path), _)) = self.value(source) else {
-            return;
+        let mut path = match self.value(source) {
+            Some((Value::Path(path), _)) => path,
+            // `val (cat, dog) = Pair(Cat(), Dog())`
+            Some((Value::Type(written), _)) if !item => {
+                let taken = written
+                    .split_once('<')
+                    .and_then(|(_, inner)| inner.strip_suffix('>'))
+                    .zip(whole)
+                    .and_then(|(inner, part)| Some((*list(inner).get(part)?).to_owned()));
+                if let (Some(taken), Some(range)) = (
+                    taken.filter(|taken| taken != "*"),
+                    self.names.introduced(at),
+                ) {
+                    self.bind(scopes, at, &Value::Type(taken), range);
+                }
+                return;
+            }
+            _ => return,
         };
         if item {
             path.push_str(&format!(".{}", facts::STEP_ITEM));

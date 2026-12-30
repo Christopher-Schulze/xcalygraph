@@ -33,6 +33,14 @@ mod ejs;
     feature = "lang-swift"
 ))]
 mod flow;
+#[cfg(any(
+    feature = "lang-java",
+    feature = "lang-csharp",
+    feature = "lang-dart",
+    feature = "lang-kotlin",
+    feature = "lang-swift"
+))]
+mod flow_expression;
 #[cfg(feature = "lang-fortran")]
 mod fortran;
 #[cfg(any(feature = "lang-c", feature = "lang-cpp", feature = "lang-objc"))]
@@ -151,7 +159,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 333;
+pub const RESOLVE_VERSION: u32 = 334;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -3651,7 +3659,11 @@ impl<'a> Index<'a> {
         let call_chains = facts.call_chains();
         // The method that a call with another one behind it was found to run.
         let mut called: HashMap<u32, (u32, Confidence)> = HashMap::default();
-        #[cfg(any(feature = "lang-java", feature = "lang-groovy"))]
+        #[cfg(any(
+            feature = "lang-java",
+            feature = "lang-groovy",
+            feature = "lang-kotlin"
+        ))]
         let bodies = self.anonymous_bodies(file);
         let styled = facts
             .imports
@@ -4445,6 +4457,13 @@ impl<'a> Index<'a> {
                 && reference.kind == RefKind::Call
                 && !matches!(outcome, Outcome::Targets(..))
                 && let Some(member) = self.php_enum_member(file, imports, reference)
+            {
+                outcome = member;
+            }
+            #[cfg(feature = "lang-kotlin")]
+            if file_type == Some(FileType::Kotlin)
+                && reference.kind == RefKind::Call
+                && let Some(member) = self.anonymous_member(file, imports, reference, &bodies)
             {
                 outcome = member;
             }

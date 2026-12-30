@@ -161,7 +161,10 @@ impl Reader<'_> {
             }
             start += 1;
         }
-        let (value, end) = self.value(start)?;
+        let found = self
+            .value(start)
+            .filter(|&(_, end)| matches!(self.code.at(end), "," | ")" | ";"));
+        let (value, end) = found.or_else(|| self.expression(start))?;
         let ends = if block {
             self.code.at(end) == ";" && self.code.at(end + 1) == "}"
         } else {
@@ -170,12 +173,37 @@ impl Reader<'_> {
         ends.then_some((start, value))
     }
 
+    /// The text of a value that is no path: `(row, page: row.Page)`, `open ? row : other`.
+    fn expression(&self, start: usize) -> Option<(String, usize)> {
+        const LONGEST: usize = 200;
+        let code = &self.code;
+        let mut at = start;
+        while at < code.count()
+            && at < start + LONGEST
+            && !matches!(code.at(at), "," | ")" | ";" | "}")
+        {
+            at = if code.opens(at) {
+                code.behind(at)
+            } else {
+                at + 1
+            };
+        }
+        let text = code.text.get(code.start(start)..code.start(at))?.trim_end();
+        let read = code.at(start) == "(" || text.contains(" ? ") || text.contains("??");
+        let plain = text.len() <= LONGEST && !text.contains(['"', '\'', '{', '\t']);
+        (read && plain).then(|| (facts::normalize_space(text), at))
+    }
+
     /// `Row::page` behind the `::` that ends at `at`.
     fn reference(&self, at: usize) -> Option<(usize, String)> {
-        let class = at - 2;
+        // `Map.Entry::getValue`
+        let mut class = at - 2;
+        while class > 2 && self.code.at(class - 1) == "." && self.code.is_word(class - 2) {
+            class -= 2;
+        }
         let alone = class > 0 && matches!(self.code.at(class - 1), "(" | ",");
         alone.then(|| {
-            let (class_name, method) = (self.code.at(class), self.code.at(at + 1));
+            let (class_name, method) = (self.code.at(at - 2), self.code.at(at + 1));
             (class, format!("{class_name}::{method}"))
         })
     }
@@ -287,7 +315,17 @@ mod tests {
             // Neither a path nor one value.
             (FileType::Java, "a.map(b -> b + 1);", ""),
             (FileType::Java, "a.map(b -> { b.c(); return b; });", ""),
-            (FileType::Java, "a.map(b -> b ? c : d);", ""),
+            (
+                FileType::Java,
+                "a.map(b -> b ? c : d);",
+                "2\t=>0\t11:1:b ? c : d\n",
+            ),
+            (
+                FileType::CSharp,
+                "a.f(b => (b, c: b.d));",
+                "2\t=>0\t9:1:(b, c: b.d)\n",
+            ),
+            (FileType::Java, "a.f(B.C::d);", "2\t=>0\t4:1:C::d\n"),
             (FileType::CSharp, "if (a >= b) f();", ""),
             (FileType::CSharp, "a switch { b => c };", ""),
         ] {
@@ -313,6 +351,8 @@ mod tests {
             "-> { return a; ",
             "a.b().",
             "a[",
+            "f(a -> (b, ",
+            "f(a -> b ? c : ",
         ] {
             for language in [FileType::Java, FileType::CSharp] {
                 read(language, &text.repeat(20_000));

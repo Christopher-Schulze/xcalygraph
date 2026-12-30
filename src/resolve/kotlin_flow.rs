@@ -119,18 +119,28 @@ pub(super) fn bound<'t>(header: &'t str, name: &str, variable: &str) -> Option<&
             .find(|&at| header[at..].starts_with('<'))?,
     };
     let close = super::chains::closing(header.as_bytes(), open, b'<', b'>')?;
-    list(&header[open + 1..close]).into_iter().find_map(|part| {
-        let (named, bound) = part.split_once(':')?;
-        (named.split_whitespace().next_back() == Some(variable)).then(|| bound.trim())
-    })
+    // `fun <T> open(row: T) where T : Row`
+    let clause = header
+        .split_once(" where ")
+        .map_or("", |(_, clause)| clause);
+    let clause = clause.split(['=', '{']).next().unwrap_or(clause);
+    list(&header[open + 1..close])
+        .into_iter()
+        .chain(list(clause))
+        .find_map(|part| {
+            let (named, bound) = part.split_once(':')?;
+            (named.split_whitespace().next_back() == Some(variable)).then(|| bound.trim())
+        })
 }
 
 /// `Fox` and `.dog` of `(pet as Fox).dog`.
 pub(super) fn cast(path: &str) -> Option<(&str, &str)> {
     path.starts_with('(').then_some(())?;
     let close = super::chains::closing(path.as_bytes(), 0, b'(', b')')?;
-    let (_, written) = path[1..close].split_once(" as ")?;
-    let written = written.strip_prefix('?').unwrap_or(written).trim_start();
+    let inner = &path[1..close];
+    let (_, written) = inner
+        .split_once(" as? ")
+        .or_else(|| inner.split_once(" as "))?;
     let rest = path[close + 1..].trim_start_matches(['?', '!']);
     (!rest.contains(['(', '[', '{'])).then_some((written, rest))
 }
@@ -288,7 +298,7 @@ pub(super) fn member(value: &str, name: &str, given: Option<&str>) -> Option<Str
             "Map<{},List<{one}>>",
             given.as_deref().unwrap_or("?")
         )),
-        "partition" => Some(format!("(List<{one}>,List<{one}>)")),
+        "partition" => Some(format!("Pair<List<{one}>,List<{one}>>")),
         "chunked" | "windowed" => Some(format!("List<List<{one}>>")),
         "zip" | "zipWithNext" => None,
         "flatten" => Some(format!("List<{}>", element(one)?)),

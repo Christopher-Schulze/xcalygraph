@@ -98,16 +98,20 @@ pub(super) fn add(language: FileType, text: &str, spans: &Spans, facts: &mut Fac
     let known: FastSet<(&str, u32)> = facts
         .bindings
         .iter()
+        // `for (var row : rows)`: the reader keeps the word alone.
+        .filter(|binding| binding.type_name.as_str() != "var")
         .map(|binding| (binding.name.as_str(), binding.line))
         .collect();
     let scopes = Scopes::new(spans);
     let mut found: Vec<Binding> = Vec::new();
+    let mut replaced: FastSet<(&str, u32)> = FastSet::default();
     for at in 0..names.code.count() {
         let name = names.code.at(at);
-        if !names.code.is_word(at)
-            || !read.contains(name)
-            || known.contains(&(name, names.code.line(at)))
-        {
+        if !names.code.is_word(at) || !read.contains(name) {
+            continue;
+        }
+        let several = names.several_type(at);
+        if several.is_none() && known.contains(&(name, names.code.line(at))) {
             continue;
         }
         let Some((from, to)) = names.introduced(at).filter(|(from, to)| from < to) else {
@@ -130,13 +134,13 @@ pub(super) fn add(language: FileType, text: &str, spans: &Spans, facts: &mut Fac
         ) else {
             continue;
         };
-        let written = names.written_type(at);
+        let written = several.or_else(|| names.written_type(at).map(str::to_owned));
+        replaced.insert((name, names.code.line(at)));
         found.push(Binding {
             scope: Some(scope),
             name: name.into(),
             declared: written.is_some(),
             type_name: written
-                .map(str::to_owned)
                 .or_else(|| names.value(at))
                 .unwrap_or_else(|| facts::HIDING_BINDING.to_owned())
                 .into(),
@@ -146,6 +150,10 @@ pub(super) fn add(language: FileType, text: &str, spans: &Spans, facts: &mut Fac
         });
     }
     if !found.is_empty() {
+        let kept = |binding: &Binding| {
+            !replaced.contains(&(binding.name.as_str(), binding.line)) || binding.scope.is_none()
+        };
+        facts.bindings.retain(kept);
         facts.bindings.extend(found);
         facts.bindings.sort_by_key(|binding| binding.line);
     }
@@ -376,7 +384,18 @@ impl<'t> Names<'t> {
         {
             return Some(value);
         }
-        if self.code.at(at + 1) != "=" || !self.code.is_word(at + 2) {
+        if matches!(self.language, FileType::Java | FileType::CSharp)
+            && let Some(value) = self.taken_apart(at)
+        {
+            return Some(value);
+        }
+        if self.code.at(at + 1) != "=" {
+            return None;
+        }
+        if let Some(value) = self.expression(at + 2) {
+            return Some(value);
+        }
+        if !self.code.is_word(at + 2) {
             return None;
         }
         let from = self.code.start(at + 2);
@@ -419,6 +438,197 @@ impl<'t> Names<'t> {
         ) && !word.starts_with(|ch: char| ch.is_ascii_digit());
         (plain && text.len() <= LONGEST && !text.contains(['"', '\'', '{']))
             .then(|| format!("{}{text}", facts::TYPEOF_PREFIX))
+    }
+
+    /// `typeof:(open ? row : other)` for a value that is no path; texts are left empty.
+    fn expression(&self, first: usize) -> Option<String> {
+        const LONGEST: usize = 240;
+        if self.language == FileType::Swift {
+            return None;
+        }
+        let end = match self.language {
+            FileType::Kotlin => self.line_end(first - 1),
+            _ => self.value_end(first - 1),
+        };
+        if end.saturating_sub(self.code.start(first)) > 2 * LONGEST {
+            return None;
+        }
+        let mut text = String::new();
+        let mut at = first;
+        let mut path = true;
+        while at < self.code.count() && self.code.start(at) < end {
+            let word = self.code.at(at);
+            let gap = at > first && self.behind(at - 1) < self.code.start(at);
+            if gap {
+                text.push(' ');
+            }
+            path &= self.code.is_word(at) && !gap
+                || matches!(
+                    word,
+                    "." | "(" | ")" | "[" | "]" | "!" | "?" | "," | "<" | ">" | ":"
+                );
+            if word.starts_with(['"', '\'']) {
+                text.push_str("\"\"");
+            } else {
+                text.push_str(word);
+            }
+            at += 1;
+        }
+        let word = self.code.at(first);
+        let read = !path
+            || matches!(
+                word,
+                "(" | "[" | "new" | "if" | "when" | "switch" | "try" | "await" | "from"
+            );
+        let empty = matches!(
+            word,
+            "null" | "true" | "false" | "default" | "throw" | "typeof"
+        ) || word
+            .starts_with(|ch: char| ch.is_ascii_digit() || matches!(ch, '"' | '\'' | '-' | '{'));
+        (read && !empty && text.len() <= LONGEST).then(|| format!("{}{text}", facts::TYPEOF_PREFIX))
+    }
+
+    /// The place of a `var row` in the pattern around it: `((Square)null).#part0` in `case
+    /// Square(var row, _)`, `shape.Row` in `shape is { Row: var row }`; and an item of a list in
+    /// `for (var row : rows)`.
+    fn taken_apart(&self, at: usize) -> Option<String> {
+        let mut first = at.checked_sub(1)?;
+        let around = self.inside[at];
+        // `var (row, page) = load()`
+        if around < at && self.code.at(around) == "(" && self.outer_word(around) == "var" {
+            let sign = self.code.behind(around);
+            if self.code.at(sign) != "=" || self.inside[around] == around {
+                return None;
+            }
+            let place = (around + 1..at)
+                .filter(|&at| self.inside[at] == around && self.code.at(at) == ",")
+                .take(16)
+                .count();
+            let value = self.expression(sign + 1).or_else(|| {
+                let text = self
+                    .code
+                    .text
+                    .get(self.code.start(sign + 1)..self.value_end(sign))?;
+                let text = facts::normalize_space(text);
+                let plain = text.len() <= 160 && !text.contains(['"', '\'', '{']);
+                plain.then(|| format!("{}{}", facts::TYPEOF_PREFIX, text.trim_end()))
+            })?;
+            return Some(format!("{value}.{}{place}", facts::STEP_PART));
+        }
+        // `from row in rows let page = row.Page select page`
+        if self.code.at(first) == "let" && self.language == FileType::CSharp {
+            let from = self.code.start(at + 2);
+            let mut last = at + 2;
+            while self.code.is_word(last) && self.code.at(last + 1) == "." {
+                last += 2;
+            }
+            let path = self.code.text.get(from..self.behind(last))?;
+            let whole = matches!(
+                self.code.at(last + 1),
+                "from" | "where" | "select" | "orderby" | "let" | "join" | "group"
+            );
+            return whole.then(|| format!("{}{path}", facts::TYPEOF_PREFIX));
+        }
+        if self.code.at(first) != "var" {
+            return None;
+        }
+        let mut open = self.inside[at];
+        if self.code.at(at + 1) == ":" && self.code.before(open, 1) == "for" {
+            let end = self.code.behind(open).checked_sub(1)?;
+            let text = self
+                .code
+                .text
+                .get(self.code.start(at + 2)..self.code.start(end))?;
+            let text = facts::normalize_space(text);
+            let plain = text.len() <= 160 && !text.contains(['"', '\'', '{']);
+            return plain.then(|| {
+                format!(
+                    "{}{}.{}",
+                    facts::TYPEOF_PREFIX,
+                    text.trim_end(),
+                    facts::STEP_ITEM
+                )
+            });
+        }
+        let mut steps = String::new();
+        for _ in 0..8 {
+            if open >= first {
+                return None;
+            }
+            let named = self.code.before(first, 1) == ":";
+            let step = match self.code.at(open) {
+                "{" | "(" if named => {
+                    let last = first.checked_sub(2)?;
+                    let mut name = last;
+                    while name >= 2 && self.code.at(name - 1) == "." {
+                        name -= 2;
+                    }
+                    format!(
+                        ".{}",
+                        self.code
+                            .text
+                            .get(self.code.start(name)..self.behind(last))?
+                    )
+                }
+                "(" => {
+                    let place = (open + 1..first)
+                        .filter(|&at| self.inside[at] == open && self.code.at(at) == ",")
+                        .take(16)
+                        .count();
+                    format!(".{}{place}", facts::STEP_PART)
+                }
+                "[" => "[0]".to_owned(),
+                _ => return None,
+            };
+            steps.insert_str(0, &step);
+            let mut start = open;
+            let class = open.checked_sub(1)?;
+            let typed = self.code.is_word(class)
+                && self.code.at(class).starts_with(char::is_uppercase)
+                && self.code.at(open) != "[";
+            if typed {
+                start = class;
+                while start >= 2 && self.code.at(start - 1) == "." {
+                    start -= 2;
+                }
+                let written = self
+                    .code
+                    .text
+                    .get(self.code.start(start)..self.behind(class))?;
+                let pattern = matches!(
+                    self.code.before(start, 1),
+                    "is" | "instanceof"
+                        | "case"
+                        | ","
+                        | "("
+                        | "{"
+                        | "["
+                        | ":"
+                        | "and"
+                        | "or"
+                        | "not"
+                );
+                return pattern
+                    .then(|| format!("{}(({written})null){steps}", facts::TYPEOF_PREFIX));
+            }
+            if self.code.before(start, 1) == "is" {
+                let last = start.checked_sub(2)?;
+                let mut name = last;
+                while name >= 2 && self.code.at(name - 1) == "." && self.code.is_word(name - 2) {
+                    name -= 2;
+                }
+                let path = self
+                    .code
+                    .text
+                    .get(self.code.start(name)..self.behind(last))?;
+                let whole =
+                    self.code.is_word(name) && !matches!(self.code.before(name, 1), "." | ")");
+                return whole.then(|| format!("{}{path}{steps}", facts::TYPEOF_PREFIX));
+            }
+            first = start;
+            open = self.inside[start];
+        }
+        None
     }
 
     /// An item of a list of C#: `from row in rows`, `rows.TryGetValue(key, out var row)`.
@@ -470,6 +680,9 @@ impl<'t> Names<'t> {
 
     /// The bytes between which the name at `at` stands for a new value.
     pub(super) fn introduced(&self, at: usize) -> Option<(usize, usize)> {
+        if self.several_type(at).is_some() {
+            return Some((self.value_end(at + 1), self.block_end(at)));
+        }
         if matches!(self.code.before(at, 1), "." | "::" | "@" | "?.") {
             return None;
         }
@@ -477,6 +690,57 @@ impl<'t> Names<'t> {
             FileType::Kotlin => self.kotlin(at),
             FileType::Swift => self.swift(at),
             _ => self.typed(at),
+        }
+    }
+
+    /// The type of a name that the readers of types leave out: `Row[]` of `Row... rows` in Java,
+    /// `(Row row, int)` in front of a name of C#.
+    fn several_type(&self, at: usize) -> Option<String> {
+        let last = at.checked_sub(1)?;
+        let next = self.code.at(at + 1);
+        match self.language {
+            FileType::Java if self.code.at(last) == "." && next == ")" => {
+                let dots = at >= 4 && (at - 3..at).all(|at| self.code.at(at) == ".");
+                let class = dots.then(|| at - 4)?;
+                let plain =
+                    self.code.is_word(class) && self.code.at(class).starts_with(char::is_uppercase);
+                plain.then(|| format!("{}[]", self.code.at(class)))
+            }
+            FileType::CSharp if self.code.at(last) == ")" => {
+                if !matches!(next, "," | ")" | "=" | ";") || self.code.at(at + 2) == ">" {
+                    return None;
+                }
+                let open = self.code.partner[last] as usize;
+                let parts = (open < last).then(|| self.code.arguments(open))?;
+                let typed = |part: &std::ops::Range<usize>| {
+                    self.code.is_word(part.start)
+                        && part.clone().all(|at| {
+                            self.code.is_word(at)
+                                || matches!(
+                                    self.code.at(at),
+                                    "." | "<" | ">" | "?" | "[" | "]" | ","
+                                )
+                        })
+                };
+                let declares = matches!(
+                    self.code.before(open, 1),
+                    "(" | ","
+                        | "{"
+                        | "}"
+                        | ";"
+                        | "in"
+                        | "readonly"
+                        | "private"
+                        | "public"
+                        | "static"
+                );
+                let whole = declares && (2..=8).contains(&parts.len()) && parts.iter().all(typed);
+                let text = whole
+                    .then(|| self.code.text.get(self.code.start(open)..self.behind(last)))
+                    .flatten()?;
+                (text.len() <= 160).then(|| facts::normalize_space(text))
+            }
+            _ => None,
         }
     }
 
@@ -862,8 +1126,13 @@ impl<'t> Names<'t> {
     /// The bracket in `shape is Square { Fox: var row }`, whose names hold around it.
     fn is_pattern(&self, open: usize) -> bool {
         let tests = |word: &str| matches!(word, "is" | "case" | "and" | "or" | "not" | ":");
+        // `Square { Row: var row } => row.Open()` in a `switch`
+        let last = self.code.behind(open);
+        let arm = self.code.at(last) == "=" && self.code.at(last + 1) == ">"
+            || self.code.at(last) == "when";
         self.language == FileType::CSharp
-            && (tests(self.code.before(open, 1))
+            && (arm && self.code.at(open) == "{"
+                || tests(self.code.before(open, 1))
                 || self.code.is_word(open.saturating_sub(1)) && tests(self.code.before(open, 2)))
     }
 
@@ -967,7 +1236,7 @@ mod tests {
             (
                 Java,
                 "{ for (var row : rows) row.go(); row.go(); }",
-                &["|: rows) row.go()"],
+                &["typeof:rows.#item|: rows) row.go()"],
             ),
             (
                 Java,
@@ -987,12 +1256,12 @@ mod tests {
             (
                 CSharp,
                 "{ return o is Pair { Left: var row } ? row.Go() : 0; }",
-                &["|} ? row.Go() : 0;"],
+                &["typeof:((Pair)null).Left|} ? row.Go() : 0;"],
             ),
             (
                 CSharp,
                 "{ var (row, at) = f(); row.Go(); }",
-                &["|; row.Go();"],
+                &["typeof:f().#part0|; row.Go();"],
             ),
             (
                 CSharp,
@@ -1114,6 +1383,16 @@ mod tests {
             "val (row, ",
             "row.a = row; ",
             "case .a(let row), ",
+            "var (row, b) = (",
+            "for (var row : ",
+            "Row... row, ",
+            "(Row row, int b) row, ",
+            "is A { B: { C: var row ",
+            "let row = a.b select ",
+            "object : Row() { ",
+            "var row: Row = Dog(); row = ",
+            "var row = (Row) ",
+            "val row = if (a) ",
             "let (row, b) = (A(), ",
             "for (row, b) in a.",
         ] {
