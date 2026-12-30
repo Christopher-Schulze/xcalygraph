@@ -142,6 +142,7 @@ impl<'a> Index<'a> {
             .collect();
         calls.retain(|call| {
             named.contains(call.name)
+                || call.receiver.starts_with(facts::HANDED_DEFAULT)
                 || call.name == "initialize" && named.contains("new")
                 // `import { open as start }`, a function that makes objects.
                 || self.is_ecmascript(call.file)
@@ -197,7 +198,10 @@ impl<'a> Index<'a> {
     fn handed_by(&self, call: &Call<'a>) -> Vec<((u32, &'a str), Ids)> {
         let mut found = Vec::new();
         let role = |file: u32| self.input.files[file as usize].role;
-        let callees = if self.is_ecmascript(call.file) {
+        let own = call.receiver.strip_prefix(facts::HANDED_DEFAULT);
+        let callees = if let Some(function) = own.and_then(|own| own.parse::<u32>().ok()) {
+            smallvec::smallvec![self.base[call.file as usize] + function]
+        } else if self.is_ecmascript(call.file) {
             self.js_callees(call)
         } else if self.file_type(call.file) == Some(FileType::Php) {
             self.php_callees(call)
@@ -227,6 +231,17 @@ impl<'a> Index<'a> {
             }
         }
         found
+    }
+
+    /// Whether `name` is a parameter without a type of a function around a place.
+    pub(super) fn is_untyped_parameter(&self, file: u32, scope: Option<u32>, name: &str) -> bool {
+        let base = self.base[file as usize];
+        self.facts(file).is_some_and(|facts| {
+            super::scope_chain(facts, scope).any(|local| {
+                let taken = self.takes.get(&(base + local));
+                taken.is_some_and(|taken| taken.iter().any(|(_, known)| *known == name))
+            })
+        })
     }
 
     /// The types of a value of such a line.

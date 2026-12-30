@@ -23,6 +23,25 @@
 (class_declaration name: (identifier) @name) @definition.class
 ; `const Store = class extends Base {}` declares a class like any other.
 (variable_declarator name: (identifier) @name value: (class)) @definition.class
+; `module.exports = class Store {}`, `module.exports = class {}` and `exports.Store = class {}`.
+((expression_statement (assignment_expression
+  left: (member_expression object: (identifier) @_module property: (property_identifier) @_exports)
+  right: (class name: (identifier) @name) @definition.class)) @_top
+  (#eq? @_module "module") (#eq? @_exports "exports") (#parent? @_top "program"))
+((expression_statement (assignment_expression
+  left: (member_expression object: (identifier) @_module property: (property_identifier) @name)
+  right: (class !name) @definition.class)) @_top
+  (#eq? @_module "module") (#eq? @name "exports") (#parent? @_top "program"))
+((expression_statement (assignment_expression
+  left: (member_expression object: (identifier) @_exports property: (property_identifier) @name)
+  right: (class)) @definition.class) @_top
+  (#eq? @_exports "exports") (#parent? @_top "program"))
+((expression_statement (assignment_expression
+  left: (member_expression
+    object: (member_expression object: (identifier) @_module property: (property_identifier) @_exports)
+    property: (property_identifier) @name)
+  right: (class)) @definition.class) @_top
+  (#eq? @_module "module") (#eq? @_exports "exports") (#parent? @_top "program"))
 ; The name of an exported function expression is private to its body.
 ((expression_statement (assignment_expression
   left: (member_expression object: (identifier) @_module property: (property_identifier) @_exports)
@@ -60,6 +79,32 @@
 (method_definition name: (private_property_identifier) @name) @definition.method
 
 (class_declaration (class_heritage (identifier) @name @reference.inherit))
+((expression_statement (assignment_expression
+  left: (member_expression object: (identifier) @_module property: (property_identifier) @_exports)
+  right: (class (class_heritage (identifier) @name @reference.inherit)))) @_top
+  (#eq? @_module "module") (#eq? @_exports "exports") (#parent? @_top "program"))
+((expression_statement (assignment_expression
+  left: (member_expression object: (identifier) @_exports)
+  right: (class (class_heritage (identifier) @name @reference.inherit)))) @_top
+  (#eq? @_exports "exports") (#parent? @_top "program"))
+((expression_statement (assignment_expression
+  left: (member_expression
+    object: (member_expression object: (identifier) @_module property: (property_identifier) @_exports))
+  right: (class (class_heritage (identifier) @name @reference.inherit)))) @_top
+  (#eq? @_module "module") (#eq? @_exports "exports") (#parent? @_top "program"))
+((expression_statement (assignment_expression
+  left: (member_expression object: (identifier) @_module property: (property_identifier) @_exports)
+  right: (class (class_heritage (member_expression object: (_) @qualifier property: (property_identifier) @name) @reference.inherit)))) @_top
+  (#eq? @_module "module") (#eq? @_exports "exports") (#parent? @_top "program"))
+((expression_statement (assignment_expression
+  left: (member_expression object: (identifier) @_exports)
+  right: (class (class_heritage (member_expression object: (_) @qualifier property: (property_identifier) @name) @reference.inherit)))) @_top
+  (#eq? @_exports "exports") (#parent? @_top "program"))
+((expression_statement (assignment_expression
+  left: (member_expression
+    object: (member_expression object: (identifier) @_module property: (property_identifier) @_exports))
+  right: (class (class_heritage (member_expression object: (_) @qualifier property: (property_identifier) @name) @reference.inherit)))) @_top
+  (#eq? @_module "module") (#eq? @_exports "exports") (#parent? @_top "program"))
 (variable_declarator value: (class (class_heritage (identifier) @name @reference.inherit)))
 (variable_declarator value: (class (class_heritage (member_expression object: (_) @qualifier property: (property_identifier) @name) @reference.inherit)))
 (class_declaration (class_heritage (member_expression object: (_) @qualifier property: (property_identifier) @name) @reference.inherit))

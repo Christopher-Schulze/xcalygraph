@@ -12,6 +12,9 @@ const FAR: usize = 200;
 /// Tokens of a body in which the one `return` is looked for.
 const LONGEST_BODY: usize = 400;
 
+/// Position, name and type of a field.
+pub(super) type WrittenField<'s> = (usize, &'s str, String);
+
 /// Body of an arrow function and what stands in front of it.
 struct Arrow {
     parameters: std::ops::Range<usize>,
@@ -221,7 +224,7 @@ impl<'s> Reader<'s, '_> {
     }
 
     /// `T` of `interface Type<T> { new (id: number): T }`.
-    pub(super) fn construct_signature(&self, keyword: usize) -> Option<(usize, &'s str, String)> {
+    pub(super) fn construct_signature(&self, keyword: usize) -> Option<WrittenField<'s>> {
         let open = self.body_of(keyword)?;
         let close = self.closing(open)?;
         let at = (open + 1..close.min(open + 1 + LONGEST_BODY))
@@ -239,7 +242,7 @@ impl<'s> Reader<'s, '_> {
     }
 
     /// The members `[key]: Row` of a class or interface, whose key is a constant.
-    pub(super) fn computed_members(&self, keyword: usize) -> Option<Vec<(usize, &'s str, String)>> {
+    pub(super) fn computed_members(&self, keyword: usize) -> Option<Vec<WrittenField<'s>>> {
         let open = self.body_of(keyword)?;
         let close = self.closing(open)?;
         let mut found = Vec::new();
@@ -286,7 +289,7 @@ impl<'s> Reader<'s, '_> {
 
     /// The fields of a class without a type whose value a call or chain gives:
     /// `private rows = signal(new Rows())`.
-    pub(super) fn field_values(&self, keyword: usize) -> Option<Vec<(usize, &'s str, String)>> {
+    pub(super) fn field_values(&self, keyword: usize) -> Option<Vec<WrittenField<'s>>> {
         let open = self.body_of(keyword)?;
         let close = self.closing(open)?;
         let mut found = Vec::new();
@@ -437,6 +440,66 @@ impl<'s> Reader<'s, '_> {
         }
         names.retain(|(_, value)| value.len() <= LONGEST_VALUE);
         names
+    }
+
+    /// The names of the parameters between `open` and `close` that only a default value types:
+    /// `(log = new Log(), { row = first } = {})`, and those that are fields of a class as well.
+    pub(super) fn default_values(
+        &self,
+        open: usize,
+        close: usize,
+    ) -> (Vec<(usize, String)>, Vec<WrittenField<'s>>) {
+        const MODIFIERS: [&str; 5] = ["public", "private", "protected", "readonly", "override"];
+        let mut names = Vec::new();
+        let mut fields = Vec::new();
+        let value = |name: usize, end: usize| {
+            let sign = self.after(name);
+            let first = self.after(sign);
+            let given = self.text(sign) == "=" && !self.arrow(sign);
+            let (value, last) = given.then(|| self.written_value(first))??;
+            let next = self.after(last);
+            (next == end || self.text(next) == ",").then_some(value)
+        };
+        let mut at = self.after(open);
+        while at < close {
+            let mut field = false;
+            while MODIFIERS.contains(&self.text(at))
+                && self
+                    .tokens
+                    .get(self.after(at))
+                    .is_some_and(|next| next.kind == Tok::Word)
+            {
+                field = true;
+                at = self.after(at);
+            }
+            if self.text(at) == "{"
+                && let Some(end) = self.closing(at)
+            {
+                let mut member = self.after(at);
+                while member < end && self.text(self.after(end)) != ":" {
+                    let name = match self.text(self.after(member)) {
+                        ":" => self.after(self.after(member)),
+                        _ => member,
+                    };
+                    names.extend(value(name, end).map(|value| (name, value)));
+                    member = self.behind_comma(member, end);
+                }
+            } else if self.tokens[at].kind == Tok::Word
+                && let Some(value) = value(at, close)
+            {
+                if field {
+                    let written = match value.strip_prefix("(_ as ") {
+                        Some(class) => class.trim_end_matches(')').to_owned(),
+                        None => format!("{}{value}", facts::TYPEOF_PREFIX),
+                    };
+                    let position = self.tokens[at].start as usize;
+                    fields.push((position, self.text(at), written));
+                }
+                names.push((at, value));
+            }
+            at = self.behind_comma(at, close);
+        }
+        (names, fields)
     }
 
     /// First token of the chain of names and calls that ends at `last`.

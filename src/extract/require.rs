@@ -8,13 +8,22 @@ use crate::domain::facts::{Import, MODULE_VALUE, SourceIdentity, SourceIdentityK
 use crate::domain::hash::{FastMap, FastSet};
 use crate::domain::name::Name;
 
+/// `const run = require("./run")`.
+struct Alias<'s> {
+    name: &'s str,
+    spec: &'s str,
+    /// In a function, which loads the module when it runs.
+    inner: bool,
+    fixed: bool,
+}
+
 /// The value of an export, as far as the source names it.
 #[derive(Clone, Copy)]
 enum Value<'s> {
     Local(&'s str),
     Module(&'s str),
     Member(&'s str, &'s str),
-    /// The function expression starting at this byte.
+    /// The function or class expression starting at this byte.
     Function(usize),
 }
 
@@ -298,11 +307,43 @@ impl<'s> Reader<'s> {
         }
     }
 
+    /// Whether the brace at `open` is the body of a class or an object literal.
+    fn holds_members(&self, open: usize) -> bool {
+        const HEADER: usize = 24;
+        if self.text(open) != "{" {
+            return false;
+        }
+        if matches!(
+            self.before(open),
+            "=" | "(" | "," | ":" | "[" | "?" | "|" | "&" | "return" | "default"
+        ) {
+            return true;
+        }
+        (open.saturating_sub(HEADER)..open)
+            .rev()
+            .take_while(|&at| !matches!(self.text(at), ";" | "{" | "}"))
+            .any(|at| self.text(at) == "class" && self.before(at) != ".")
+    }
+
     fn modules(&self) -> Option<Modules<'s>> {
         let mut found = Modules::default();
-        let mut aliases: Vec<(&'s str, &'s str)> = Vec::new();
+        let mut aliases: Vec<Alias<'s>> = Vec::new();
+        // `eval` can change what the file exports and every name but a constant.
+        let mut evaluates = false;
+        let mut open: Vec<usize> = Vec::new();
+        // `require = require("esm")(module)`: what stands before is loaded already.
+        let mut replaced = false;
         for at in 0..self.tokens.len() {
             let word = self.text(at);
+            match word {
+                // `${` of a template closes with a brace as well.
+                _ if self.tokens[at].kind == Tok::RawStr && word.ends_with("${") => open.push(at),
+                "(" | "[" | "{" => open.push(at),
+                ")" | "]" | "}" => {
+                    open.pop();
+                }
+                _ => {}
+            }
             if self.tokens[at].kind == Tok::Word
                 && matches!(word, "eval" | "with" | "import" | "export" | "require")
             {
@@ -311,12 +352,24 @@ impl<'s> Reader<'s> {
                 }
                 let next = self.text(at + 1);
                 match word {
-                    "eval" => return None,
-                    "with" if next == "(" => return None,
+                    "eval" => evaluates = true,
+                    "with" if next == "(" => {
+                        // `with(alias, build) {` declares a method in a class or an object.
+                        if !open.last().is_some_and(|&open| self.holds_members(open)) {
+                            return None;
+                        }
+                    }
                     "import" if self.starts_statement(at) && !matches!(next, "(" | ".") => {
                         return None;
                     }
                     "export" if self.starts_statement(at) => return None,
+                    "require"
+                        if next == "="
+                            && !self.binds[at]
+                            && !matches!(self.before(at), "let" | "const" | "var") =>
+                    {
+                        replaced = true;
+                    }
                     // A `require` of the file's own loads what it likes.
                     "require"
                         if self.binds[at]
@@ -328,7 +381,8 @@ impl<'s> Reader<'s> {
                     _ => {}
                 }
             }
-            if let Some((spec, after)) = self.required(at)
+            if !replaced
+                && let Some((spec, after)) = self.required(at)
                 && self.assigns(at.wrapping_sub(1))
                 && at >= 3
             {
@@ -336,8 +390,11 @@ impl<'s> Reader<'s> {
             }
         }
         found.bound.sort_unstable();
-        found.stable = self.stable(aliases);
-        self.exports(&mut found);
+        aliases.retain(|alias| alias.fixed || !evaluates);
+        found.stable = self.stable(&aliases);
+        if !evaluates {
+            self.exports(&mut found);
+        }
         Some(found)
     }
 
@@ -425,7 +482,7 @@ impl<'s> Reader<'s> {
         spec: &'s str,
         after: usize,
         found: &mut Modules<'s>,
-        aliases: &mut Vec<(&'s str, &'s str)>,
+        aliases: &mut Vec<Alias<'s>>,
     ) {
         let declares = |at: usize| matches!(self.before(at), "let" | "const" | "var" | ",");
         let member = self.text(after) == ".";
@@ -435,8 +492,15 @@ impl<'s> Reader<'s> {
         }
         if self.tokens[last].kind == Tok::Word && declares(last) {
             found.bound.push(self.tokens[last].start as usize);
-            if self.depth[last] == 0 && !member {
-                aliases.push((self.text(last), spec));
+            // `if (small) { var run = require("./small"); }` holds behind the block, or does not.
+            let inner = self.depth[last] > 0;
+            if !member && !(inner && self.before(last) == "var") {
+                aliases.push(Alias {
+                    name: self.text(last),
+                    spec,
+                    inner,
+                    fixed: self.before(last) == "const",
+                });
             }
             return;
         }
@@ -481,12 +545,34 @@ impl<'s> Reader<'s> {
         at.min(end)
     }
 
-    /// The aliases of a module that mean nothing else anywhere in the file.
-    fn stable(&self, aliases: Vec<(&'s str, &'s str)>) -> Vec<(&'s str, &'s str)> {
-        let mut meanings: FastMap<&str, usize> =
-            aliases.iter().map(|&(name, _)| (name, 0)).collect();
+    /// Whether a function or block gives the name at `at` a meaning of its own: `(run) => ..`.
+    /// It hides the module there and nowhere else.
+    fn is_inner(&self, at: usize) -> bool {
+        if self.binds[at] {
+            let pattern = (0..=at)
+                .rev()
+                .find(|&open| self.pair[open] > at && self.bracket(open) != 0);
+            let top = pattern.is_some_and(|open| {
+                self.depth[open] == 0 && matches!(self.before(open), "let" | "const" | "var" | ",")
+            });
+            return !self.assigned[at] && !top;
+        }
+        self.follows(at + 1, "=>")
+            || self.depth[at] > 0
+                && (matches!(
+                    self.before(at),
+                    "let" | "const" | "var" | "function" | "class"
+                ) || self.before(at) == "*")
+    }
+
+    /// The aliases of a module that nothing in the file gives another value. A function that loads
+    /// the module itself is the only one that knows the name, or all of them load the same.
+    fn stable(&self, aliases: &[Alias<'s>]) -> Vec<(&'s str, &'s str)> {
+        // Other values of the name and meanings of it in functions.
+        let mut meanings: FastMap<&str, (usize, usize)> =
+            aliases.iter().map(|alias| (alias.name, (0, 0))).collect();
         if meanings.is_empty() {
-            return aliases;
+            return Vec::new();
         }
         for at in 0..self.tokens.len() {
             if self.tokens[at].kind == Tok::Word
@@ -494,12 +580,25 @@ impl<'s> Reader<'s> {
                 && self.is_variable(at)
                 && self.is_bound(at)
             {
-                *count += 1;
+                if self.is_inner(at) {
+                    count.1 += 1;
+                } else {
+                    count.0 += 1;
+                }
             }
         }
-        let mut aliases = aliases;
-        aliases.retain(|(name, _)| meanings.get(name) == Some(&1));
-        aliases
+        let only = |alias: &&Alias<'s>| {
+            let (outer, inner) = meanings.get(alias.name).copied().unwrap_or_default();
+            let mut named = aliases.iter().filter(|other| other.name == alias.name);
+            let loads = named.clone().count();
+            if alias.inner {
+                outer == 0 && inner == loads && named.all(|other| other.spec == alias.spec)
+            } else {
+                outer == 1
+            }
+        };
+        let stable = aliases.iter().filter(only);
+        stable.map(|alias| (alias.name, alias.spec)).collect()
     }
 
     /// Reads `module.exports = ..`, `module.exports.key = ..` and `exports.key = ..`.
@@ -591,7 +690,7 @@ impl<'s> Reader<'s> {
             if self.text(target) == "{" && self.ends(self.pair[target] + 1) {
                 self.members(target, &mut exports);
                 statement_end = self.pair[target];
-            } else if self.text(target) == "function" {
+            } else if matches!(self.text(target), "function" | "class") {
                 value = Some((Value::Function(self.tokens[target].start as usize), line));
             } else if let Some((written, after)) = self.value(target)
                 && self.ends(after)

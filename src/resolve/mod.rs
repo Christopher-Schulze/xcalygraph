@@ -160,7 +160,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 339;
+pub const RESOLVE_VERSION: u32 = 340;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -2645,6 +2645,15 @@ impl<'a> Index<'a> {
                 .collect();
             return (!types.is_empty()).then_some((types, Confidence::Exact));
         }
+        // `this.suite = new exports.Suite()`
+        if self.is_ecmascript(file)
+            && let Some(exported) = name
+                .strip_prefix("module.exports.")
+                .or_else(|| name.strip_prefix("exports."))
+        {
+            let types = self.js_exported(self.module_of(file), exported);
+            return (!types.is_empty()).then_some((types, Confidence::Exact));
+        }
         #[cfg(feature = "lang-typescript")]
         if self.file_type(file) == Some(FileType::TypeScript)
             && let Some(bound) = self.typescript_bound(file, scope, name)
@@ -3316,6 +3325,17 @@ impl<'a> Index<'a> {
         out
     }
 
+    /// Whether a place in JavaScript or TypeScript lies in a static method.
+    fn is_static_place(&self, file: u32, scope: Option<u32>) -> bool {
+        let Some(facts) = self.facts(file) else {
+            return false;
+        };
+        let method = scope_chain(facts, scope)
+            .map(|local| &facts.symbols[local as usize])
+            .find(|symbol| symbol.kind() == SymKind::Method);
+        method.is_some_and(|method| static_modifier(&method.signature, &method.name))
+    }
+
     /// Owner type of the method enclosing `scope`.
     fn owner_type(&self, file: u32, scope: Option<u32>) -> Option<Ids> {
         let facts = self.facts(file)?;
@@ -3578,6 +3598,11 @@ impl<'a> Index<'a> {
                 }
                 Target::External(_) => None,
             };
+        }
+        // `new exports.Row()` in the module that exports it
+        if matches!(qualifier, "exports" | "module.exports") && self.is_ecmascript(file) {
+            let found = self.js_exported(self.module_of(file), name);
+            return (!found.is_empty()).then_some(found);
         }
         // `api.kinds.load()`
         if qualifier.contains('.')
@@ -8416,6 +8441,19 @@ impl<'a> Index<'a> {
                 .iter()
                 .all(|&id| self.symbols[id as usize].kind != SymKind::Fn)
         {
+            // `JSON.stringify()`: a class `JSON` of another module is not in sight.
+            let foreign = |&id: &u32| {
+                let home = self.symbols[id as usize].file;
+                home != file && self.is_js_module(home)
+            };
+            if confidence == Confidence::Inferred
+                && !imports.names.contains_key(head)
+                && self.is_js_module(file)
+                && types.iter().all(foreign)
+                && !self.is_untyped_parameter(file, reference.scope, head)
+            {
+                return Outcome::External;
+            }
             let mut static_methods: Ids = types
                 .iter()
                 .flat_map(|&type_symbol| self.members(type_symbol, name))
@@ -8825,9 +8863,12 @@ impl<'a> Index<'a> {
                         self.file_type(file),
                         Some(FileType::JavaScript | FileType::TypeScript)
                     ) {
+                        // `this` of a static method is the class.
+                        let class = matches!(qualifier, "this" | "super")
+                            && self.is_static_place(file, reference.scope);
                         members
                             .into_iter()
-                            .filter(|&member| !is_static_method(member))
+                            .filter(|&member| is_static_method(member) == class)
                             .collect()
                     } else {
                         members
@@ -9042,11 +9083,17 @@ impl<'a> Index<'a> {
         {
             return extension;
         }
-        // `Object.create()`, `Number.isFinite()`: the standard library has them.
+        // `Object.create()`, `JSON.stringify()`: the standard library has them, and a module does
+        // not see the names of another one.
         if static_call
             && self.is_ecmascript(file)
             && !imports.names.contains_key(head)
-            && !self.by_name.contains_key(head)
+            && self.by_name.get(head).is_none_or(|named| {
+                self.is_js_module(file)
+                    && named
+                        .iter()
+                        .all(|&symbol| self.symbols[symbol as usize].file != file)
+            })
         {
             return Outcome::External;
         }
@@ -10110,6 +10157,29 @@ impl<'a> Index<'a> {
                 && self.file_type(file) == Some(FileType::Dart)
             {
                 return None;
+            }
+            // `const log = options.log || new Log()`: what is known of either side.
+            if expression.contains(" || ") && self.file_type(file) == Some(FileType::JavaScript) {
+                let mut found = Ids::new();
+                for value in expression.split(" || ") {
+                    let made = value
+                        .strip_prefix("(_ as ")
+                        .and_then(|class| class.strip_suffix(')'));
+                    let type_name = match made {
+                        Some(class) => class.into(),
+                        None if value.ends_with("()") => value.into(),
+                        None => format!("{}{value}", facts::TYPEOF_PREFIX).into(),
+                    };
+                    let side = Binding {
+                        type_name,
+                        ..binding.clone()
+                    };
+                    let types = self.binding_type(file, imports, scope, &side);
+                    found.extend(types.into_iter().flat_map(|(types, _)| types));
+                }
+                found.sort_unstable();
+                found.dedup();
+                return (!found.is_empty()).then_some((found, Confidence::Inferred));
             }
             // Objective-C `__typeof__(self) weakSelf`: the binding takes the type of the
             // expression, resolved through the same receiver chain as a member access.

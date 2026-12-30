@@ -107,10 +107,11 @@ struct Declared<'s> {
     objects: Vec<(usize, &'s str)>,
     /// Name, type and `?` of the members of `type Host = { store?: Store }`.
     members: Vec<Member<'s>>,
-    /// Position and value type of index signatures.
     /// Position, name and type of further fields.
-    indexed: Vec<(usize, &'s str, String)>,
+    indexed: Vec<written::WrittenField<'s>>,
     calls: Vec<handed::HandedCall>,
+    /// The default values of the parameters of a function, by their key.
+    defaults: Vec<(u32, Vec<(String, String)>)>,
 }
 
 /// What a name means at the place that is read.
@@ -467,6 +468,10 @@ fn types(
     for call in &declared.calls {
         reader.gives(call, scope_of, &mut stated.handed);
     }
+    for (scope, given) in &declared.defaults {
+        let receiver = handed::own_defaults(*scope);
+        stated.handed.gives(Some(*scope), &receiver, "=", given);
+    }
     if typed {
         return stated;
     }
@@ -558,6 +563,7 @@ impl<'s> Reader<'s, '_> {
         let mut late_names: FastMap<&str, Vec<usize>> = FastMap::default();
         let mut indexed = Vec::new();
         let mut calls = Vec::new();
+        let mut defaults = Vec::new();
         // Tokens of the parameters with the name of a late variable.
         let mut bound: Vec<usize> = Vec::new();
         // The open bracket each of them stands in, innermost last.
@@ -621,6 +627,10 @@ impl<'s> Reader<'s, '_> {
                     if let Some(body) = body.filter(|_| !self.typed)
                         && let Some(scope) = owner(&functions[body])
                     {
+                        let given = self.defaults(functions[body].parameters.clone(), &names);
+                        if !given.is_empty() {
+                            defaults.push((scope, given));
+                        }
                         // What the calls of the function hand over.
                         for it in self.taken(functions[body].parameters.clone()) {
                             let value = format!("{}{scope}:{}", facts::HANDED_PREFIX, it.name);
@@ -666,6 +676,11 @@ impl<'s> Reader<'s, '_> {
                                     );
                                 }
                                 parts.extend(self.nested_parameters(opener, at, declared));
+                                if self.typed {
+                                    let (names, own) = self.default_values(opener, at);
+                                    parts.extend(self.seen_inside(names, at, declared));
+                                    indexed.extend(own);
+                                }
                                 if let Some((_, of)) = expected.take_if(|it| it.0 == opener) {
                                     let names = self.expected_parameters(opener, at, of);
                                     parts.extend(self.seen_inside(names, at, declared));
@@ -716,6 +731,19 @@ impl<'s> Reader<'s, '_> {
                         && given.starts_with(facts::HANDED_PREFIX)
                     {
                         functions[body].given.push((at + 2, given));
+                    }
+                    // `this.log = options.log || new Log()`
+                    if let Some(&body) = names.bodies.last()
+                        && !self.typed
+                        && let Some((text, _)) = self.written_alternatives(value)
+                        && let Some((_, last)) = text.rsplit_once(" || ")
+                        && let Some(class) = last
+                            .strip_prefix("(_ as ")
+                            .and_then(|class| class.strip_suffix(')'))
+                    {
+                        // The option may be another one, so this is no more than a comment says.
+                        let class = format!("{}{class}", facts::JSDOC_TYPE_PREFIX);
+                        functions[body].given.push((at + 2, class));
                     }
                     let named = self
                         .tokens
@@ -772,10 +800,12 @@ impl<'s> Reader<'s, '_> {
                             value: String::new(),
                             end: 0,
                         });
-                    } else if text == "const" || later {
-                        let named = match self.alias(at) {
+                    } else if matches!(text, "const" | "let" | "var") {
+                        let fixed = text == "const" || later || self.is_self(at);
+                        let named = match self.alias(at).filter(|_| fixed) {
                             Some((name, value)) => vec![(name, value.to_owned())],
-                            None => self.taken_out(at, !open.is_empty()),
+                            None if self.typed => self.taken_out(at, !open.is_empty()),
+                            None => self.either(at),
                         };
                         for (name, value) in named {
                             inside.extend(open.last().map(|open| (open.0, aliases.len())));
@@ -890,6 +920,7 @@ impl<'s> Reader<'s, '_> {
                 members,
                 indexed,
                 calls,
+                defaults,
             }
         } else {
             Default::default()
@@ -1286,6 +1317,34 @@ impl<'s> Reader<'s, '_> {
         let end = self.tokens.get(last)?.end as usize;
         let value = &self.source[self.tokens[first].start as usize..end];
         (self.ends(self.after(last), last) && is_path(value)).then_some((name, value))
+    }
+
+    /// `var self = this`, which no code gives another value.
+    fn is_self(&self, keyword: usize) -> bool {
+        let sign = self.after(self.after(keyword));
+        let value = self.after(sign);
+        matches!(self.text(keyword), "let" | "var")
+            && self.text(sign) == "="
+            && self.text(value) == "this"
+            && self.ends(self.after(value), value)
+    }
+
+    /// Name and values of `const log = options.log || new Log()` in JavaScript.
+    fn either(&self, keyword: usize) -> Vec<(usize, String)> {
+        let name = self.after(keyword);
+        let sign = self.after(name);
+        if self.typed
+            || self.text(keyword) == "function"
+            || self.text(sign) != "="
+            || self.tokens[name].kind != Tok::Word
+        {
+            return Vec::new();
+        }
+        let values = self.written_alternatives(self.after(sign));
+        values
+            .filter(|(text, end)| text.contains(" || ") && self.ends(self.after(*end), *end))
+            .map(|(text, _)| vec![(name, text)])
+            .unwrap_or_default()
     }
 
     /// Names and values of `const name = stores[0]`, `this.store!` or `Object.values(stores)` and

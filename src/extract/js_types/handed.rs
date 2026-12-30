@@ -24,6 +24,11 @@ pub(super) struct Taken<'s> {
     pub(super) at: usize,
 }
 
+/// Receiver of the line that hands a function its own default values: `=12` for the symbol 12.
+pub(super) fn own_defaults(scope: u32) -> String {
+    format!("{}{scope}", facts::HANDED_DEFAULT)
+}
+
 impl<'s> Reader<'s, '_> {
     /// The names in the parentheses of a function: `(store, { disk, lamp: light }, ...rest)`.
     pub(super) fn taken(&self, parameters: std::ops::Range<usize>) -> Vec<Taken<'s>> {
@@ -75,7 +80,7 @@ impl<'s> Reader<'s, '_> {
     }
 
     /// The token behind the next comma of a list, `end` without one.
-    fn behind_comma(&self, start: usize, end: usize) -> usize {
+    pub(super) fn behind_comma(&self, start: usize, end: usize) -> usize {
         let mut at = start;
         while at < end {
             match self.text(at) {
@@ -86,6 +91,23 @@ impl<'s> Reader<'s, '_> {
             at = self.after(at);
         }
         end
+    }
+
+    /// The default values of parameters: a call without the argument hands them over.
+    pub(super) fn defaults(
+        &self,
+        parameters: std::ops::Range<usize>,
+        names: &Names<'s>,
+    ) -> Vec<(String, String)> {
+        let taken = self.taken(parameters).into_iter();
+        let given = taken.filter_map(|it| {
+            let sign = self.after(it.at);
+            let first = self.after(sign);
+            let default = self.text(sign) == "=" && !self.arrow(sign);
+            let (value, last) = default.then(|| self.operand(first, names, 0))??;
+            matches!(self.text(self.after(last)), "," | ")" | "}").then_some((it.key, value))
+        });
+        given.collect()
     }
 
     /// What the call with its bracket at `open` hands over.

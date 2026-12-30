@@ -2326,6 +2326,8 @@ fn collect(
                 node.kind() == "variable_declarator" && modules.binds(node.start_byte())
             })
         });
+        // `const run = require("./run")` in a function imports as well.
+        locals.retain(|local| !modules.binds(local.node.start_byte()));
         modules
     };
     // Few identifiers name a declaration or an import; the climb to the parent is only for them.
@@ -5344,7 +5346,7 @@ fn source_definition_identity(path: &str, node: Node, name: &str, source: &[u8])
     if node.kind() == "type_alias_declaration" {
         return alias_identity(node.utf8_text(source).ok()?);
     }
-    if node.kind() == "function_expression"
+    if matches!(node.kind(), "function_expression" | "class")
         && let Some(assignment) = node.parent().filter(|parent| {
             parent.kind() == "assignment_expression"
                 && parent.child_by_field_name("right") == Some(node)
@@ -5360,7 +5362,9 @@ fn source_definition_identity(path: &str, node: Node, name: &str, source: &[u8])
         })
         && node
             .child_by_field_name("name")
-            .is_some_and(|identifier| identifier.utf8_text(source).ok() == Some(name))
+            .map_or(node.kind() == "class" && name == "exports", |identifier| {
+                identifier.utf8_text(source).ok() == Some(name)
+            })
     {
         return Some(format!(
             "js-expression:{}:{}",

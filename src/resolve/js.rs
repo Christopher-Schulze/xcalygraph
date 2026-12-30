@@ -1519,6 +1519,13 @@ impl Index<'_> {
         })
     }
 
+    /// Whether a file has a scope of its own: it imports or exports. A plain script shares the
+    /// names of every other one of its page.
+    pub(super) fn is_js_module(&self, file: u32) -> bool {
+        self.surface(file)
+            .is_some_and(|surface| !surface.imports.is_empty())
+    }
+
     /// The module that `api.kinds` means where `api` is an imported one: `export * as kinds`.
     pub(super) fn js_module_path(&self, imports: &Imports, path: &str) -> Option<u32> {
         let mut names = path.split('.');

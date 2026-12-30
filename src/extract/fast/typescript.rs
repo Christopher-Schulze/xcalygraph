@@ -3913,9 +3913,83 @@ impl<'a> Skim<'a> {
             return Err(());
         }
         self.eat_op(length);
+        let exported = (operator == Operator::Assign && self.at_word("class"))
+            .then(|| self.exported_name(&lhs))
+            .flatten();
+        self.named_class = exported.is_some();
+        let class = self.cursor();
         let rhs = self.nested(Self::parse_assignment_expr)?;
+        if let (Some(name), Some(class)) = (exported, class) {
+            self.record_exported_class(&lhs, name, class, &rhs)?;
+        }
         self.record_assignment(&lhs, &rhs, operator == Operator::Compound)?;
         Ok(Shape::Other)
+    }
+
+    /// `exports` or `Row` where a statement of the file assigns `module.exports`, `exports.Row` or
+    /// `module.exports.Row`.
+    fn exported_name(&self, target: &Shape) -> Option<(String, usize)> {
+        let Shape::Member {
+            name,
+            name_byte,
+            qualifier,
+            ..
+        } = target
+        else {
+            return None;
+        };
+        let object = self.slice(qualifier.0, qualifier.1);
+        let exports = object == "exports" || object == "module.exports";
+        (!self.is_ts
+            && self.at_program()
+            && self.in_stmt_expr
+            && self.nest_depth == 0
+            && (exports || object == "module" && name == "exports"))
+            .then(|| (name.clone(), *name_byte))
+    }
+
+    /// `module.exports = class Row {}` and `exports.Row = class {}` declare a class of the file.
+    fn record_exported_class(
+        &mut self,
+        target: &Shape,
+        (name, name_byte): (String, usize),
+        class: usize,
+        value: &Shape,
+    ) -> SkimResult<()> {
+        let (Shape::Class { body_start }, Shape::Member { start, .. }) = (value, target) else {
+            return Err(());
+        };
+        if !self.whole_statement() {
+            return Err(());
+        }
+        let first = self.tokens[class].start as usize;
+        let whole = name == "exports" && self.slice(*start, first).starts_with("module");
+        // The name of the class itself, which `module.exports` does not hide.
+        let own = self
+            .code_after(class)
+            .filter(|&own| whole && self.tokens[own].kind == Tok::Word)
+            .filter(|&own| !is_heritage(self.text(&self.tokens[own])));
+        let (name, name_byte) = own.map_or((name, name_byte), |own| {
+            let token = &self.tokens[own];
+            (self.text(token).to_owned(), token.start as usize)
+        });
+        let from = if whole { first } else { *start };
+        self.defs.push(RawDef {
+            body_start: Some(*body_start),
+            module_exports_fn: whole,
+            ..self.raw_def(
+                SymKind::Class,
+                &name,
+                (from, self.last_end),
+                name_byte,
+                if whole {
+                    "class"
+                } else {
+                    "assignment_expression"
+                },
+            )
+        });
+        Ok(())
     }
 
     /// Errors end the file or are undone by `restore`, so state needs no unwinding.
@@ -7446,6 +7520,8 @@ impl<'a> Skim<'a> {
         self.dynamic_names.append(&mut self.modules.names);
         let modules = &self.modules;
         self.defs.retain(|def| !modules.binds(def.name_byte));
+        // `const run = require("./run")` in a function imports as well.
+        self.locals.retain(|local| !modules.binds(local.byte));
         // `const { kindOf } = utils` with `import utils`: the names come from the module.
         let owned = self.parts.iter().filter(|part| part.local);
         let owned: Vec<(&str, &RawPart)> = owned

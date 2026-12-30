@@ -1305,6 +1305,27 @@ mod tests {
     #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]
     const TS_FIXTURES: &[(&str, &str)] = &[
         (
+            "x.js",
+            "module.exports = class Row extends Base { open() { this.shut(); } shut() {} };\n",
+        ),
+        ("x.js", "module.exports = class { open() {} };\n"),
+        (
+            "x.js",
+            "module.exports = class extends lib.Base {};\nexports.Page = class { a() {} };\n",
+        ),
+        (
+            "x.js",
+            "module.exports.Page = class Leaf extends Page { a() {} }\nexports.run = 1\n",
+        ),
+        (
+            "x.js",
+            "if (a) { module.exports = class Row {}; }\nfoo.Bar = class {};\n",
+        ),
+        (
+            "x.js",
+            "exports = module.exports = class Row { a() {} };\nx = class A {}, y = 2;\n",
+        ),
+        (
             "x.ts",
             "export const createObject: {\n  <T extends object>(prototype: T): T\n  <T extends object>(prototype: null): Partial<T>\n} = Object.create\ninterface Rows {\n  rows: {\n    <T>(a: T): T\n    <U>(a: U): U\n  }\n}\n",
         ),
@@ -2027,9 +2048,12 @@ mod tests {
             ("run();", true),
             ("function other({ value }) { return value; }", true),
             ("run = alternative;", false),
-            ("function inner(run) { run(); }", false),
-            ("try { run(); } catch (run) { report(run); }", false),
-            ("function inner({ run }) { run(); }", false),
+            ("function swap() { run = alternative; }", false),
+            ("[run] = alternatives;", false),
+            // A name of its own hides the module where it stands and nowhere else.
+            ("function inner(run) { run(); }", true),
+            ("try { run(); } catch (run) { report(run); }", true),
+            ("function inner({ run }) { run(); }", true),
         ] {
             let source = format!("let run = require('./run');\n{statement}\n");
             let bytes = source.as_bytes();

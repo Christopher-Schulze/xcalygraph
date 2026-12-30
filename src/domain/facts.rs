@@ -462,6 +462,9 @@ pub const QUALIFIER_TEXT_BUDGET: usize = 80;
 /// `python_values`.
 pub const PYTEST_FIXTURE: &str = "%";
 
+/// In front of a function in the place of a receiver: the call hands over its default values.
+pub const HANDED_DEFAULT: char = '=';
+
 /// Between the callee and the arguments of a call that a variable of TypeScript takes its value
 /// from, where they may tell what the type parameters of the callee are: `pick\u{3}(rows)()`.
 pub const ARGUMENTS_MARK: char = '\u{3}';
