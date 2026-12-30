@@ -272,6 +272,22 @@ impl<'a> Index<'a> {
             types.extend(more);
             return Some((types, Confidence::Inferred));
         }
+        if let Some(excluded) = check.type_name.strip_prefix('!') {
+            // Behind `if ($row instanceof Row) return;` it is what else it was.
+            let (before, known) = self.php_before(file, imports, scope, check)?;
+            let mut none = Ids::new();
+            for class in excluded.split('|') {
+                if let Some((types, _)) = self.resolve_type(file, Some(imports), scope, class) {
+                    none.extend(types);
+                }
+            }
+            let mut left = before.clone();
+            left.retain(|class| {
+                let above = self.declaring_types(*class);
+                !above.iter().any(|class| none.contains(class))
+            });
+            return Some((if left.is_empty() { before } else { left }, known));
+        }
         let mut named = Ids::new();
         for class in check.type_name.split('|') {
             if let Some((types, _)) = self.resolve_type(file, Some(imports), scope, class) {
@@ -301,6 +317,11 @@ impl<'a> Index<'a> {
         }
         if !check.declared || under(&before, &named) {
             return Some((before, known));
+        }
+        // Nothing is an object of two classes; an interface can stand beside one.
+        let class = |&id: &u32| self.symbols[id as usize].kind == SymKind::Class;
+        if named.iter().all(class) && before.iter().all(class) {
+            return Some((named, Confidence::Inferred));
         }
         named.extend(before);
         Some((named, Confidence::Inferred))

@@ -87,6 +87,8 @@ struct Doc<'t> {
 
 /// Binding type of `$row = $row ?? new Row()`: the value before or an object of the class behind it.
 const KEPT_OR: char = '|';
+/// In front of the classes that a failed check excludes: `!Row`.
+const NO_CLASS: char = '!';
 
 /// Functions of PHP that give one item of a list, and those that give a list of the same items.
 const ONE_ITEM: [&str; 6] = [
@@ -337,6 +339,15 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
                 };
                 open.touched(words.tokens[dollar].start, &touch, &mut found);
                 if end == dollar + 2 {
+                    if let Some(part) = words.part(at, dollar, &scopes, facts, &elements) {
+                        // A value of its own, no check of the one before.
+                        for range in &holds {
+                            let range = std::slice::from_ref(range);
+                            let place = range[0].start;
+                            found.extend(words.valued(&scopes, dollar, place, &part, range));
+                        }
+                        continue;
+                    }
                     let unknown = facts::HIDING_BINDING;
                     renewed.extend(words.valued(&scopes, dollar, place, unknown, &holds));
                 }
@@ -369,6 +380,20 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
             _ => {}
         }
         match words.at(at) {
+            // `$row ??= new Row();`
+            "$" if words.is_word(at + 1)
+                && words.at(at + 2) == "?"
+                && words.at(at + 3) == "?"
+                && words.at(at + 4) == "="
+                && words.made(at + 5).is_some() =>
+            {
+                let from = words.start(words.expression_end(at + 5));
+                let (holds, _) = words.lasting(&blocks, from);
+                let class = words.made(at + 5).unwrap_or_default();
+                let written = format!("{KEPT_OR}{class}");
+                let place = words.tokens[at].start;
+                found.extend(words.valued(&scopes, at, place, &written, &holds));
+            }
             "$" if words.is_word(at + 1) => {
                 let kept = words.is_set(at).then(|| words.kept(at)).flatten();
                 if matches!(kept, Some(None)) {
@@ -448,7 +473,11 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
             _ if words.at(at + 1) == "(" && words.takes_list(at).is_some() => {
                 found.extend(words.handed(at, &scopes, facts, &elements));
             }
-            "instanceof" => open.add(words.tested(at), &scopes, &mut found),
+            "instanceof" => {
+                for check in words.tested(at) {
+                    open.add(Some(check), &scopes, &mut found);
+                }
+            }
             "assertInstanceOf" if words.at(at + 1) == "(" => {
                 open.add(words.asserted(at), &scopes, &mut found);
             }
@@ -465,6 +494,7 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
             facts.bindings.push(binding);
         }
     }
+    words.unions(facts);
     words.keep_apart(&scopes, facts, renewed);
 }
 
@@ -1961,7 +1991,11 @@ impl Words<'_> {
     }
 
     /// `$row instanceof Row` with `instanceof` at `at`.
-    fn tested(&self, at: usize) -> Option<Check> {
+    fn tested(&self, at: usize) -> Vec<Check> {
+        self.tested_at(at).unwrap_or_default()
+    }
+
+    fn tested_at(&self, at: usize) -> Option<Vec<Check>> {
         let (start, name) = self.subject(at)?;
         let class_at = |at: usize| -> Option<(String, usize)> {
             let (class, end) = self.written_type(at)?;
@@ -2006,14 +2040,20 @@ impl Words<'_> {
                 holds ^= turned;
             }
         }
+        let check = |class: String, holds: Vec<Range<u32>>| {
+            (!holds.is_empty()).then(|| Check {
+                place: self.tokens[at - 1].start,
+                line: self.tokens[at].line,
+                name: name.clone(),
+                class,
+                holds,
+            })
+        };
+        // Where the check failed it is none of these classes.
+        let fails = self.holding(at, first, behind, !holds);
         let holds = self.holding(at, first, behind, holds);
-        (!holds.is_empty()).then(|| Check {
-            place: self.tokens[at - 1].start,
-            line: self.tokens[at].line,
-            name,
-            class,
-            holds,
-        })
+        let other = check(format!("{NO_CLASS}{class}"), fails);
+        Some([check(class, holds), other].into_iter().flatten().collect())
     }
 
     /// `$this->assertInstanceOf(Row::class, $row);` of PHPUnit with the name at `at`.
@@ -2152,6 +2192,181 @@ impl Words<'_> {
             end += 3;
         }
         (name, end)
+    }
+
+    /// What the name at `dollar` gets in the list that starts at `open`: `[$row, $page] = [$one,
+    /// $other];`, `[$row] = $rows;`.
+    fn part(
+        &self,
+        open: usize,
+        dollar: usize,
+        scopes: &Scopes<'_>,
+        facts: &Facts,
+        elements: &Elements,
+    ) -> Option<String> {
+        let first = open + usize::from(self.at(open) == "list");
+        let behind = self.behind(first)?;
+        if self.at(behind) != "=" || self.opening(behind - 1) != Some(first) {
+            return None;
+        }
+        let place = self.place_in(first, dollar)?;
+        let value = behind + 1;
+        if self.at(value) != "[" {
+            let (path, end) = self.path(value)?;
+            let scope = scopes.at(self.tokens[open].start as usize);
+            return (self.at(end) == ";")
+                .then(|| item_of(&path, scope, facts, elements))
+                .flatten();
+        }
+        // The value at the same place of the other list.
+        let close = self.behind(value)?;
+        let mut at = value + 1;
+        for _ in 0..place {
+            while !matches!(self.at(at), "," | "") && at < close {
+                at = match self.at(at) {
+                    "(" | "[" | "{" => self.behind(at)?,
+                    _ => at + 1,
+                };
+            }
+            at += 1;
+        }
+        if let Some(class) = self.made(at) {
+            return Some(class);
+        }
+        let (path, end) = self.path(at)?;
+        (at < close && matches!(self.at(end), "," | "]"))
+            .then(|| type_of(&path))
+            .flatten()
+    }
+
+    /// The place of a name among the parts of a list; none for one with a key or deeper inside.
+    fn place_in(&self, open: usize, dollar: usize) -> Option<usize> {
+        let mut place = 0;
+        let mut at = open + 1;
+        while at < dollar {
+            at = match self.at(at) {
+                "," => {
+                    place += 1;
+                    at + 1
+                }
+                "(" | "[" | "{" => self.behind(at).filter(|&end| end <= dollar)?,
+                "=" => return None,
+                _ => at + 1,
+            };
+        }
+        matches!(self.at(dollar - 1), "[" | "(" | ",").then_some(place)
+    }
+
+    /// The `{` around a token, passing over whole groups.
+    fn around(&self, at: usize) -> Option<usize> {
+        const FURTHEST: usize = 2_000;
+        let mut at = at;
+        for _ in 0..FURTHEST {
+            at = at.checked_sub(1)?;
+            match self.at(at) {
+                ")" | "]" | "}" => at = self.opening(at)?,
+                "{" => return Some(at),
+                ";" | "(" | "[" => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// The classes of a parameter `Row|Page $item`, which the readers leave open.
+    fn unions(&self, facts: &mut Facts) {
+        let mut unions: FastMap<(&str, u32), String> = FastMap::default();
+        for at in 3..self.tokens.len() {
+            if self.at(at) != "$" || !self.is_word(at + 1) || self.at(at - 2) != "|" {
+                continue;
+            }
+            let mut classes: Vec<&str> = Vec::new();
+            let mut first = at;
+            loop {
+                if !self.is_word(first - 1) {
+                    break;
+                }
+                let class = self.at(first - 1);
+                if class.starts_with(|ch: char| ch.is_ascii_uppercase()) {
+                    classes.insert(0, class);
+                }
+                first -= 1;
+                if first < 2 || self.at(first - 1) != "|" {
+                    break;
+                }
+                first -= 1;
+            }
+            if classes.len() < 2 || !matches!(self.at(first - 1), "(" | ",") {
+                continue;
+            }
+            let (name, line) = (self.at(at + 1), self.tokens[at].line);
+            unions.insert((name, line), classes.join("|"));
+        }
+        if unions.is_empty() {
+            return;
+        }
+        for binding in &mut facts.bindings {
+            if binding.type_name.as_str() == facts::PATTERN_BINDING
+                && let Some(name) = binding.name.strip_prefix('$')
+                && let Some(classes) = unions.get(&(name, binding.line))
+            {
+                binding.type_name = classes.as_str().into();
+                binding.declared = false;
+            }
+        }
+    }
+
+    /// What calling `$name` gives in front of `before`: the closure or function that the nearest
+    /// assignment gives it.
+    fn called(&self, name: &str, before: usize) -> Option<(String, usize)> {
+        const FURTHEST: usize = 2_000;
+        let at = (before.saturating_sub(FURTHEST)..before)
+            .rev()
+            .find(|&at| self.at(at) == "$" && self.at(at + 1) == name && self.is_set(at))?;
+        let mut head = at + 3 + usize::from(self.at(at + 3) == "static");
+        let arrow = self.at(head) == "fn";
+        if !arrow && self.at(head) != "function" {
+            // `$load = $this->load(...);`
+            let (path, end) = self.path(head)?;
+            let handed = self.at(end - 1) == ")"
+                && self.opening(end - 1).is_some_and(|open| {
+                    open + 5 == end && (1..4).all(|dot| self.at(open + dot) == ".")
+                });
+            return handed
+                .then(|| type_of(&path))
+                .flatten()
+                .map(|path| (path, at));
+        }
+        head += 1;
+        head += usize::from(self.at(head) == "&");
+        let mut body = self.behind(head).filter(|_| self.at(head) == "(")?;
+        if self.at(body) == "use" {
+            body = self.behind(body + 1)?;
+        }
+        if self.at(body) == ":" {
+            let (written, _) = self.written_type(body + 1)?;
+            return Some((written, at));
+        }
+        let value = if arrow {
+            (self.at(body) == "=" && self.at(body + 1) == ">").then_some(body + 2)?
+        } else {
+            // The only `return` of the body.
+            let end = self.behind(body).filter(|_| self.at(body) == "{")?;
+            let mut returns = (body..end).filter(|&at| self.at(at) == "return");
+            let first = returns.next()?;
+            returns.next().is_none().then_some(first + 1)?
+        };
+        if let Some((class, _)) = (self.at(value) == "new")
+            .then(|| self.path(value))
+            .flatten()
+        {
+            return (!class.contains(['.', '('])).then_some((class, at));
+        }
+        let (path, end) = self.path(value)?;
+        matches!(self.at(end), ";" | "," | ")")
+            .then(|| type_of(&path))
+            .flatten()
+            .map(|path| (path, at))
     }
 
     /// The names that `[$a, $b] = ..`, `foreach (.. as $a)`, `global $a`, `static $a`, `unset($a)`
@@ -2474,6 +2689,19 @@ impl Words<'_> {
             }
             return found;
         }
+        // `match (true) { $a instanceof A => $a->b(), .. }`
+        if holds
+            && self.at(end) == "="
+            && self.at(end + 1) == ">"
+            && let Some(open) = self.around(first)
+            && open > 3
+            && self.at(open - 1) == ")"
+            && self.at(open - 2).eq_ignore_ascii_case("true")
+            && self.at(open - 4) == "match"
+        {
+            found.push(self.start(end)..self.start(self.expression_end(end + 2)));
+            return found;
+        }
         let Some(open) = left.open.filter(|_| self.at(end) == ")") else {
             return found;
         };
@@ -2593,12 +2821,58 @@ impl Words<'_> {
                 renamed.push((index, format!("(new {class}())")));
                 continue;
             }
-            if !receiver.ends_with(']') {
-                continue;
-            }
             let at = self
                 .tokens
                 .partition_point(|token| token.start < reference.byte);
+            // `$load()->open()`, `($this->row)->open()`, `array_shift($rows)->open()`
+            let given = if let Some(name) = receiver
+                .strip_prefix('$')
+                .and_then(|rest| rest.strip_suffix("()"))
+                .filter(|name| name.chars().all(|ch| ch.is_alphanumeric() || ch == '_'))
+            {
+                self.called(name, at)
+                    .map(|(written, place)| (written, self.tokens[place].start))
+            } else if receiver.starts_with("($") && receiver.ends_with(')') {
+                let first = at.checked_sub(3).and_then(|close| self.opening(close));
+                first
+                    .and_then(|first| {
+                        let (path, end) = self.path(first + 1)?;
+                        (end + 3 == at).then(|| type_of(&path)).flatten()
+                    })
+                    .map(|written| (written, reference.byte))
+            } else if ONE_ITEM.iter().any(|name| {
+                receiver
+                    .strip_prefix(name)
+                    .is_some_and(|rest| rest.starts_with('('))
+            }) {
+                let first = at.checked_sub(3).and_then(|close| self.opening(close));
+                let scope = scopes.at(reference.byte as usize);
+                first
+                    .and_then(|first| {
+                        let (path, _) = self.list(first + 1)?;
+                        item_of(&path, scope, facts, elements)
+                    })
+                    .map(|written| (written, reference.byte))
+            } else {
+                None
+            };
+            if let Some((written, byte)) = given {
+                let name = format!("$_given_{}", reference.byte);
+                found.push(Binding {
+                    scope: scopes.at(reference.byte as usize),
+                    name: name.as_str().into(),
+                    type_name: written.into(),
+                    line: reference.line,
+                    visibility: None,
+                    value_byte: byte,
+                    declared: false,
+                });
+                renamed.push((index, name));
+                continue;
+            }
+            if !receiver.ends_with(']') {
+                continue;
+            }
             // Back over the arrow and the index.
             let arrow = if at > 2 && self.at(at - 3) == "?" {
                 4
@@ -2927,8 +3201,12 @@ mod tests {
             ("catch (\\Err $a) {}", &["$a \\Err"]),
             ("catch (Err | Other $a) {}", &[]),
             ("if ($a instanceof Row) { $a->b(); }", &["$a Row"]),
-            ("if (!$a instanceof Row) { return; }", &["$a Row"]),
-            ("if (!$a instanceof Row) { $b = 1; }", &[]),
+            // In the block that runs when the check fails it is anything but a row.
+            (
+                "if (!$a instanceof Row) { return; }",
+                &["$a Row", "$a !Row"],
+            ),
+            ("if (!$a instanceof Row) { $b = 1; }", &["$a !Row"]),
             (
                 "/** @var Row[] $rows */\nforeach ($rows as $k => $a) {}",
                 &["$a Row"],
@@ -2938,7 +3216,10 @@ mod tests {
                 &["$a \\Shop\\Row"],
             ),
             ("/** @var Row|null $a */\n$a = make();", &["$a Row"]),
-            ("if ($a instanceof Row || $b) { $a->c(); }", &["$a Row"]),
+            (
+                "if ($a instanceof Row || $b) { $a->c(); }",
+                &["$a Row", "$a !Row"],
+            ),
             (
                 "if ($a instanceof Row || $a instanceof Cell) {}",
                 &["$a Row|Cell", "$a Cell"],
@@ -2946,7 +3227,7 @@ mod tests {
             ("$this->assertInstanceOf(Row::class, $a);", &["$a Row"]),
             (
                 "if (!($a = $b->c()) instanceof Row) { return; }",
-                &["$a $b.c()", "$a Row"],
+                &["$a $b.c()", "$a Row", "$a !Row"],
             ),
         ] {
             assert_eq!(read(&format!("<?php\n{code}")), expected, "{code}");
@@ -2983,6 +3264,13 @@ mod tests {
             "function f() { yield new A(); } ",
             "$a = [...",
             "A ...$a, ",
+            "[$a] = [$b, ",
+            "$a = fn() => new B(); $a()->c(); ",
+            "($a)->b(); ",
+            "function f(A|B $c, ",
+            "$a ??= new B(); ",
+            "match (true) { $a instanceof B => ",
+            "$a instanceof B => $a->c(), ",
         ] {
             read(&format!("<?php\n{}", part.repeat(40_000)));
         }
@@ -2991,7 +3279,7 @@ mod tests {
 
     #[test]
     fn cut_code_ends() {
-        let code = "<?php class A { /** @var B[] */ private $b = []; /** @param C<int, D> $c\n * @return static */ public function e($c) { foreach ($this->b as $f => $g) { $h = (clone $g)?->i($c[0]->j())::$k; } if (!($h instanceof \\L\\M)) { throw new N; } $this->o[1]->p(); $this->q = new R; } }";
+        let code = "<?php class A { /** @var B[] */ private $b = []; /** @param C<int, D> $c\n * @return static */ public function e($c) { foreach ($this->b as $f => $g) { $h = (clone $g)?->i($c[0]->j())::$k; } if (!($h instanceof \\L\\M)) { throw new N; } $this->o[1]->p(); $this->q = new R; [$s, [$t]] = [$u, new V]; $w = static fn(): X|Y => $z; $w()->a(); $b ??= new C; match (true) { $d instanceof E => ($d)->f(), }; } }";
         for end in 0..code.len() {
             read(&code[..end]);
             read(&code[end..]);

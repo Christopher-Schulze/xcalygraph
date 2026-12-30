@@ -159,7 +159,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 335;
+pub const RESOLVE_VERSION: u32 = 336;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -9897,6 +9897,15 @@ impl<'a> Index<'a> {
             }
             if php::is_check(binding) {
                 return self.php_checked(file, imports, scope, binding);
+            }
+            // `Row|Page $item`
+            if !binding.declared && binding.type_name.contains('|') {
+                let mut types = Ids::new();
+                for class in binding.type_name.split('|') {
+                    let found = self.resolve_type(file, Some(imports), scope, class);
+                    types.extend(found.map(|(types, _)| types).unwrap_or_default());
+                }
+                return (!types.is_empty()).then_some((types, Confidence::Inferred));
             }
             if let Some(path) = binding
                 .type_name
