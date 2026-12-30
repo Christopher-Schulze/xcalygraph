@@ -19,9 +19,81 @@ struct Written<'a> {
 }
 
 /// What an expression has reached.
+#[derive(Clone)]
 enum Held<'a> {
     Types(Ids),
     Container(Written<'a>),
+    /// A list whose element no type names: `rows.map((row) => row.next())`.
+    List(Box<Held<'a>>),
+    /// `[load(), 1]`; the parts of which nothing is known are `None`.
+    Parts(Vec<Option<Held<'a>>>),
+}
+
+impl Held<'_> {
+    /// The same without a loan, so that it can be remembered.
+    fn kept(self) -> Held<'static> {
+        match self {
+            Held::Types(types) => Held::Types(types),
+            Held::Container(Written { text, file, scope }) => {
+                let text = Cow::Owned(text.into_owned());
+                Held::Container(Written { text, file, scope })
+            }
+            Held::List(element) => Held::List(Box::new(element.kept())),
+            Held::Parts(parts) => {
+                Held::Parts(parts.into_iter().map(|part| part.map(Held::kept)).collect())
+            }
+        }
+    }
+}
+
+thread_local! {
+    /// What the values of variables of the file in work give; each is followed once.
+    static BOUND_VALUES: std::cell::RefCell<
+        super::known::Known<super::AskedBinding, Option<Held<'static>>>,
+    > = std::cell::RefCell::default();
+}
+
+/// Forgets the values of the previous file.
+pub(super) fn forget_values() {
+    super::known::clear(&BOUND_VALUES);
+}
+
+/// Where an expression stands.
+#[derive(Clone, Copy)]
+struct Site<'i> {
+    file: u32,
+    imports: &'i Imports,
+    reference: &'i Ref,
+}
+
+fn is_list(held: &Held<'_>) -> bool {
+    match held {
+        Held::Types(_) => false,
+        Held::List(_) | Held::Parts(_) => true,
+        Held::Container(list) => {
+            matches!(
+                typescript_text::container(&list.text),
+                Some(Container::List(_))
+            )
+        }
+    }
+}
+
+/// Whether a callback of the list method takes one element after the other.
+fn visits(method: &str) -> bool {
+    matches!(
+        method,
+        "forEach"
+            | "map"
+            | "filter"
+            | "some"
+            | "every"
+            | "find"
+            | "findIndex"
+            | "findLast"
+            | "findLastIndex"
+            | "flatMap"
+    )
 }
 
 const PRIMITIVES: [&str; 7] = [
@@ -29,12 +101,22 @@ const PRIMITIVES: [&str; 7] = [
 ];
 
 /// Functions of the standard library that turn a container into a list of its parts.
-const LISTED: [(&str, &str); 4] = [
+const LISTED: [(&str, &str); 5] = [
+    ("Promise.all", WAITED),
     ("Object.values", "values"),
     ("Object.entries", "entries"),
     ("Object.keys", "keys"),
     ("Array.from", "slice"),
 ];
+
+const WAITED: &str = "all";
+
+/// `Awaited` and `X` of `Awaited<X>` or `Promise<X>`, whose value every use waits for, `ReturnType` and `typeof make` of `ReturnType<typeof make>`.
+fn computed(text: &str) -> Option<(&str, &str)> {
+    let (name, rest) = text.split_once('<')?;
+    matches!(name, "Awaited" | "Promise" | "PromiseLike" | "ReturnType")
+        .then_some((name, rest.strip_suffix('>')?.trim()))
+}
 
 /// The written type of what one step of a container leads to.
 fn part(text: &str, step: Step<'_>) -> Option<String> {
@@ -104,13 +186,8 @@ fn part(text: &str, step: Step<'_>) -> Option<String> {
 /// The part a callback of `method` receives as parameter `position`.
 fn received<'t>(text: &'t str, method: &str, position: usize) -> Option<&'t str> {
     match (typescript_text::container(text)?, method, position) {
-        (
-            Container::List(element),
-            "forEach" | "map" | "filter" | "some" | "every" | "find" | "findIndex" | "findLast"
-            | "findLastIndex" | "flatMap",
-            0,
-        )
-        | (Container::List(element), "sort" | "toSorted", 0 | 1)
+        (Container::List(element), method, 0) if visits(method) => Some(element),
+        (Container::List(element), "sort" | "toSorted", 0 | 1)
         | (Container::List(element), "reduce" | "reduceRight", 1) => Some(element),
         (Container::Map(_, value), "forEach", 0) => Some(value),
         (Container::Map(key, _), "forEach", 1) => Some(key),
@@ -130,6 +207,17 @@ impl<'a> Index<'a> {
         if let Some(inner) = typescript_text::unwrapped_utility(&text) {
             let text = inner.to_owned().into();
             return self.held(Written { text, file, scope });
+        }
+        if let Some((name, inner)) = computed(&text) {
+            let _guard = DepthGuard::enter()?;
+            if name != "ReturnType" {
+                let text = inner.to_owned().into();
+                return self.held(Written { text, file, scope });
+            }
+            let function = inner.strip_prefix("typeof ")?;
+            let reference = receiver_call("", scope, u32::MAX, facts::NO_BYTE);
+            let imports = self.file_imports.get(file as usize)?;
+            return self.held_expression(file, imports, &reference, &format!("{function}()"));
         }
         if typescript_text::container(&text).is_some() {
             let name = text
@@ -244,9 +332,145 @@ impl<'a> Index<'a> {
         Held::Types(types)
     }
 
-    fn held_step(&self, held: Held<'a>, step: Step<'_>) -> Option<Held<'a>> {
+    /// The constraint of the type parameter `name` around a place: `Row` for `T extends Row`.
+    /// `Some(None)` where it says nothing; `None` where no such parameter hides the types.
+    pub(super) fn typescript_bound(
+        &self,
+        file: u32,
+        scope: Option<u32>,
+        name: &str,
+    ) -> Option<Option<Ids>> {
+        let facts = self.facts(file)?;
+        let bound = super::scope_chain(facts, scope).find_map(|local| {
+            let symbol = self
+                .symbols
+                .get((self.base[file as usize] + local) as usize)?;
+            if !symbol.signature.contains('<') {
+                return None;
+            }
+            typescript_text::type_parameter_bound(&symbol.signature, name)
+        })?;
+        let Some(_guard) = DepthGuard::enter() else {
+            return Some(None);
+        };
+        let types: Ids = typescript_text::intersected(bound)
+            .into_iter()
+            .filter_map(|part| {
+                let part = typescript_text::unwrapped_utility(part).unwrap_or(part);
+                let part = typescript_text::plain_name(part).filter(|part| *part != name)?;
+                self.resolve_type(file, None, scope, part)
+            })
+            .flat_map(|(types, _)| types)
+            .collect();
+        Some((!types.is_empty()).then_some(types))
+    }
+
+    /// One element of a list.
+    fn element(&self, held: &Held<'a>) -> Option<Held<'a>> {
+        match held {
+            Held::List(element) => Some((**element).clone()),
+            Held::Parts(parts) => {
+                let mut all = Ids::new();
+                for part in parts.iter().flatten() {
+                    match part {
+                        Held::Types(types) => all.extend_from_slice(types),
+                        part => return (parts.len() == 1).then(|| part.clone()),
+                    }
+                }
+                all.sort_unstable();
+                all.dedup();
+                (!all.is_empty()).then_some(Held::Types(all))
+            }
+            Held::Container(Written { text, file, scope }) => {
+                let text = received(text, "forEach", 0)?.to_owned().into();
+                let (file, scope) = (*file, *scope);
+                self.held(Written { text, file, scope })
+            }
+            Held::Types(_) => None,
+        }
+    }
+
+    /// What the parameter `position` of a callback that `method` of `held` calls is.
+    fn visited(&self, held: &Held<'a>, method: &str, position: usize) -> Option<Held<'a>> {
+        match held {
+            Held::Container(Written { text, file, scope }) if method != "then" => {
+                let text = received(text, method, position)?.to_owned().into();
+                let (file, scope) = (*file, *scope);
+                self.held(Written { text, file, scope })
+            }
+            Held::List(_) | Held::Parts(_) if method != "then" => {
+                (visits(method) && position == 0).then(|| self.element(held))?
+            }
+            // The value of a promise; a type of the project may have a `then` of its own.
+            Held::Types(types) => (method == "then"
+                && position == 0
+                && types
+                    .iter()
+                    .all(|&part| self.members(part, method).is_empty()))
+            .then(|| held.clone()),
+            _ => (position == 0).then(|| held.clone()),
+        }
+    }
+
+    /// What the callback of `rows.map((row) => row.next())` gives back.
+    fn given_back(&self, held: &Held<'a>, step: Step<'_>, site: Site<'_>) -> Option<Held<'a>> {
+        let _guard = DepthGuard::enter()?;
+        let (parameter, value) = typescript_text::callback_value(step.callback)?;
+        let steps = chains::indexed_steps(value);
+        if let Some((first, rest)) = steps.as_ref().and_then(|steps| steps.split_first())
+            && first.name == parameter
+            && !first.call
+        {
+            let mut value = self.visited(held, step.name, 0)?;
+            for step in rest {
+                value = self.held_step(value, *step, site)?;
+            }
+            return Some(value);
+        }
+        self.held_expression(site.file, site.imports, site.reference, value)
+    }
+
+    fn held_step(&self, held: Held<'a>, step: Step<'_>, site: Site<'_>) -> Option<Held<'a>> {
+        if step.call && !step.callback.is_empty() {
+            match step.name {
+                "map" if is_list(&held) => {
+                    return Some(Held::List(Box::new(self.given_back(&held, step, site)?)));
+                }
+                "flatMap" if is_list(&held) => {
+                    let given = self.given_back(&held, step, site)?;
+                    return Some(Held::List(Box::new(self.element(&given)?)));
+                }
+                "then" if self.visited(&held, "then", 0).is_some() => {
+                    return self.given_back(&held, step, site);
+                }
+                _ => {}
+            }
+        }
         let types = match held {
             Held::Types(types) => types,
+            Held::Parts(parts) if step.name.starts_with(facts::STEP_TUPLE_PART) => {
+                let position: usize = step.name[facts::STEP_TUPLE_PART.len()..].parse().ok()?;
+                return parts.into_iter().nth(position)?;
+            }
+            Held::List(_) | Held::Parts(_) => {
+                return match (step.name, step.call) {
+                    (facts::STEP_INDEX, _) => match (&held, step.callback.parse::<usize>()) {
+                        (Held::Parts(parts), Ok(position)) => parts.get(position)?.clone(),
+                        _ => self.element(&held),
+                    },
+                    (facts::STEP_ITEM, _)
+                    | ("at" | "find" | "findLast" | "pop" | "shift", true) => self.element(&held),
+                    (
+                        "filter" | "slice" | "concat" | "reverse" | "sort" | "splice" | "toSorted"
+                        | "toReversed" | "toSpliced" | "values",
+                        true,
+                    ) => Some(Held::List(Box::new(self.element(&held)?))),
+                    (name, false) if name.starts_with(facts::STEP_TUPLE_PART) => {
+                        self.element(&held)
+                    }
+                    _ => None,
+                };
+            }
             Held::Container(Written { text, file, scope }) => {
                 let text = part(&text, step)?.into();
                 return self.held(Written { text, file, scope });
@@ -370,22 +594,56 @@ impl<'a> Index<'a> {
         scope: Option<u32>,
         binding: &Binding,
     ) -> Option<Held<'a>> {
+        let follow = || self.followed_value(file, imports, scope, binding);
+        let index = self
+            .facts(file)
+            .and_then(|facts| facts.bindings.element_offset(binding));
+        match index {
+            Some(index) if super::RESOLVING.get() => super::known::remembered(
+                &BOUND_VALUES,
+                (file, index, scope),
+                || None,
+                || follow().map(Held::kept),
+            ),
+            _ => follow(),
+        }
+    }
+
+    fn followed_value(
+        &self,
+        file: u32,
+        imports: &Imports,
+        scope: Option<u32>,
+        binding: &Binding,
+    ) -> Option<Held<'a>> {
         let type_name: &str = &binding.type_name;
         let reference = receiver_call("", scope, binding.line, binding.value_byte);
         if let Some(collection) = type_name.strip_prefix("range:") {
             let held = self.held_expression(file, imports, &reference, collection)?;
-            return self.held_step(
-                held,
-                Step {
-                    name: facts::STEP_ITEM,
-                    call: false,
-                    tries: 0,
-                    callback: "",
-                },
-            );
+            let item = Step {
+                name: facts::STEP_ITEM,
+                call: false,
+                tries: 0,
+                callback: "",
+            };
+            let site = Site {
+                file,
+                imports,
+                reference: &reference,
+            };
+            return self.held_step(held, item, site);
         }
         if let Some(expression) = type_name.strip_prefix(facts::TYPEOF_PREFIX) {
             return self.held_expression(file, imports, &reference, expression);
+        }
+        // `rows.map((list) => list.forEach(..))`: the parameter of a callback.
+        if let Some((callee, marker)) = type_name
+            .strip_prefix(facts::CHAIN_QUALIFIER_PREFIX)
+            .and_then(|chain| chain.rsplit_once(",#arg0x"))
+        {
+            let position = marker.split('=').next()?.parse().ok()?;
+            let reference = receiver_call("", scope, binding.line, binding.value_byte);
+            return self.visited_by(file, imports, &reference, callee, position);
         }
         let call = type_name.strip_prefix("await:").unwrap_or(type_name);
         chains::call_binding(call)?;
@@ -408,7 +666,7 @@ impl<'a> Index<'a> {
             for alternative in alternatives {
                 match self.held_expression(file, imports, reference, alternative)? {
                     Held::Types(found) => types.extend(found),
-                    Held::Container(_) => return None,
+                    _ => return None,
                 }
             }
             types.sort_unstable();
@@ -422,6 +680,36 @@ impl<'a> Index<'a> {
             let (byte, line) = (byte.parse().ok()?, line.parse().ok()?);
             let reference = receiver_call("", reference.scope, line, byte);
             return self.held_expression(file, imports, &reference, value);
+        }
+        let site = Site {
+            file,
+            imports,
+            reference,
+        };
+        // `[load(), make()][0].run()`, `[...rows]`
+        if expression.starts_with('[')
+            && let Some(close) = chains::closing(expression.as_bytes(), 0, b'[', b']')
+        {
+            let parts = typescript_text::split(&expression[1..close], b',');
+            let spread = parts.iter().any(|part| part.starts_with("..."));
+            let parts: Vec<Option<Held<'a>>> = parts
+                .into_iter()
+                .map(|part| match part.strip_prefix("...") {
+                    Some(list) => {
+                        self.element(&self.held_expression(file, imports, reference, list)?)
+                    }
+                    None => self.held_expression(file, imports, reference, part),
+                })
+                .collect();
+            let mut held = Held::Parts(parts);
+            if spread {
+                held = Held::List(Box::new(self.element(&held)?));
+            }
+            let chain = format!("head{}", &expression[close + 1..]);
+            for step in chains::indexed_steps(&chain)?.into_iter().skip(1) {
+                held = self.held_step(held, step, site)?;
+            }
+            return Some(held);
         }
         if expression.starts_with('(')
             && let Some(close) = chains::closing(expression.as_bytes(), 0, b'(', b')')
@@ -441,7 +729,7 @@ impl<'a> Index<'a> {
                 // The bracket stands for the head of the chain.
                 let chain = format!("head{}", &expression[close + 1..]);
                 for step in chains::indexed_steps(&chain)?.into_iter().skip(1) {
-                    held = self.held_step(held, step)?;
+                    held = self.held_step(held, step, site)?;
                 }
                 return Some(held);
             }
@@ -466,22 +754,31 @@ impl<'a> Index<'a> {
         {
             let close = chains::closing(expression.as_bytes(), function.len(), b'(', b')')?;
             let inner = &expression[function.len() + 1..close];
-            let held = self.held_expression(file, imports, reference, inner)?;
-            let list = Step {
-                name: method,
-                call: true,
-                tries: 0,
-                callback: "",
-            };
-            (self.held_step(held, list)?, steps.get(2..)?)
+            (self.listed(inner, method, site)?, steps.get(2..)?)
         } else {
             let (first, rest) = steps.split_first()?;
             (self.held_head(file, imports, reference, *first)?, rest)
         };
         for step in rest {
-            held = self.held_step(held, *step)?;
+            held = self.held_step(held, *step, site)?;
         }
         Some(held)
+    }
+
+    /// What `Object.values(inner)` gives; every promise that `Promise.all` waits for is known by
+    /// its value already, so the list stays what it is.
+    fn listed(&self, inner: &str, method: &str, site: Site<'_>) -> Option<Held<'a>> {
+        let held = self.held_expression(site.file, site.imports, site.reference, inner)?;
+        if method == WAITED {
+            return Some(held);
+        }
+        let list = Step {
+            name: method,
+            call: true,
+            tries: 0,
+            callback: "",
+        };
+        self.held_step(held, list, site)
     }
 
     fn holds_containers(&self, file: u32) -> bool {
@@ -534,7 +831,7 @@ impl<'a> Index<'a> {
         }
         match self.held_expression(file, imports, reference, qualifier)? {
             Held::Types(types) => self.chain_targets(&types, &reference.name),
-            Held::Container(_) => None,
+            _ => None,
         }
     }
 
@@ -544,6 +841,12 @@ impl<'a> Index<'a> {
         let container = recorded.strip_prefix(facts::FULL_TYPE_PREFIX)?;
         typescript_text::container(container)?;
         let mut held = Held::Types(smallvec::smallvec![owner]);
+        let file = self.symbols[owner as usize].file;
+        let site = Site {
+            file,
+            imports: self.file_imports.get(file as usize)?,
+            reference: &receiver_call("", None, 0, facts::NO_BYTE),
+        };
         for name in fields {
             let step = Step {
                 name,
@@ -551,11 +854,11 @@ impl<'a> Index<'a> {
                 tries: 0,
                 callback: "",
             };
-            held = self.held_step(held, step)?;
+            held = self.held_step(held, step, site)?;
         }
         match held {
             Held::Types(types) => Some(types),
-            Held::Container(_) => None,
+            _ => None,
         }
     }
 
@@ -571,21 +874,49 @@ impl<'a> Index<'a> {
         if !self.holds_containers(file) {
             return None;
         }
+        match self.visited_by(file, imports, reference, callee, position)? {
+            Held::Types(types) => Some(types),
+            _ => None,
+        }
+    }
+
+    fn visited_by(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        callee: &str,
+        position: usize,
+    ) -> Option<Held<'a>> {
         let steps = chains::tagged_steps(callee)?;
         let (method, receiver) = steps.split_last()?;
-        let (first, rest) = receiver.split_first()?;
-        let mut held = self.held_head(file, imports, reference, *first)?;
-        for step in rest {
-            held = self.held_step(held, *step)?;
-        }
-        let Held::Container(Written { text, file, scope }) = held else {
-            return None;
+        let site = Site {
+            file,
+            imports,
+            reference,
         };
-        let text = received(&text, method.name, position)?.to_owned().into();
-        match self.held(Written { text, file, scope })? {
-            Held::Types(types) => Some(types),
-            Held::Container(_) => None,
+        let (mut held, rest) = match receiver {
+            [object, function, rest @ ..] if !function.callback.is_empty() => {
+                let listed = LISTED
+                    .iter()
+                    .find(|(path, _)| path.split_once('.') == Some((object.name, function.name)));
+                match listed {
+                    Some((_, method)) => (self.listed(function.callback, method, site)?, rest),
+                    None => (
+                        self.held_head(file, imports, reference, *object)?,
+                        &receiver[1..],
+                    ),
+                }
+            }
+            _ => {
+                let (first, rest) = receiver.split_first()?;
+                (self.held_head(file, imports, reference, *first)?, rest)
+            }
+        };
+        for step in rest {
+            held = self.held_step(held, *step, site)?;
         }
+        self.visited(&held, method.name, position)
     }
 
     /// What the type parameter `wanted` of `callee` is in `mapValue(stores, (store) => ..)` under
@@ -610,6 +941,7 @@ impl<'a> Index<'a> {
         let given = match given {
             Held::Types(types) => return (declared == wanted).then_some(types),
             Held::Container(given) => given,
+            _ => return None,
         };
         let declared = self.held(Written {
             text: declared.into(),
@@ -635,7 +967,7 @@ impl<'a> Index<'a> {
         let Written { file, scope, .. } = given;
         match self.held(Written { text, file, scope })? {
             Held::Types(types) => Some(types),
-            Held::Container(_) => None,
+            _ => None,
         }
     }
 
@@ -652,13 +984,14 @@ impl<'a> Index<'a> {
             scope,
         });
         match held? {
-            Held::Container(_) => Some(Ids::new()),
             Held::Types(types) => {
                 let text = recorded.strip_prefix(facts::FULL_TYPE_PREFIX)?;
                 (typescript_text::unwrapped_utility(text).is_some()
+                    || computed(text).is_some()
                     || self.applied_alias(file, scope, text).is_some())
                 .then_some(types)
             }
+            _ => Some(Ids::new()),
         }
     }
 }

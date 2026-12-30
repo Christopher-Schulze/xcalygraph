@@ -1683,12 +1683,15 @@ impl<'a> Skim<'a> {
             super::beyond_grammar();
         }
         self.parameters()?;
-        if self.eat(":") {
-            self.a_type()?;
-        }
+        let result = if self.eat(":") {
+            Some(self.a_type()?)
+        } else {
+            None
+        };
         let body = self.pos;
         self.block()?;
         self.define(start, name, SymKind::Fn, Some(body));
+        self.returned(start, result);
         Ok(())
     }
 
@@ -1744,11 +1747,16 @@ impl<'a> Skim<'a> {
             self.terminator()?;
         }
         self.define(start, name, SymKind::Method, body);
+        self.returned(start, result);
+        Ok(())
+    }
+
+    /// The declared result of the function or method that starts at `start`.
+    fn returned(&mut self, start: usize, result: Option<Span>) {
         if let Some(result) = result {
             let type_name = engine::result_type(self.path, self.source(result));
             self.returns.push((self.byte_of(start), type_name));
         }
-        Ok(())
     }
 
     /// `private ?Row $a = null, $b;` behind its modifiers. The engine knows one name for each

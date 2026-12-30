@@ -1038,11 +1038,13 @@ impl<'s, 'f> Reader<'s, 'f> {
         origin: Origin,
         value: String,
     ) {
+        // The first place is the one where nothing else can be meant; behind the block the name
+        // can have come another way, also where the block ends right there.
         let mut places = Places::new();
         places.push((from, block.end));
-        for &place in &block.behind {
+        for (index, &place) in block.behind.iter().enumerate() {
             match places.last_mut() {
-                Some(last) if last.1 == place.0 => last.1 = place.1,
+                Some(last) if index > 0 && last.1 == place.0 => last.1 = place.1,
                 _ => places.push(place),
             }
         }
@@ -1257,7 +1259,11 @@ impl<'s, 'f> Reader<'s, 'f> {
                 behind: Places::new(),
                 ..block.clone()
             };
-            if !leaves {
+            if kind == "with" && !leaves {
+                // Every way behind it leads through its body.
+                inner.end = block.end;
+                inner.behind.clone_from(&block.behind);
+            } else if !leaves {
                 // A clause next to this one does not see its values, unless it handles them.
                 let from = if matches!(kind, "if" | "match") {
                     behind
@@ -1513,7 +1519,7 @@ impl<'s, 'f> Reader<'s, 'f> {
                             self.binding.push(name);
                             let mut places = Places::new();
                             places.push((self.start(open), self.start(close)));
-                            self.write_at(block, path, at, places, Origin::Assigned, value);
+                            self.write_at(block, path, at, places, Origin::Own, value);
                         }
                     }
                 }
@@ -1553,7 +1559,7 @@ impl<'s, 'f> Reader<'s, 'f> {
                             let path = self.word(name).to_owned();
                             let at = self.start(name);
                             let value = UNKNOWN.to_owned();
-                            self.write_at(block, path, at, places, Origin::Assigned, value);
+                            self.write_at(block, path, at, places, Origin::Own, value);
                         }
                     }
                 }

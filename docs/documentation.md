@@ -202,6 +202,10 @@ In Python annotations, names inside callable parameter lists, nested generic arg
 
 Python import aliases retain their lexical and branch visibility; function- and class-local imports are not module re-exports, and conflicting or shadowed bindings stay ambiguous. Comments in multiline imports are ignored. Proven optional imports and callable fallbacks can contribute inferred call targets; a direct import after a definition or a direct unchanged function definition after an import can supersede the earlier binding. When repeated module functions are all direct and unchanged, an import can reach the last definition as inferred. `typing.TYPE_CHECKING` imports support type references only when the standard `typing` binding is proven unshadowed. Dynamic rebinding and unsupported control flow are not fully analyzed.
 
+A name that a function introduces hides the field and the outer variable of that name, also where its type is unknown. `src/extract/introduced_names.rs` finds what no reader of types has seen in Java, C#, Kotlin and Swift (`var row = rows[0]`, `row -> ..`, `out var row`, `case Fox(var row)`, `for (row in rows)`, `{ row, at in .. }`) with the text it holds in; it takes the type or the value that stands beside the name, else the name only hides. Variables of C, C++ and Objective-C end with their block. After `row = Row(); row = rows["a"]` Python and Ruby no longer take `row` for a `Row`; behind a branch that may have changed it, a relation is inferred.
+
+No source ends a run or takes it over: nesting beyond the limit of a reader goes to the grammar, which has a stack of its own, the C reader gives up a file that it would go back over more than 16 times, and the resolver follows each question once per outermost question, also where it met the depth limit.
+
 Python values type receivers that no declaration names, always inferred (`src/extract/python_types.rs` records them, `src/resolve/python_types.rs` follows them). Recorded per function are the values of names and of paths such as `self.disk` with the places that can observe them, `isinstance` checks, results, parameters, bases, fields and module variables. Followed are containers and their items, loops, comprehensions, unpacking, `with`, `await`, `super()`, properties, `__get__`, `__call__`, `cast`, type parameters, overloads, protocols and decorators of the root that return another function. A name with several values keeps every alternative; an unknown one never makes a fact.
 
 A parameter of a test or fixture takes what the pytest fixture of its name returns or yields: one of the class, then of the file, then of the nearest `conftest.py`. The test calls that fixture (inferred), also through `@pytest.mark.usefixtures("name")`; a parameter that `parametrize` fills does not. An absolute Python import that names no module of the root starts at the nearest directory above the file that is no package, or at its `src`; modules of the standard library stay external. Names under `if TYPE_CHECKING:` are types only. A parameter or local hides the function, class or variable of its name in the same file, unless the function declares it `global` or `nonlocal`.
@@ -229,6 +233,8 @@ An import follows the export lines between it and the declaration: `export { a a
 | `child: string \| Row`, `type Child = string \| Row \| Child[]` | the arms of the project that have the member, inferred; basic types, lists and types from outside are passed over |
 | `x.kind === "disk"`, `switch (x.kind) { case Kind.Disk: }` | the alternatives of the union whose member `kind` can have that value; named constants are compared by the literal they hold |
 | `isDisk(x) \|\| isLamp(x)`, a failed test, `default:` | the alternatives that remain |
+
+Values that no type names are followed through the code, always inferred: what a callback gives back (`rows.map((row) => row.next())`, `flatMap`, `.then((row) => ..)`), the parts of `await Promise.all([load(), make()])` and of a list literal, `(await all()).forEach(..)`. `T extends Row` has the members of `Row`, `Awaited<..>`, `Promise<..>` and `ReturnType<typeof make>` those of their value.
 
 A test only takes alternatives away: one that is left is exact, several are inferred, and an alternative whose value is unknown stays. A `let` without a first value has the types of everything it is assigned, unless one of these values is unknown.
 
@@ -563,7 +569,7 @@ A `macro_rules!` of the same file that writes `fn $name` declares a function at 
 
 A trait owns its associated types: `Self::Error` in the trait, `S::Error` with `S: Sink` and `<S as Sink>::Error` use the `type Error` that `Sink` declares; a parameter whose bounds declare the name twice proves nothing, and `Self::Error` inside an `impl` is the alias written next to it and adds no use. An item declared inside a method belongs to that method (`Parser::parse::State`), so its variants resolve like those of any enum. Constants and variants count inside macro arguments too (`vec![Any]`).
 
-Go receivers are evaluated as types from the written expression, following parameters, fields, declared results, package variables, conversions and composite literals. A selector, call, index, dereference or range takes exactly one step: `for _, row := range rows` over `[][]*T` gives `[]*T`, a map gives its key and value, a channel its element, an iterator function the parameters of its `yield`. Tables of anonymous structs keep their field types. A local declaration hides a package or an item of the same name exactly within its lexical extent. A value whose type cannot be read this way stays unknown and gets no guessed target.
+Go receivers are evaluated as types from the written expression, following parameters, fields, declared results, package variables, conversions and composite literals. A selector, call, index, dereference or range takes exactly one step: `for _, row := range rows` over `[][]*T` gives `[]*T`, a map gives its key and value, a channel its element, an iterator function the parameters of its `yield`. Tables of anonymous structs keep their field types. A local declaration hides a package or an item of the same name exactly within its lexical extent. A value whose type cannot be read this way stays unknown and gets no guessed target. Type arguments go along: `Box[*Row]` gives `Row` for its field `Value T`, for `Get() T` and behind `NewBox[*Row]()`, `atomic.Pointer[Row]` for `Load()`, and a parameter of type `T Shape` has the methods of `Shape`. Arguments that a call only implies (`First(rows)`) and those of an embedded type stay open.
 
 A type reference from a type's own body, methods or `impl` header to itself and a recursive call produce no relation in any language: they say nothing about who depends on it. `show` therefore lists outside users, and `audit` reports a private type or function that only uses itself.
 
@@ -1074,7 +1080,7 @@ The retained timing artifacts and exact source identities are required when comp
 
 ### Relation accuracy
 
-Measured 2026-12-29 with extraction 383 and resolution 324. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
+Measured 2026-12-30 with extraction 386 and resolution 325. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
 
 Recall counts distinct reference pairs found. Exact and inferred count right/wrong claims, including compiler-confirmed targets whose caller remains unproven in the compiler index comparison. Unjudged counts explicit unknown verdicts outside precision. Files counts extracted files of all roles across the project. Oracle scope differs by language. SQL lacks a pinned run. Bash, Groovy, Kotlin and Scala lack comparable totals.
 
@@ -1102,7 +1108,7 @@ Recall counts distinct reference pairs found. Exact and inferred count right/wro
 | go | cobra | 619/619 | 2533/0 | 1/0 | 6 | 63 |
 | go | sqlc | 6035/6035 | 11018/0 | 676/0 | 98 | 852 |
 | java | gson | 2860/2862 | 7836/0 | 213/13 | 510 | 305 |
-| java | guice † | 6885/6896 | 14685/0 | 4275/15 | 2395 | 752 |
+| java | guice † | 6885/6896 | 14685/0 | 4276/15 | 2395 | 752 |
 | javascript | axios | 192/201 | 723/0 | 0/0 | 298 | 511 |
 | javascript | express | 63/64 | 92/0 | 1/0 | 528 | 187 |
 | jinja | ansible-role-mysql † | 65/65 | 61/0 | 6/0 | 0 | 37 |
@@ -1130,13 +1136,13 @@ Recall counts distinct reference pairs found. Exact and inferred count right/wro
 | razor | razor-pages † | 335/338 | 574/0 | 37/3 | 0 | 351 |
 | robot | robotdemo | 23/23 | 23/0 | 0/0 | 0 | 13 |
 | robot | webdemo † | 21/21 | 21/0 | 0/0 | 0 | 19 |
-| ruby | grape † | 2275/2568 | 1274/0 | 1395/15 | 1052 | 472 |
-| ruby | rack | 824/955 | 734/0 | 310/4 | 219 | 177 |
+| ruby | grape † | 2279/2568 | 1274/0 | 1399/15 | 1052 | 472 |
+| ruby | rack | 824/955 | 734/0 | 310/4 | 218 | 177 |
 | rust | ripgrep | 3292/3332 | 7479/0 | 2354/2 | 452 | 204 |
 | solidity | solidity-erc721 † | 149/149 | 237/0 | 0/0 | 18 | 76 |
 | solidity | solmate | 92/92 | 149/0 | 0/0 | 1644 | 67 |
-| swift | SwiftFormat † | 3414/3444 | 2388/0 | 3008/31 | 13712 | 702 |
-| swift | swift-argument-parser | 691/711 | 700/0 | 382/19 | 1228 | 255 |
+| swift | SwiftFormat † | 3415/3444 | 2390/0 | 3008/31 | 13712 | 702 |
+| swift | swift-argument-parser | 691/711 | 699/0 | 384/19 | 1228 | 255 |
 | terraform | microservices-demo | 40/40 | 40/0 | 1/0 | 0 | 339 |
 | terraform | terraform-null-label † | 944/944 | 857/0 | 0/0 | 0 | 57 |
 | typescript | hono | 1636/1649 | 4885/0 | 220/0 | 551 | 558 |

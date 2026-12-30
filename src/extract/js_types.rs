@@ -34,7 +34,8 @@ const NO_VALUE: [&str; 16] = [
 ];
 
 /// Functions whose argument is the container they list.
-const LISTED: [&str; 4] = [
+const LISTED: [&str; 5] = [
+    "Promise.all",
     "Object.values",
     "Object.entries",
     "Object.keys",
@@ -1196,7 +1197,8 @@ impl<'s> Reader<'s, '_> {
         let own = alternatives
             || last != first
             || !value.ends_with(')')
-            || LISTED.iter().any(|name| value.starts_with(name));
+            || LISTED.iter().any(|name| value.starts_with(name))
+            || value.contains("=>");
         if own && self.ends(self.after(end), end) {
             let mut names = self.pattern_names(first, last, &value);
             if object {
@@ -1484,7 +1486,9 @@ impl<'s> Reader<'s, '_> {
             return self.written_value(self.after(at));
         }
         // `[...stores]` lists what `stores` holds.
-        let (mut text, mut last) = if word == "[" {
+        let (mut text, mut last) = if word == "[" && self.text(at + 1) != "." {
+            self.written_list(at)?
+        } else if word == "[" {
             let close = self.closing(at)?;
             let first = (at + 1..=at + 3)
                 .all(|dot| self.text(dot) == ".")
@@ -1539,6 +1543,13 @@ impl<'s> Reader<'s, '_> {
                     text.push('(');
                     if listed {
                         text.push_str(&self.written_value(first)?.0);
+                    } else if let Some((_, method)) = text.trim_end_matches('(').rsplit_once('.')
+                        && first < close
+                        && let Some(arguments) = self.span(first, close)
+                        && let Some(arguments) = arguments.strip_suffix(')')
+                        && let Some(told) = typescript_text::telling_argument(method, arguments)
+                    {
+                        text.push_str(&told);
                     }
                     text.push(')');
                     last = close;
@@ -1550,6 +1561,35 @@ impl<'s> Reader<'s, '_> {
             }
         }
         Some((text, last))
+    }
+
+    /// `[load(), 1]` as `[load(),_]` and its last token; a list of literals says nothing.
+    fn written_list(&self, open: usize) -> Option<(String, usize)> {
+        const MOST: usize = 8;
+        let close = self.closing(open)?;
+        let mut parts = Vec::new();
+        let mut at = self.after(open);
+        while at < close {
+            if parts.len() == MOST {
+                return None;
+            }
+            let written = self.written_value(at).filter(|(_, last)| {
+                let next = self.after(*last);
+                next == close || self.text(next) == ","
+            });
+            parts.push(written.map_or_else(|| "_".to_owned(), |(text, _)| text));
+            while at < close && self.text(at) != "," {
+                at = match self.text(at) {
+                    "(" | "[" | "{" => self.after(self.closing(at)?),
+                    _ => self.after(at),
+                };
+            }
+            at = if at < close { self.after(at) } else { close };
+        }
+        parts
+            .iter()
+            .any(|part| part != "_")
+            .then(|| (format!("[{}]", parts.join(",")), close))
     }
 
     /// Name, first token and text of the value in `const name = value`.

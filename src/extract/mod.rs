@@ -110,6 +110,16 @@ pub mod grammars;
 mod hcl;
 mod hcl_syntax;
 mod html;
+#[cfg(any(
+    feature = "lang-c",
+    feature = "lang-cpp",
+    feature = "lang-csharp",
+    feature = "lang-java",
+    feature = "lang-kotlin",
+    feature = "lang-objc",
+    feature = "lang-swift"
+))]
+mod introduced_names;
 mod jcl;
 mod jinja;
 #[cfg(feature = "lang-python")]
@@ -277,7 +287,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 383;
+const EXTRACTION_VERSION: u32 = 386;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -912,6 +922,7 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     ) {
         lang::c::macro_references(content, &mut facts);
         function_pointers::add(content, &mut facts);
+        introduced_names::end_with_block(&String::from_utf8_lossy(content), &spans, &mut facts);
     }
     #[cfg(feature = "lang-c")]
     if let Some(rewritten) = heads {
@@ -1072,6 +1083,24 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         outside_names::add(
             file_type,
             record.role == Role::Gen,
+            &String::from_utf8_lossy(content),
+            &spans,
+            &mut facts,
+        );
+    }
+    #[cfg(any(
+        feature = "lang-csharp",
+        feature = "lang-java",
+        feature = "lang-kotlin",
+        feature = "lang-swift"
+    ))]
+    if let Some(
+        language @ (FileType::Java | FileType::CSharp | FileType::Kotlin | FileType::Swift),
+    ) = record.file_type
+    {
+        // After every reader of types: what none of them has typed hides the names around it.
+        introduced_names::add(
+            language,
             &String::from_utf8_lossy(content),
             &spans,
             &mut facts,

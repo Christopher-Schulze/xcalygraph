@@ -445,6 +445,71 @@ impl<'a> Index<'a> {
         })
     }
 
+    /// What an exact relation becomes whose receiver has other values as well: in
+    /// `x = Row(); x = rows["a"]; x.go()` the row is gone. `None` where it stays.
+    pub(super) fn python_rebound(
+        &self,
+        file: u32,
+        reference: &Ref,
+        exact: &Outcome,
+    ) -> Option<Outcome> {
+        let Outcome::Targets(targets, Confidence::Exact) = exact else {
+            return None;
+        };
+        let path = reference.qualifier.as_deref()?;
+        let path = path
+            .strip_prefix(facts::CHAIN_QUALIFIER_PREFIX)
+            .unwrap_or(path);
+        let end = path
+            .find(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+            .unwrap_or(path.len());
+        let name = &path[..end];
+        let locals = &self.python_file(file).locals;
+        if !locals.several(reference.scope, name) {
+            return None;
+        }
+        let evaluator = Evaluator {
+            index: self,
+            steps: std::cell::Cell::new(MAX_STEPS),
+        };
+        let place = Place {
+            file,
+            scope: reference.scope,
+            byte: Some(reference.byte),
+            receiver: None,
+            types: &[],
+            depth: 0,
+        };
+        let value = evaluator.name(name, &place);
+        let typed = self.python_typed(file, reference);
+        if let Some(Outcome::Targets(found, _)) = &typed {
+            let same = found
+                .iter()
+                .map(|(id, _)| id)
+                .eq(targets.iter().map(|(id, _)| id));
+            return (!same || !is_known(&value)).then_some(typed).flatten();
+        }
+        // `row = row.with_name("a")`: most likely the same again.
+        let follows = locals
+            .at(reference.scope, name, reference.byte)
+            .is_some_and(|seen| {
+                seen.open
+                    || seen.values.iter().any(|(_, value)| {
+                        value
+                            .strip_prefix(name)
+                            .is_some_and(|rest| rest.starts_with(['.', '(']))
+                    })
+            });
+        if !follows {
+            return Some(typed.unwrap_or(Outcome::Unresolved));
+        }
+        let weaker = targets
+            .iter()
+            .map(|&(id, _)| (id, Confidence::Inferred))
+            .collect();
+        Some(Outcome::Targets(weaker, Confidence::Inferred))
+    }
+
     /// The member that `receiver.name` means, or the function a local name holds.
     pub(super) fn python_typed(&self, file: u32, reference: &Ref) -> Option<Outcome> {
         let evaluator = Evaluator {

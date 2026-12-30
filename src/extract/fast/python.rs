@@ -19,7 +19,7 @@ use crate::extract::engine::{self, Definition, FileContext, Hooks, Parsed};
 /// (a 60k-token file needs 28k ticks), so this is not the engine's 4096
 /// cursor limit. Past it the skim bails to the engine.
 /// Operands in one row, `a + b + ..`: each stands one level below the next.
-const MOST_OPERANDS: usize = 2000;
+const MOST_OPERANDS: usize = 1_000;
 /// Expressions inside of each other.
 const MAX_DEPTH: usize = 200;
 const MATCH_LIMIT: u32 = 4_000_000;
@@ -2733,6 +2733,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_suite(&mut self, owner_indent: u32, ctx: Ctx) -> Option<SuiteOut> {
+        self.deeper(|skim| skim.parse_suite_inside(owner_indent, ctx))
+    }
+
+    fn parse_suite_inside(&mut self, owner_indent: u32, ctx: Ctx) -> Option<SuiteOut> {
         // The colon is consumed by the caller.
         let same_line = self
             .peek()

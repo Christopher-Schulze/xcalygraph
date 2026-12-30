@@ -117,7 +117,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 324;
+pub const RESOLVE_VERSION: u32 = 325;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -2537,6 +2537,12 @@ impl<'a> Index<'a> {
                 .collect();
             return (!types.is_empty()).then_some((types, Confidence::Exact));
         }
+        #[cfg(feature = "lang-typescript")]
+        if self.file_type(file) == Some(FileType::TypeScript)
+            && let Some(bound) = self.typescript_bound(file, scope, name)
+        {
+            return bound.map(|types| (types, Confidence::Exact));
+        }
         if self.file_type(file) == Some(FileType::Swift)
             && let Some((home, rest)) = self.swift_module_path(file, scope, name)
         {
@@ -3606,7 +3612,16 @@ impl<'a> Index<'a> {
             }
         }
         let mut reached: Option<HashSet<(u32, u32)>> = None;
-        for (reference_index, reference) in references.iter().enumerate() {
+        // `const b = a.next(), c = b.next()` on one line: the value of `b` is asked for before the
+        // one of `c`, which then finds the answer instead of following the whole chain again.
+        let mut order: Vec<usize> = Vec::new();
+        if self.is_ecmascript(file) {
+            order.extend(0..references.len());
+            order.sort_by_key(|&index| (references[index].line, references[index].byte));
+        }
+        for place in 0..references.len() {
+            let reference_index = order.get(place).copied().unwrap_or(place);
+            let reference = &references[reference_index];
             let local_reference = u32::try_from(reference_index).ok();
             let mut source = reference.scope.map_or(file_node, |scope| base + scope);
             // The bytes of Razor and Blade count in the code that was written out from them.
@@ -3939,6 +3954,12 @@ impl<'a> Index<'a> {
                 }
             };
             if file_type == Some(FileType::Python)
+                && reference.kind == RefKind::Call
+                && reference.byte != facts::NO_BYTE
+                && let Some(rebound) = self.python_rebound(file, reference, &outcome)
+            {
+                outcome = rebound;
+            } else if file_type == Some(FileType::Python)
                 && (reference.kind == RefKind::Call || reference.kind.is_value_access())
                 && reference.byte != facts::NO_BYTE
                 && (!matches!(outcome, Outcome::Targets(_, Confidence::Exact))
@@ -9994,7 +10015,17 @@ impl<'a> Index<'a> {
                 tests.push((binding, key));
                 return;
             }
-            if best.as_ref().is_none_or(|(_, current)| key >= *current) {
+            // `const next = rows.map((row) => row.next())` is recorded as the call and with what it
+            // gives; the latter says more, whatever the names are.
+            let less = |best: &Binding| {
+                ordered_writes
+                    && best.type_name.starts_with(facts::TYPEOF_PREFIX)
+                    && !binding.type_name.starts_with(facts::TYPEOF_PREFIX)
+            };
+            if best
+                .as_ref()
+                .is_none_or(|(best, current)| key > *current || key == *current && !less(best))
+            {
                 best = Some((binding, key));
             }
         };
@@ -11059,6 +11090,8 @@ impl Drop for FileMemory {
     fn drop(&mut self) {
         RESOLVING.set(false);
         known::clear(&BOUND_TYPES);
+        #[cfg(feature = "lang-typescript")]
+        typescript_values::forget_values();
         NAMED_TYPES.with_borrow_mut(HashMap::clear);
         NAMESPACES.with_borrow_mut(HashMap::clear);
         METHODS_ABOVE.with_borrow_mut(HashMap::clear);

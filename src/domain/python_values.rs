@@ -22,6 +22,8 @@ pub enum Origin {
     Assigned,
     /// `isinstance(x, Disk)`: what the value is in this place.
     Narrowed,
+    /// The variable of a lambda or comprehension, which no annotation outside of it describes.
+    Own,
 }
 
 /// One value of a name or of a path such as `self.disk` inside a function.
@@ -52,6 +54,7 @@ impl<'a> Local<'a> {
             Origin::Declared => 'd',
             Origin::Assigned => 'a',
             Origin::Narrowed => 'n',
+            Origin::Own => 'o',
         };
         let _ = write!(out, "\t{}\t{}\t{origin}", self.path, self.at);
         for (start, end) in &self.places {
@@ -73,6 +76,7 @@ impl<'a> Local<'a> {
             "d" => Origin::Declared,
             "a" => Origin::Assigned,
             "n" => Origin::Narrowed,
+            "o" => Origin::Own,
             _ => return None,
         };
         let places = parts
@@ -108,6 +112,9 @@ impl<'a> Local<'a> {
             .is_some_and(|&(start, end)| start <= byte && byte < end)
     }
 }
+
+/// Values of one name that are followed at one place.
+const MOST_VALUES: usize = 8;
 
 /// The values a name can have at a place.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -157,15 +164,27 @@ impl<'a> Locals<'a> {
             open: true,
             ..Seen::default()
         };
+        let mut own = false;
         for local in named.iter().rev() {
             if !local.holds_at(byte) {
                 continue;
             }
+            if seen.values.len() == MOST_VALUES {
+                // So many branches prove nothing.
+                seen.values.push((local.at, "?"));
+                break;
+            }
             match local.origin {
-                Origin::Declared => {
+                Origin::Declared if !own => {
                     seen.declared.get_or_insert((local.at, local.value));
                 }
+                Origin::Declared => {}
                 _ if !seen.open => {}
+                Origin::Own => {
+                    seen.values.push((local.at, local.value));
+                    seen.open = false;
+                    own = true;
+                }
                 Origin::Narrowed => {
                     if seen.values.is_empty() || local.certain_at(byte) {
                         seen.values.push((local.at, local.value));
@@ -179,6 +198,17 @@ impl<'a> Locals<'a> {
             }
         }
         (!seen.values.is_empty() || seen.declared.is_some()).then_some(seen)
+    }
+
+    /// Whether `name` gets more than one value in its scope, or one that nothing is known of.
+    pub fn several(&self, scope: Option<u32>, name: &str) -> bool {
+        let mut assigned = self
+            .named(scope, name)
+            .iter()
+            .filter(|local| matches!(local.origin, Origin::Assigned | Origin::Own));
+        assigned.next().is_some_and(|first| {
+            first.value == "?" || first.origin == Origin::Own || assigned.next().is_some()
+        })
     }
 
     /// Whether a check such as `isinstance` decides what `path` is at `byte`.
@@ -197,7 +227,7 @@ impl<'a> Locals<'a> {
                     seen.declared.get_or_insert((local.at, local.value));
                 }
                 Origin::Assigned => seen.values.push((local.at, local.value)),
-                Origin::Narrowed => {}
+                Origin::Narrowed | Origin::Own => {}
             }
         }
         (!seen.values.is_empty() || seen.declared.is_some()).then_some(seen)

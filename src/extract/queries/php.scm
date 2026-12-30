@@ -12,6 +12,7 @@
 (const_declaration (const_element . (name) @name)) @definition.constant
 (enum_case name: (name) @name) @definition.constant
 (method_declaration return_type: (_) @return.type) @return
+(function_definition return_type: (_) @return.type) @return
 
 (namespace_use_declaration) @import.tree @import
 

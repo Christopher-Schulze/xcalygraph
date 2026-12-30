@@ -26,7 +26,12 @@ struct GoValue {
     proof: Confidence,
     /// The anonymous struct a value without named types has.
     anonymous: Option<Box<Anonymous>>,
+    /// What the type parameters of the named type stand for.
+    arguments: Arguments,
 }
+
+/// Types of the arguments in `Box[Row, int]`; one that the project does not declare is `None`.
+type Arguments = Option<std::rc::Rc<[Option<GoValue>]>>;
 
 /// An anonymous struct shape and where it is written.
 #[derive(Clone)]
@@ -43,6 +48,7 @@ impl GoValue {
             layers: Layers::new(),
             proof,
             anonymous: None,
+            arguments: None,
         }
     }
 }
@@ -138,11 +144,13 @@ impl Index<'_> {
             } else {
                 let member = rest.strip_prefix('.').ok_or(ChainFailure::Unknown)?;
                 let (name, behind) = split_name(member);
-                rest = behind;
+                // The key of `x.handlers[key](a)` looks like a type.
+                rest = go_text::split_arguments(behind).1;
                 if let Some(behind) = rest.strip_prefix(go_text::CALL)
                     && let Some(method) = self.go_method(&value, name)
                 {
-                    value = self.go_result(method, 0, value.proof)?;
+                    let arguments = self.go_method_arguments(&value, method, name);
+                    value = self.go_result(method, 0, value.proof, &arguments)?;
                     rest = behind;
                 } else {
                     value = self.go_field(&value, name)?;
@@ -164,6 +172,7 @@ impl Index<'_> {
             return Err(ChainFailure::Unknown);
         }
         if let Some(binding) = self.binding(file, scope, head, place.line, place.byte) {
+            let (_, rest) = go_text::split_arguments(rest);
             return Ok((self.go_binding(place, binding)?, rest));
         }
         let mut path = head;
@@ -182,10 +191,12 @@ impl Index<'_> {
             }
         }
         let name = path.rsplit('.').next().unwrap_or(path);
+        let (written, behind) = go_text::split_arguments(behind);
+        let arguments = self.go_arguments(file, Some(place.imports), scope, &written, &None);
         if let Some(steps) = behind.strip_prefix(go_text::CALL)
             && let Some((callee, proof)) = self.go_function(place, path)?
         {
-            return Ok((self.go_result(callee, 0, proof)?, steps));
+            return Ok((self.go_result(callee, 0, proof, &arguments)?, steps));
         }
         if let Some(value) = self.go_package_value(module, name) {
             return Ok((value?, behind));
@@ -193,7 +204,11 @@ impl Index<'_> {
         let (types, proof) = self
             .resolve_type(file, Some(place.imports), scope, path)
             .ok_or(ChainFailure::Unknown)?;
-        Ok((GoValue::named(types, proof), behind))
+        let value = GoValue {
+            arguments,
+            ..GoValue::named(types, proof)
+        };
+        Ok((value, behind))
     }
 
     /// The function or type a call path names; `None` when it may name a function value.
@@ -246,6 +261,7 @@ impl Index<'_> {
 
     /// Result `slot` of `callee(...)`.
     fn go_result_slot(&self, place: Place, callee: &str, slot: usize) -> Typed {
+        let (callee, written) = go_text::called_path(callee);
         if let Some((receiver, name)) = callee.rsplit_once('.')
             && (!is_identifier(receiver)
                 || !matches!(
@@ -258,7 +274,8 @@ impl Index<'_> {
         {
             let value = self.go_expression(place, receiver)?;
             let method = self.go_method(&value, name).ok_or(ChainFailure::Unknown)?;
-            return self.go_result(method, slot, value.proof);
+            let arguments = self.go_method_arguments(&value, method, name);
+            return self.go_result(method, slot, value.proof, &arguments);
         }
         // A local function value records only its first result.
         if is_identifier(callee)
@@ -271,19 +288,60 @@ impl Index<'_> {
         let (callee, proof) = self
             .go_function(place, callee)?
             .ok_or(ChainFailure::Unknown)?;
-        self.go_result(callee, slot, proof)
+        let (written, _) = go_text::split_arguments(written);
+        let imports = Some(place.imports);
+        let arguments = self.go_arguments(place.file, imports, place.scope, &written, &None);
+        self.go_result(callee, slot, proof, &arguments)
+    }
+
+    /// The types of written arguments, where `known` is what the parameters around them stand for.
+    fn go_arguments(
+        &self,
+        file: u32,
+        imports: Option<&Imports>,
+        scope: Option<u32>,
+        written: &[&str],
+        known: &Arguments,
+    ) -> Arguments {
+        (!written.is_empty()).then(|| {
+            written
+                .iter()
+                .map(|shape| self.go_bound(file, imports, scope, shape, known).ok())
+                .collect()
+        })
+    }
+
+    /// The arguments of `value` where it declares `method` itself; those of an embedded type are
+    /// not known.
+    fn go_method_arguments(&self, value: &GoValue, method: u32, name: &str) -> Arguments {
+        let &[owner] = value.types.as_slice() else {
+            return None;
+        };
+        value
+            .arguments
+            .clone()
+            .filter(|_| self.members_direct(owner, name).contains(&method))
     }
 
     /// The value a call of `callee` returns in `slot`; a called type is a conversion.
-    fn go_result(&self, callee: u32, slot: usize, proof: Confidence) -> Typed {
+    fn go_result(
+        &self,
+        callee: u32,
+        slot: usize,
+        proof: Confidence,
+        arguments: &Arguments,
+    ) -> Typed {
         let symbol = &self.symbols[callee as usize];
         if symbol.kind.is_type() {
-            return Ok(GoValue::named(smallvec::smallvec![callee], proof));
+            return Ok(GoValue {
+                arguments: arguments.clone(),
+                ..GoValue::named(smallvec::smallvec![callee], proof)
+            });
         }
         let shape =
             go_text::result(&symbol.signature, &symbol.name, slot).ok_or(ChainFailure::Unknown)?;
         let scope = Some(callee - self.base[symbol.file as usize]);
-        let mut value = self.go_typed(symbol.file, None, scope, &shape)?;
+        let mut value = self.go_bound(symbol.file, None, scope, &shape, arguments)?;
         // An interface or a named container leaves the dynamic value open.
         let concrete = |&id: &u32| self.symbols[id as usize].kind == SymKind::Struct;
         value.proof = value.proof.max(if value.types.iter().all(concrete) {
@@ -302,13 +360,39 @@ impl Index<'_> {
         scope: Option<u32>,
         shape: &str,
     ) -> Typed {
+        self.go_bound(file, imports, scope, shape, &None)
+    }
+
+    /// [`Self::go_typed`] where the type parameters of the declaration around it are `known`.
+    fn go_bound(
+        &self,
+        file: u32,
+        imports: Option<&Imports>,
+        scope: Option<u32>,
+        shape: &str,
+        known: &Arguments,
+    ) -> Typed {
         let (layers, base) = layers_of(shape);
-        let declaration =
-            scope.map(|scope| &self.symbols[(self.base[file as usize] + scope) as usize]);
-        if base.is_empty()
-            || declaration.is_some_and(|symbol| go_text::is_type_parameter(&symbol.signature, base))
-        {
+        if base.is_empty() {
             return Err(ChainFailure::External);
+        }
+        if let Some(scope) = scope
+            && let Some((at, constraint)) =
+                self.go_type_parameter(self.base[file as usize] + scope, base)
+        {
+            let mut value = match known {
+                Some(known) => known.get(at).cloned().flatten(),
+                // `func All[T Shape](x T)`: what every shape can do.
+                None => {
+                    let (constraint, _) = go_text::called_path(&constraint);
+                    self.resolve_type(file, imports, Some(scope), constraint)
+                        .filter(|_| constraint != base && !constraint.is_empty())
+                        .map(|(types, proof)| GoValue::named(types, proof))
+                }
+            }
+            .ok_or(ChainFailure::External)?;
+            value.layers.extend(layers);
+            return Ok(value);
         }
         if base.starts_with(go_text::ANONYMOUS) {
             return Ok(GoValue {
@@ -321,10 +405,15 @@ impl Index<'_> {
                 ..GoValue::named(Ids::new(), Confidence::Exact)
             });
         }
+        let (base, written) = go_text::called_path(base);
+        let (written, _) = go_text::split_arguments(written);
         let (types, proof) = self
             .resolve_type(file, imports, scope, base)
             .ok_or(ChainFailure::External)?;
-        let mut value = GoValue::named(types, proof);
+        let mut value = GoValue {
+            arguments: self.go_arguments(file, imports, scope, &written, known),
+            ..GoValue::named(types, proof)
+        };
         for _ in 0..LONGEST_TYPE_CHAIN {
             let Some((written, true)) = self.go_declared(&value) else {
                 break;
@@ -336,6 +425,15 @@ impl Index<'_> {
         }
         value.layers.extend(layers);
         Ok(value)
+    }
+
+    /// The type parameter `name` of a declaration or of the interface around a method.
+    fn go_type_parameter(&self, declaration: u32, name: &str) -> Option<(usize, String)> {
+        let symbol = &self.symbols[declaration as usize];
+        go_text::type_parameter(&symbol.signature, name).or_else(|| {
+            let around = self.symbols.get(symbol.parent as usize)?;
+            go_text::type_parameter(&around.signature, name)
+        })
     }
 
     /// Written type behind a named type that is neither struct nor interface, with whether the
@@ -360,8 +458,16 @@ impl Index<'_> {
             let (layers, base) = layers_of(&shape);
             (layers, base.to_owned())
         };
-        if go_text::is_type_parameter(&self.symbols[id as usize].signature, &base) {
-            return Err(ChainFailure::External);
+        if let Some((at, _)) = go_text::type_parameter(&self.symbols[id as usize].signature, &base)
+        {
+            let mut held = value
+                .arguments
+                .as_ref()
+                .and_then(|known| known.get(at).cloned().flatten())
+                .ok_or(ChainFailure::External)?;
+            held.layers.extend(layers);
+            held.proof = held.proof.max(value.proof);
+            return Ok(held);
         }
         if base.starts_with(go_text::ANONYMOUS) {
             return Ok(GoValue {
@@ -370,12 +476,15 @@ impl Index<'_> {
                 ..GoValue::named(Ids::new(), value.proof)
             });
         }
+        let (base, written) = go_text::called_path(&base);
+        let (written, _) = go_text::split_arguments(written);
         let (types, proof) = self
-            .resolve_type(file, None, scope, &base)
+            .resolve_type(file, None, scope, base)
             .filter(|(types, _)| types.as_slice() != [id])
             .ok_or(ChainFailure::External)?;
         Ok(GoValue {
             layers,
+            arguments: self.go_arguments(file, None, scope, &written, &value.arguments),
             ..GoValue::named(types, proof.max(value.proof))
         })
     }
@@ -456,7 +565,11 @@ impl Index<'_> {
                 let file = self.symbols[owner as usize].file;
                 if let Some(shape) = self.field_types.get(&(owner, name)) {
                     let scope = Some(owner - self.base[file as usize]);
-                    let mut field = self.go_typed(file, None, scope, shape)?;
+                    let known = value
+                        .arguments
+                        .clone()
+                        .filter(|_| value.types.as_slice() == [owner]);
+                    let mut field = self.go_bound(file, None, scope, shape, &known)?;
                     field.proof = field.proof.max(value.proof);
                     return Ok(field);
                 }
@@ -467,6 +580,7 @@ impl Index<'_> {
                     if self.symbols[embedded as usize].name.as_str() == name {
                         return Ok(GoValue {
                             types: smallvec::smallvec![embedded],
+                            arguments: None,
                             ..value
                         });
                     }

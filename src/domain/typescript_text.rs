@@ -341,11 +341,7 @@ pub fn kept_type(text: &str) -> Option<String> {
     let text = crate::domain::facts::normalize_space(&separated(&without_comments(text)));
     let arms = arms(&text);
     let kept = unwrapped(arms.first()?);
-    let applied = || {
-        arms.len() == 1
-            && kept.ends_with('>')
-            && plain_name(kept).is_some_and(|name| !matches!(name, "Promise" | "PromiseLike"))
-    };
+    let applied = || arms.len() == 1 && kept.ends_with('>') && plain_name(kept).is_some();
     // `{ label: string }` leads to no type of the project.
     let says_nothing = kept.starts_with('{')
         && !kept
@@ -591,7 +587,7 @@ pub fn predicate(signature: &str) -> Option<(bool, &str)> {
 }
 
 /// Start of the ` => value` behind a declared result.
-#[cfg(feature = "lang-typescript")]
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
 fn top_level_arrow(text: &str) -> Option<usize> {
     let mut depth = 0_usize;
     text.bytes().enumerate().find_map(|(at, byte)| {
@@ -657,6 +653,120 @@ pub fn type_parameters(signature: &str) -> Option<Vec<&str>> {
     }
 }
 
+/// What `T extends Row & Named = Row` lets a value of the type parameter `name` be, empty without
+/// a bound. `None` where the declaration has no such parameter.
+#[cfg(feature = "lang-typescript")]
+pub fn type_parameter_bound<'t>(signature: &'t str, name: &str) -> Option<&'t str> {
+    let (head, list) = signature.split_once('<')?;
+    // `type Rows = List<Row>` and `class Rows implements List<Row>` name an argument there,
+    // `const all = <T>(rows: T[]) => ..` a parameter.
+    let value = head.rsplit_once('=').map_or("", |(_, value)| value.trim());
+    if head.contains(['(', ':'])
+        || [" extends ", " implements "]
+            .iter()
+            .any(|word| head.contains(word))
+        || !matches!(value, "" | "async")
+    {
+        return None;
+    }
+    let (names, end) = type_parameter_names(list)?;
+    if !names.contains(&name) {
+        return None;
+    }
+    split(&list[..end], b',').into_iter().find_map(|part| {
+        let part = ["const ", "in ", "out "]
+            .iter()
+            .fold(part, |part, modifier| {
+                part.strip_prefix(modifier).unwrap_or(part)
+            });
+        let rest = part.strip_prefix(name)?;
+        let bound = match rest.strip_prefix(" extends ") {
+            Some(bound) => bound,
+            None if rest.trim_start().is_empty() || rest.trim_start().starts_with('=') => "",
+            None => return None,
+        };
+        let end = top_level(bound, b'=').next().unwrap_or(bound.len());
+        Some(bound[..end].trim())
+    })
+}
+
+/// Parameter and value of the callback `row => row.next()` or `(row: Row) => { return make() }`;
+/// an empty parameter for `() => make()`. `None` for a longer body or list.
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+pub fn callback_value(callback: &str) -> Option<(&str, &str)> {
+    let callback = callback.trim();
+    let callback = callback.strip_prefix("async ").unwrap_or(callback);
+    let (parameter, mut value) = match callback.strip_prefix("function") {
+        Some(function) => {
+            let function = function.trim_start();
+            let close = top_level(function, b')')
+                .next()
+                .filter(|_| function.starts_with('('))?;
+            (&function[..=close], function[close + 1..].trim())
+        }
+        None => {
+            let arrow = top_level_arrow(callback)?;
+            (callback[..arrow].trim(), callback[arrow + 2..].trim())
+        }
+    };
+    let parameter = match parameter.strip_prefix('(') {
+        Some(list) => split(list.strip_suffix(')')?, b',')
+            .first()
+            .copied()
+            .unwrap_or(""),
+        None => parameter,
+    };
+    let parameter = split(parameter, b':')
+        .first()
+        .map_or("", |name| name.trim_end_matches('?'));
+    if let Some(body) = value.strip_prefix('{') {
+        let body = body.strip_suffix('}')?.trim().strip_prefix("return ")?;
+        value = body.trim_end().trim_end_matches(';');
+        if value.contains([';', '\n']) {
+            return None;
+        }
+    }
+    let plain = parameter
+        .chars()
+        .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '$'));
+    (plain && !value.is_empty()).then_some((parameter, value.trim_start_matches("await ")))
+}
+
+/// The argument in `rows.map(row => row.next())` or `Object.values(this.rows)` that says what the
+/// call gives, as a step of a chain keeps it: without spaces, commas or literals.
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+pub fn telling_argument(method: &str, argument: &str) -> Option<String> {
+    const LONGEST: usize = 60;
+    let callback = matches!(method, "map" | "flatMap" | "then");
+    if !callback && !matches!(method, "values" | "all") || argument.len() > 2 * LONGEST {
+        return None;
+    }
+    let argument = if callback {
+        let (parameter, value) = callback_value(argument)?;
+        format!("{parameter}=>{value}")
+    } else {
+        argument.to_owned()
+    };
+    // `new Row()` keeps its space; `row as Row` is more than a chain of names.
+    let mut kept = String::with_capacity(argument.len());
+    for word in argument.split_whitespace() {
+        let glued = |ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '$');
+        if kept.ends_with(glued) && word.starts_with(glued) {
+            if !kept.ends_with("new") {
+                return None;
+            }
+            kept.push(' ');
+        }
+        kept.push_str(word);
+    }
+    let plain = |ch: char| ch.is_alphanumeric() || "_$.()!?=> ".contains(ch);
+    (!kept.is_empty()
+        && kept.len() <= LONGEST
+        && kept.chars().all(plain)
+        && kept.contains("=>") == callback)
+        .then_some(kept)
+}
+
 /// Names of the type parameters behind an opened `<` and the length of the list.
 pub fn type_parameter_names(list: &str) -> Option<(Vec<&str>, usize)> {
     let mut names = Vec::new();
@@ -696,6 +806,79 @@ pub fn type_parameter_names(list: &str) -> Option<(Vec<&str>, usize)> {
 #[cfg(test)]
 mod tests {
     use super::alias_targets;
+
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn bounds_belong_to_parameters_and_never_to_arguments() {
+        for (signature, expected) in [
+            ("function all<K, T extends Row>(x: T)", Some("Row")),
+            (
+                "class Box<in T extends Row & Named = Row>",
+                Some("Row & Named"),
+            ),
+            ("const all = async <T extends Row>(x: T) => x", Some("Row")),
+            ("run<T>(x: T): void", Some("")),
+            ("type Box<T = Row> = List<T>", Some("")),
+            ("type Rows = List<T>", None),
+            ("class Rows implements List<T>", None),
+            ("class Rows extends List<T>", None),
+            ("const rows: List<T>", None),
+            ("function all(x: List<T>)", None),
+            ("function all<Tree>(x: T)", None),
+        ] {
+            assert_eq!(
+                super::type_parameter_bound(signature, "T"),
+                expected,
+                "{signature}"
+            );
+        }
+    }
+
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn callbacks_keep_what_they_give_back() {
+        for (method, argument, expected) in [
+            ("map", "(row) => row.next()", Some("row=>row.next()")),
+            (
+                "map",
+                "(row: Row, at) => { return row.next(); }",
+                Some("row=>row.next()"),
+            ),
+            (
+                "then",
+                "function (row) { return row.next() }",
+                Some("row=>row.next()"),
+            ),
+            (
+                "map",
+                "async (row) => await load(row.id)",
+                Some("row=>load(row.id)"),
+            ),
+            ("map", "() => new Row()", Some("=>new Row()")),
+            ("values", "this.rows", Some("this.rows")),
+            ("map", "(row) => { log(row); return row }", None),
+            ("map", "(row) => row as Cell", None),
+            ("map", "(row) => ({ row })", None),
+            ("map", "({ row }) => row", None),
+            ("map", "toRow", None),
+            ("forEach", "(row) => row.run()", None),
+        ] {
+            assert_eq!(
+                super::telling_argument(method, argument).as_deref(),
+                expected,
+                "{argument}"
+            );
+        }
+        // Cut and mutated text ends.
+        let source = "async function (row: Row<'a'>) { return row.next(`)`)[0]; } => {";
+        for end in 0..source.len() {
+            for insert in ["", "(", ")", "}", "=>", "'", "é"] {
+                let _ = super::telling_argument("map", &format!("{}{insert}", &source[..end]));
+                let _ =
+                    super::type_parameter_bound(&format!("f<{}{insert}", &source[..end]), "row");
+            }
+        }
+    }
 
     #[test]
     fn aliases_name_the_types_they_stand_for() {

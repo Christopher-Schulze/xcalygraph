@@ -744,3 +744,39 @@ fn an_own_array_type_is_no_standard_container() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// Minified code: every value of the chain is followed once, in the order of the text.
+#[test]
+fn a_chain_of_values_on_one_line_reaches_its_end() -> TestResult {
+    let root = support::exclusive_dir("declared-one-line")?;
+    let chain = |length: usize, step: &str, end: &str| {
+        let mut before = "row".to_owned();
+        let mut body = String::new();
+        for at in 0..length {
+            let name = format!("v{at}");
+            body.push_str(&format!("const {name} = {before}.{step}; "));
+            before = name;
+        }
+        format!("{body}{before}{end}.go()")
+    };
+    fs::write(
+        root.join("a.ts"),
+        format!(
+            "export class Row {{ next(): Row {{ return this }} go() {{}} }}\n\
+             export class Cell {{ go() {{}} }}\n\
+             export function short(row: Row) {{ {} }}\n\
+             export function long(row: Row) {{ {} }}\n\
+             export function list(row: Row[]) {{ {} }}\n",
+            chain(8, "next()", ""),
+            chain(40, "next()", ""),
+            chain(40, "map((one) => one.next())", "[0]"),
+        ),
+    )?;
+    for caller in ["short", "long", "list"] {
+        let found = calls(&root, caller)?;
+        let ends: Vec<_> = found.iter().filter(|edge| edge.contains(".go ")).collect();
+        assert_eq!(ends, ["a.Row.go inferred"], "{caller}: {found:?}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

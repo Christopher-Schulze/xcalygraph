@@ -1320,17 +1320,37 @@ impl<'a> Skim<'a> {
     fn tagged_chain(&self, start: usize, end: usize) -> SkimResult<Option<String>> {
         const STEP_BUDGET: usize = 32;
         let first = self.token_index_at(start).ok_or(())?;
-        let code: Vec<Token> = self.tokens[first..]
+        let mut code: Vec<Token> = self.tokens[first..]
             .iter()
             .take_while(|token| (token.start as usize) < end)
             .filter(|token| !Self::is_comment(token))
             .copied()
             .collect();
-        let punct = |index: usize, byte: u8| {
-            code.get(index).is_some_and(|token| {
-                token.kind == Tok::Punct && self.src.as_bytes()[token.start as usize] == byte
-            })
+        let sign = |token: &Token, byte: u8| {
+            token.kind == Tok::Punct && self.src.as_bytes()[token.start as usize] == byte
         };
+        // `(await load()).name()`: the steps go on behind the bracket.
+        if let [open, word, ..] = code.as_slice()
+            && sign(open, b'(')
+            && word.kind == Tok::Word
+            && self.text(word) == "await"
+        {
+            let mut depth = 0usize;
+            let close = code.iter().position(|token| {
+                depth += usize::from(sign(token, b'('));
+                depth -= usize::from(sign(token, b')'));
+                depth == 0
+            });
+            let Some(close) = close.filter(|close| {
+                code.get(close + 1)
+                    .is_some_and(|next| sign(next, b'.') || sign(next, b'?'))
+            }) else {
+                return Ok(None);
+            };
+            code.remove(close);
+            code.drain(..2);
+        }
+        let punct = |index: usize, byte: u8| code.get(index).is_some_and(|token| sign(token, byte));
         let Some(head) = code.first().filter(|token| token.kind == Tok::Word) else {
             return Ok(None);
         };
@@ -1343,10 +1363,12 @@ impl<'a> Skim<'a> {
             _ => {}
         }
         let mut steps: Vec<(String, bool)> = vec![(self.text(head).to_owned(), false)];
+        let mut told: smallvec::SmallVec<[(usize, String); 1]> = smallvec::SmallVec::new();
         let mut index = 1;
         while index < code.len() {
             if punct(index, b'(') {
                 let mut depth = 0usize;
+                let open = code[index].end as usize;
                 loop {
                     let Some(token) = code.get(index) else {
                         return Err(());
@@ -1363,8 +1385,18 @@ impl<'a> Skim<'a> {
                         break;
                     }
                 }
+                let at = steps.len() - 1;
                 match steps.last_mut() {
-                    Some((_, call)) if !*call => *call = true,
+                    Some((name, call)) if !*call => {
+                        *call = true;
+                        let arguments = self.slice(open, code[index - 1].start as usize);
+                        if at > 0
+                            && let Some(argument) =
+                                crate::domain::typescript_text::telling_argument(name, arguments)
+                        {
+                            told.push((at, argument));
+                        }
+                    }
                     _ => return Ok(None),
                 }
                 continue;
@@ -1376,6 +1408,8 @@ impl<'a> Skim<'a> {
                 }
             } else if punct(index, b'.') {
                 index += 1;
+            } else if punct(index, b'!') && punct(index + 1, b'.') {
+                index += 2;
             } else if punct(index, b'<') {
                 // Type arguments of the call that follows.
                 let mut depth = 0usize;
@@ -1413,7 +1447,15 @@ impl<'a> Skim<'a> {
         }
         let steps: Vec<String> = steps
             .into_iter()
-            .map(|(name, call)| if call { name + "()" } else { name })
+            .enumerate()
+            .map(|(at, (name, call))| {
+                let argument = told.iter().find(|(place, _)| *place == at);
+                match argument {
+                    Some((_, argument)) => format!("{name}({argument})"),
+                    None if call => name + "()",
+                    None => name,
+                }
+            })
             .collect();
         Ok(Some(format!(
             "{}{}",

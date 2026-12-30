@@ -1025,6 +1025,20 @@ fn tagged_chain_of(
                 if rust && let Some(callback) = rust_callback(node, member, source) {
                     callbacks.push((steps.len(), callback));
                 }
+                #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+                if super::bindings::javascript(path)
+                    && let Some(arguments) = node.child_by_field_name("arguments")
+                    && let Some(argument) = arguments
+                        .utf8_text(source)
+                        .ok()
+                        .and_then(|text| text.strip_prefix('(')?.strip_suffix(')'))
+                    && let Some(told) = crate::domain::typescript_text::telling_argument(
+                        member.utf8_text(source).unwrap_or_default(),
+                        argument,
+                    )
+                {
+                    callbacks.push((steps.len(), told));
+                }
                 steps.push((
                     member.utf8_text(source).unwrap_or_default().into(),
                     true,
@@ -1065,6 +1079,18 @@ fn tagged_chain_of(
                     .child_by_field_name("value")
                     .or_else(|| node.named_child(0))?;
             }
+        } else if kind == "non_null_expression" && !steps.is_empty() {
+            node = node.named_child(0)?;
+        } else if !rust
+            && kind == "parenthesized_expression"
+            && super::bindings::javascript(path)
+            && !steps.is_empty()
+            && let Some(awaited) = node
+                .named_child(0)
+                .filter(|inner| inner.kind() == "await_expression")
+        {
+            // `(await load()).name()`
+            node = awaited.named_child(0)?;
         } else if rust && kind == "index_expression" {
             // `x[0]` is an element of `x`, `x[1..]` is `x` again.
             if node.named_child(1).is_none_or(|index| {
@@ -6266,7 +6292,10 @@ pub fn result_type(path: &str, text: &str) -> String {
             .strip_prefix("Promise<")
             .and_then(|inner| inner.strip_suffix('>'))
             .unwrap_or(&text);
-        if let Some(container) = crate::domain::typescript_text::kept_type(settled) {
+        // `Promise<Store> | null` is the store as well.
+        if let Some(container) = crate::domain::typescript_text::kept_type(settled)
+            .filter(|kept| !kept.contains(":Promise<"))
+        {
             return container;
         }
     }

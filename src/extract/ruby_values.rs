@@ -17,6 +17,8 @@ struct Words<'t> {
     blocks: Vec<Block>,
     /// The innermost block around each token.
     inside: Vec<Option<u32>>,
+    /// `if`, `case`, loops and `begin` with their `end` and the innermost one around each token.
+    branches: Branches,
     ends: Ends,
     /// The statements in the body of a block that mix a module in.
     mixins: FastMap<u32, Vec<usize>>,
@@ -102,6 +104,19 @@ enum Object {
     Made(String),
     /// `Class.new(Shop) do`, empty without a class above.
     Class(String),
+}
+
+/// Byte, scope and type of a value that a name is given.
+type StatedType = (u32, Option<u32>, Name);
+
+/// Statements that decide whether what stands in them runs.
+#[derive(Default)]
+struct Branches {
+    /// First and last token.
+    ranges: Vec<(usize, usize)>,
+    inside: Vec<Option<u32>>,
+    /// The next `if` or `while` behind a statement, from each token on.
+    modifiers: Vec<u32>,
 }
 
 /// What an `end` or a `}` closes: a block, or none for a hash and for `if .. end`.
@@ -234,12 +249,13 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
         words: TokenText::new(source, tokens),
         blocks: Vec::new(),
         inside: Vec::new(),
+        branches: Branches::default(),
         ends: Ends::default(),
         mixins: FastMap::default(),
         constants: FastMap::default(),
     };
     words.ends = words.find_ends();
-    (words.blocks, words.inside) = words.open_blocks();
+    (words.blocks, words.inside, words.branches) = words.open_blocks();
     words.mixins = words.block_mixins();
     for at in 0..words.tokens.len() {
         let name = words.at(at);
@@ -2183,15 +2199,80 @@ impl Words<'_> {
             .chain(&facts.bindings)
             .map(|binding| binding.name.as_str())
             .collect();
+        let mut hidden: FastSet<usize> = FastSet::default();
+        let mut hides: Vec<Binding> = Vec::new();
         for (at, block) in untyped {
-            if typed.contains(self.at(at)) {
+            if typed.contains(self.at(at)) && hidden.insert(at) {
                 let hiding = facts::HIDING_BINDING.to_owned();
-                found.push(match block {
+                hides.push(match block {
                     Some(block) => self.block_parameter(scopes, at, block, hiding),
                     None => self.binding(scopes, at, hiding, false, None),
                 });
             }
         }
+        // `row = rows[0]`, `rescue => row`: whatever the name was before, it is that no more.
+        let mut stated: FastMap<&str, Vec<StatedType>> = FastMap::default();
+        for binding in found.iter().chain(&facts.bindings) {
+            if binding.value_byte != NO_BYTE && !binding.name.starts_with('@') {
+                stated.entry(binding.name.as_str()).or_default().push((
+                    binding.value_byte,
+                    binding.scope,
+                    binding.type_name,
+                ));
+            }
+        }
+        for types in stated.values_mut() {
+            types.sort_unstable_by_key(|(byte, ..)| *byte);
+        }
+        let given: FastSet<(u32, Name)> = found
+            .iter()
+            .chain(&facts.bindings)
+            .filter(|binding| binding.visibility.is_some())
+            .map(|binding| (binding.value_byte, binding.name))
+            .collect();
+        self.each_local(|at, block| {
+            let Some(types) = stated.get(self.at(at)) else {
+                return;
+            };
+            if hidden.contains(&at) {
+                return;
+            }
+            let start = self.tokens[at].start;
+            let scope = scopes.at(start as usize);
+            if let Some(block) = block {
+                let handed = self.tokens[self.blocks[block].open.saturating_sub(1)].start;
+                if !given.contains(&(handed, self.at(at).into())) {
+                    let hiding = facts::HIDING_BINDING.to_owned();
+                    hides.push(self.block_parameter(scopes, at, block, hiding));
+                }
+                return;
+            }
+            let own = types
+                .binary_search_by_key(&start, |(byte, ..)| *byte)
+                .ok()
+                .map(|own| &types[own]);
+            let branch = self.branch_end(at);
+            if own.is_none() {
+                let hiding = facts::HIDING_BINDING.to_owned();
+                hides.push(self.binding(scopes, at, hiding, false, None));
+            }
+            // Behind the branch the name can still be what it was in front of it.
+            let Some((first, end)) = branch else { return };
+            let first = self.tokens[first].start;
+            let before = types[..types.partition_point(|(byte, ..)| *byte < first)]
+                .iter()
+                .rev()
+                .take(MOST_VALUES)
+                .find(|(_, home, _)| *home == scope);
+            if let (Some((_, _, before)), Some(token)) = (before, self.tokens.get(end)) {
+                let kept = own.map_or(before, |(.., own)| own);
+                let mut binding = self.binding(scopes, at, kept.to_string(), false, None);
+                binding.line = token.line;
+                binding.value_byte = token.start;
+                hides.push(binding);
+            }
+        });
+        found.append(&mut hides);
         // `shop = Class.new(Shop)` is more than a class.
         let made: FastSet<(&str, u32)> = found
             .iter()
@@ -2310,14 +2391,20 @@ impl Words<'_> {
         }
     }
 
-    /// All blocks and the innermost one around each token, in one pass.
-    fn open_blocks(&self) -> (Vec<Block>, Vec<Option<u32>>) {
+    /// All blocks, the innermost one around each token and the branches, in one pass.
+    fn open_blocks(&self) -> (Vec<Block>, Vec<Option<u32>>, Branches) {
+        let mut branches = Branches::default();
+        // The branch that each entry of `open` starts.
+        let mut started: Vec<(Option<u32>, bool)> = Vec::new();
         let mut blocks: Vec<Block> = Vec::new();
         let mut inside = Vec::with_capacity(self.tokens.len());
         let mut open: Vec<Open> = Vec::new();
         let mut current: Option<u32> = None;
         for at in 0..self.tokens.len() {
             inside.push(current);
+            branches
+                .inside
+                .push(started.last().and_then(|&(branch, _)| branch));
             let word = self.at(at);
             let in_loop = matches!(open.last(), Some(Open::Loop));
             let (block, repeats) = match word {
@@ -2334,6 +2421,7 @@ impl Words<'_> {
                         continue;
                     };
                     open.pop();
+                    started.pop();
                     if let Some(index) = closed {
                         blocks[index as usize].close = at;
                         current = blocks[index as usize].around;
@@ -2348,6 +2436,9 @@ impl Words<'_> {
                         _ => continue,
                     };
                     open.pop();
+                    if let Some((Some(branch), true)) = started.pop() {
+                        branches.ranges[branch as usize].1 = at;
+                    }
                     if let Some(index) = closed {
                         blocks[index as usize].close = at;
                         current = blocks[index as usize].around;
@@ -2381,13 +2472,51 @@ impl Words<'_> {
                 });
                 current = opened;
             }
+            let own = matches!(
+                word,
+                "if" | "unless" | "case" | "begin" | "while" | "until" | "for"
+            );
+            let around = started.last().and_then(|&(branch, _)| branch);
+            started.push(if own {
+                branches.ranges.push((at, at));
+                (u32::try_from(branches.ranges.len() - 1).ok(), true)
+            } else {
+                (around, false)
+            });
             open.push(match (word, repeats) {
                 ("{", _) => Open::Brace(opened),
                 (_, true) => Open::Loop,
                 _ => Open::Word(opened),
             });
         }
-        (blocks, inside)
+        let mut next = OPEN;
+        branches.modifiers = vec![OPEN; self.tokens.len()];
+        for at in (0..self.tokens.len()).rev() {
+            branches.modifiers[at] = next;
+            if matches!(self.at(at), "if" | "unless" | "while" | "until")
+                && self.is_keyword(at)
+                && !self.starts_value(at)
+            {
+                next = at as u32;
+            }
+        }
+        (blocks, inside, branches)
+    }
+
+    /// Where the branch ends that decides whether the statement at `at` runs: its `end`, or the
+    /// line of `row = load unless row`.
+    fn branch_end(&self, at: usize) -> Option<(usize, usize)> {
+        let line = self.line_end(at);
+        let modified = self
+            .branches
+            .modifiers
+            .get(at)
+            .is_some_and(|&word| (word as usize) < line);
+        if modified {
+            return Some((at, line));
+        }
+        let branch = (*self.branches.inside.get(at)?)?;
+        self.branches.ranges.get(branch as usize).copied()
     }
 
     /// Where the call in front of a block starts, and its name: `store` and `open` of
@@ -2700,15 +2829,24 @@ impl Words<'_> {
     /// The names that a method or the file binds: parameters, assigned names, `rescue => e`.
     fn locals(&self, scopes: &Scopes<'_>) -> FastSet<(Option<u32>, &str)> {
         let mut locals = FastSet::default();
-        let mut bind = |at: usize| {
+        self.each_local(|at, _| {
+            locals.insert((scopes.at(self.tokens[at].start as usize), self.at(at)));
+        });
+        locals
+    }
+
+    /// Calls `found` with every name that is bound and the block that has it for itself.
+    fn each_local(&self, mut found: impl FnMut(usize, Option<usize>)) {
+        let mut bind = |at: usize, block: Option<usize>| {
             if self.is_word(at) {
-                locals.insert((scopes.at(self.tokens[at].start as usize), self.at(at)));
+                found(at, block);
             }
         };
         // Up to here every word is bound, and every `rescue` read.
         let (mut read, mut rescued) = (0, 0);
         for at in 0..self.tokens.len() {
             let before = at.checked_sub(1).map_or("", |before| self.at(before));
+            let mut block = None;
             let bound = match self.at(at) {
                 "def" | ">" | "|" | "for" | "in" if at < read => continue,
                 "def" if self.is_keyword(at) => {
@@ -2721,14 +2859,18 @@ impl Words<'_> {
                 }
                 "|" if matches!(before, "do" | "{") => {
                     let end = (at + 1..self.tokens.len()).find(|&end| self.at(end) == "|");
+                    block = self.block_at(at - 1);
                     at + 1..end.unwrap_or(at + 1)
                 }
                 ">" if before == "-" && self.at(at + 1) == "(" => {
-                    at + 1..self.behind(at + 1).unwrap_or(at + 1)
+                    let end = self.behind(at + 1).unwrap_or(at + 1);
+                    block = self.block_at(end);
+                    at + 1..end
                 }
                 ">" if before == "-" => {
                     let end = (at + 1..self.tokens.len())
                         .find(|&end| matches!(self.at(end), "{" | "do" | "\n"));
+                    block = end.and_then(|end| self.block_at(end));
                     at + 1..end.unwrap_or(self.tokens.len())
                 }
                 "rescue" if self.is_keyword(at) && at >= rescued => {
@@ -2753,7 +2895,7 @@ impl Words<'_> {
                         name -= 1;
                     }
                     while self.is_word(name) && (name == 0 || self.at(name - 1) != ".") {
-                        bind(name);
+                        bind(name, None);
                         let sign = name.saturating_sub(1);
                         let comma = sign - usize::from(self.at(sign) == "*" && sign > 0);
                         if self.at(comma) != "," || comma == 0 {
@@ -2768,9 +2910,8 @@ impl Words<'_> {
             if self.at(at) != "rescue" {
                 read = read.max(bound.end);
             }
-            bound.for_each(&mut bind);
+            bound.for_each(|at| bind(at, block));
         }
-        locals
     }
 
     /// `@rows ||= build_rows`, `{ rows: build_rows }`: a name alone calls the method of that name

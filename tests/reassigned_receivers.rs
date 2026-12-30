@@ -79,7 +79,11 @@ def single():\n    c = Client()\n    c.send()\n\
 def convert(c: Other):\n    c = Client()\n    c.send()\n\
 def unknown(other):\n    c = Client()\n    c = other\n    c.send()\n",
     )?;
-    assert_eq!(calls(root, "branch")?, ["app.Other.send inferred"]);
+    // Without the flag it is still the client.
+    assert_eq!(
+        calls(root, "branch")?,
+        ["app.Client.send inferred", "app.Other.send inferred"]
+    );
     assert_eq!(calls(root, "loop")?, ["app.Client.send inferred"]);
     assert_eq!(calls(root, "single")?, ["app.Client.send exact"]);
     assert_eq!(calls(root, "convert")?, ["app.Client.send exact"]);

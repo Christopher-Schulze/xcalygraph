@@ -21,7 +21,7 @@ fortran	json-fortran	833	821	892	0	86	0	803	109
 go	cobra	619	619	2533	0	1	0	6	63
 go	sqlc	6035	6035	11018	0	676	0	98	852
 java	gson	2862	2860	7836	0	213	13	510	305
-java	guice	6896	6885	14685	0	4275	15	2395	752
+java	guice	6896	6885	14685	0	4276	15	2395	752
 javascript	axios	201	192	723	0	0	0	298	511
 javascript	express	64	63	92	0	1	0	528	187
 jinja	ansible-role-mysql	65	65	61	0	6	0	0	37
@@ -49,13 +49,13 @@ razor	eshoponweb	556	551	697	0	68	0	0	426
 razor	razor-pages	338	335	574	0	37	3	0	351
 robot	robotdemo	23	23	23	0	0	0	0	13
 robot	webdemo	21	21	21	0	0	0	0	19
-ruby	grape	2568	2275	1274	0	1395	15	1052	472
-ruby	rack	955	824	734	0	310	4	219	177
+ruby	grape	2568	2279	1274	0	1399	15	1052	472
+ruby	rack	955	824	734	0	310	4	218	177
 rust	ripgrep	3332	3292	7479	0	2354	2	452	204
 solidity	solidity-erc721	149	149	237	0	0	0	18	76
 solidity	solmate	92	92	149	0	0	0	1644	67
-swift	SwiftFormat	3444	3414	2388	0	3008	31	13712	702
-swift	swift-argument-parser	711	691	700	0	382	19	1228	255
+swift	SwiftFormat	3444	3415	2390	0	3008	31	13712	702
+swift	swift-argument-parser	711	691	699	0	384	19	1228	255
 terraform	microservices-demo	40	40	40	0	1	0	0	339
 terraform	terraform-null-label	944	944	857	0	0	0	0	57
 typescript	hono	1649	1636	4885	0	220	0	551	558

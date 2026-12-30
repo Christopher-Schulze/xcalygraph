@@ -114,6 +114,32 @@ pub(super) fn without_presence_marks(qualifier: &str) -> Option<String> {
     marked.then(|| qualifier.replace(['!', '?'], ""))
 }
 
+/// The steps of `[0][1..]!` at `position`, which moves behind them.
+fn index_steps<'t>(text: &'t str, position: &mut usize, steps: &mut Steps<'t>) -> Option<()> {
+    let bytes = text.as_bytes();
+    while bytes.get(*position) == Some(&b'[') {
+        let close = closing(bytes, *position, b'[', b']')?;
+        let index = text[*position + 1..close].trim();
+        *position = close + 1;
+        let mut tries = 0;
+        while matches!(bytes.get(*position), Some(b'?' | b'!')) {
+            tries += usize::from(bytes[*position] == b'?');
+            *position += 1;
+        }
+        if !is_range(index.as_bytes()) {
+            steps.push(Step {
+                name: crate::domain::facts::STEP_INDEX,
+                call: false,
+                tries,
+                callback: index,
+            });
+        } else if let Some(previous) = steps.last_mut() {
+            previous.tries += tries;
+        }
+    }
+    Some(())
+}
+
 fn split_steps(qualifier: &str, indexes: bool) -> Option<Steps<'_>> {
     if let Some(payload) = qualifier.strip_prefix(crate::domain::facts::CHAIN_QUALIFIER_PREFIX) {
         return (!payload.starts_with('@'))
@@ -137,6 +163,10 @@ fn split_steps(qualifier: &str, indexes: bool) -> Option<Steps<'_>> {
         steps = split_steps(place.strip_prefix("await ").unwrap_or(place), indexes)?;
         position = close + 1;
         position += usize::from(matches!(bytes.get(position), Some(b'?' | b'!')));
+        // `(await all())[0].run()`
+        if indexes {
+            index_steps(text, &mut position, &mut steps)?;
+        }
         match bytes.get(position) {
             None => return Some(steps),
             Some(b'.') if position + 1 < bytes.len() => position += 1,
@@ -186,7 +216,9 @@ fn split_steps(qualifier: &str, indexes: bool) -> Option<Steps<'_>> {
             let arguments = &text[position + 1..close];
             if crate::domain::rust_text::named_result(name, turbofish, arguments).is_some() {
                 callback = turbofish;
-            } else if crate::domain::rust_text::takes_callback(name) {
+            } else if crate::domain::rust_text::takes_callback(name)
+                || indexes && matches!(name, "flatMap" | "then")
+            {
                 callback = arguments;
             }
             position = close + 1;
@@ -211,26 +243,8 @@ fn split_steps(qualifier: &str, indexes: bool) -> Option<Steps<'_>> {
         } else if let Some(previous) = steps.last_mut() {
             previous.tries += tries;
         }
-        while indexes && bytes.get(position) == Some(&b'[') {
-            let close = closing(bytes, position, b'[', b']')?;
-            let index = text[position + 1..close].trim();
-            let element = !is_range(index.as_bytes());
-            position = close + 1;
-            let mut tries = 0;
-            while matches!(bytes.get(position), Some(b'?' | b'!')) {
-                tries += usize::from(bytes[position] == b'?');
-                position += 1;
-            }
-            if element {
-                steps.push(Step {
-                    name: crate::domain::facts::STEP_INDEX,
-                    call: false,
-                    tries,
-                    callback: index,
-                });
-            } else if let Some(previous) = steps.last_mut() {
-                previous.tries += tries;
-            }
+        if indexes {
+            index_steps(text, &mut position, &mut steps)?;
         }
         while bytes.get(position).is_some_and(u8::is_ascii_whitespace) {
             position += 1;

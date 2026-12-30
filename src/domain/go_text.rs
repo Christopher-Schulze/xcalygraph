@@ -1,8 +1,9 @@
 //! Go types and receiver expressions in the compact form the facts store.
 //!
 //! A type *shape* is one mark per layer around a nominal type, outermost first: `[]` for a slice,
-//! array or map value, `<-` for a channel, `()` for a function result. Pointers and type
-//! arguments change no member lookup and are dropped: `map[string][]*pkg.T` is `[][]pkg.T`.
+//! array or map value, `<-` for a channel, `()` for a function result. Pointers change no member
+//! lookup and are dropped: `map[string][]*pkg.T` is `[][]pkg.T`. Type arguments stay as shapes
+//! where one of them can have members: `Box[int, []*T]` is `Box[int,[]T]`, `Box[int]` is `Box`.
 //! An anonymous struct is its own base and lists the fields that can have members:
 //! `[]struct{ name string; cmd *Command }` is `[]struct{cmd Command;}`.
 //!
@@ -58,7 +59,7 @@ const PREDECLARED: [&str; 23] = [
     "uint8",
 ];
 
-/// Splits the base (`T`, `pkg.T` or an anonymous struct) off the text behind its layer marks.
+/// Splits the base (`T`, `pkg.T[A]` or an anonymous struct) off the text behind its layer marks.
 pub fn split_base(text: &str) -> (&str, &str) {
     let end = if text.starts_with(ANONYMOUS) {
         let mut scanner = Scanner::new(text);
@@ -68,7 +69,37 @@ pub fn split_base(text: &str) -> (&str, &str) {
         text.find(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '.')))
             .unwrap_or(text.len())
     };
-    text.split_at(end)
+    let (_, rest) = split_arguments(&text[end..]);
+    text.split_at(text.len() - rest.len())
+}
+
+/// Type arguments at the start of `text` (`[A,[]B].run`) and the rest; `[]` is no list.
+pub fn split_arguments(text: &str) -> (Vec<&str>, &str) {
+    let mut scanner = Scanner::new(text);
+    if !text.starts_with('[') || text.starts_with(ELEMENT) {
+        return (Vec::new(), text);
+    }
+    match scanner.balanced() {
+        Some(list) => (split_top(list), scanner.rest()),
+        None => (Vec::new(), text),
+    }
+}
+
+/// `Make` and `[pkg.T]` of the called path `Make[pkg.T]`.
+pub fn called_path(path: &str) -> (&str, &str) {
+    if !path.ends_with(']') || path.ends_with(ELEMENT) {
+        return (path, "");
+    }
+    let mut depth = 0usize;
+    for (at, byte) in path.bytes().enumerate().rev() {
+        match byte {
+            b']' => depth += 1,
+            b'[' if depth == 1 => return path.split_at(at),
+            b'[' => depth -= 1,
+            _ => {}
+        }
+    }
+    (path, "")
 }
 
 /// Shape of field `name` in an anonymous struct base.
@@ -240,38 +271,54 @@ pub fn result(signature: &str, name: &str, slot: usize) -> Option<String> {
     )
 }
 
-/// Whether `name` is a type parameter of the declaration with this signature: of the function,
-/// of its receiver or of the type.
-pub fn is_type_parameter(signature: &str, name: &str) -> bool {
+/// Place of the type parameter `name` in the declaration with this signature (of the function,
+/// of its receiver or of the type) and the shape of its constraint, empty for a receiver.
+pub fn type_parameter(signature: &str, name: &str) -> Option<(usize, String)> {
     if !signature.contains('[') {
-        return false;
+        return None;
     }
     let mut scanner = Scanner::new(signature);
-    let declares = |list: &str| {
-        split_top(list)
+    let place = |list: &str| {
+        let items = split_top(list);
+        let at = items
             .iter()
-            .any(|item| Scanner::new(item).word().is_some_and(|word| word == name))
+            .position(|item| Scanner::new(item).word().is_some_and(|word| word == name))?;
+        // `[K, V Shape]`: a lone name takes the next constraint.
+        let constraint = items[at..].iter().find_map(|item| {
+            let mut scanner = Scanner::new(item);
+            scanner.word()?;
+            scanner.skip_space();
+            let shape = scanner.type_shape()?;
+            scanner.skip_space();
+            // `A | B` is a set of types, whose members nothing can call.
+            Some(if scanner.rest().is_empty() {
+                shape
+            } else {
+                String::new()
+            })
+        });
+        Some((at, constraint.unwrap_or_default()))
     };
     if scanner.eat("func ") {
         scanner.skip_space();
         if scanner.peek() == Some(b'(') {
-            let Some(receiver) = scanner.balanced() else {
-                return false;
-            };
+            let receiver = scanner.balanced()?;
             if let Some(open) = receiver.find('[')
                 && let Some(list) = Scanner::new(&receiver[open..]).balanced()
-                && declares(list)
+                && let Some((at, _)) = place(list)
             {
-                return true;
+                return Some((at, String::new()));
             }
         }
     } else if !scanner.eat("type ") {
-        return false;
+        return None;
     }
     // Only a bracket right after the name opens type parameters: `type Row [4]Cell` has none.
-    scanner.word().is_some()
-        && scanner.peek() == Some(b'[')
-        && scanner.balanced().is_some_and(declares)
+    scanner.word()?;
+    if scanner.peek() != Some(b'[') {
+        return None;
+    }
+    place(scanner.balanced()?)
 }
 
 /// Right side of a type declaration signature, with whether it is an alias (`type A = B`).
@@ -585,6 +632,13 @@ impl<'a> Scanner<'a> {
                 "iter.Seq2" => return Some(format!("{ELEMENT}{}", last()?)),
                 _ => {}
             }
+            let arguments = argument_shapes(arguments);
+            // The value behind an atomic pointer is what `Load` gives.
+            if name == "atomic.Pointer" && !arguments.is_empty() {
+                let held = &arguments[1..arguments.len() - 1];
+                return Some(format!("{ANONYMOUS}Load {CALL}{held};}}"));
+            }
+            name.push_str(&arguments);
         }
         Some(name)
     }
@@ -694,7 +748,9 @@ impl<'a> Scanner<'a> {
                     self.skip_space();
                     match self.peek() {
                         // `f[T](x)` and `Box[T]{}` instantiate.
-                        Some(b'(' | b'{') if ends_with_name(&operand.text) => {}
+                        Some(b'(' | b'{') if ends_with_name(&operand.text) => {
+                            operand.text.push_str(&argument_shapes(index));
+                        }
                         _ if slices(index) => operand.shape = None,
                         _ => {
                             operand.text.push_str(ELEMENT);
@@ -714,6 +770,38 @@ impl<'a> Scanner<'a> {
             }
         }
     }
+}
+
+/// `[A,[]B]` for type arguments of which one can have members, else empty.
+fn argument_shapes(list: &str) -> String {
+    let mut telling = false;
+    let mut shapes = String::from("[");
+    for item in split_top(list) {
+        let mut scanner = Scanner::new(item);
+        let Some(shape) = scanner.type_shape() else {
+            return String::new();
+        };
+        scanner.skip_space();
+        if !scanner.rest().is_empty() {
+            return String::new();
+        }
+        telling |= !is_predeclared(&shape);
+        if shapes.len() > 1 {
+            shapes.push(',');
+        }
+        shapes.push_str(&shape);
+    }
+    if !telling {
+        return String::new();
+    }
+    shapes.push(']');
+    shapes
+}
+
+/// Whether nothing below the layers of a shape can have members.
+fn is_predeclared(shape: &str) -> bool {
+    let base = shape.trim_start_matches(['[', ']', '<', '-', '(', ')']);
+    base.is_empty() || PREDECLARED.contains(&base)
 }
 
 /// Shape of an anonymous struct with this body.
@@ -766,8 +854,7 @@ fn push_fields(line: &str, fields: &mut String) {
     let Some(shape) = scanner.type_shape() else {
         return;
     };
-    let base = shape.trim_start_matches(['[', ']', '<', '-', '(', ')']);
-    if base.is_empty() || PREDECLARED.contains(&base) {
+    if is_predeclared(&shape) {
         return;
     }
     let mut push = |name: &str| {
@@ -776,7 +863,8 @@ fn push_fields(line: &str, fields: &mut String) {
         }
     };
     if embedded {
-        push(base.rsplit('.').next().unwrap_or(base));
+        let named = shape.split('[').next().unwrap_or(&shape);
+        push(named.rsplit('.').next().unwrap_or(named));
     } else {
         names.iter().copied().for_each(push);
     }
@@ -821,8 +909,9 @@ fn ends_with_name(text: &str) -> bool {
     text.ends_with(|ch: char| ch.is_alphanumeric() || ch == '_')
 }
 
-/// `T` or `pkg.T`.
+/// `T`, `pkg.T` or `T[A]`.
 fn is_type_path(text: &str) -> bool {
+    let (text, _) = called_path(text);
     ends_with_name(text)
         && text.split('.').count() <= 2
         && text
@@ -859,7 +948,12 @@ mod tests {
             ("...Group", "[]Group"),
             ("chan<- *T", "<-T"),
             ("<-chan []T", "<-[]T"),
-            ("Box[map[K]V]", "Box"),
+            ("Box[map[K]V]", "Box[[]V]"),
+            ("*Pair[int, []*pkg.T]", "Pair[int,[]pkg.T]"),
+            ("Box[map[int]string]", "Box"),
+            ("atomic.Pointer[Row]", "struct{Load ()Row;}"),
+            ("atomic.Pointer[int]", "atomic.Pointer"),
+            ("struct{ *pkg.Box[pkg.T] }", "struct{Box pkg.Box[pkg.T];}"),
             ("iter.Seq2[int, *Item]", "[]Item"),
             ("iter.Seq[Item]", "<-Item"),
             ("func(a int, b string) (*T, error)", "()T"),
@@ -889,6 +983,14 @@ mod tests {
         assert_eq!(anonymous_field(inner, "c"), Some("U"));
         assert_eq!(split_base("struct{a T;}()[].a"), ("struct{a T;}", "()[].a"));
         assert_eq!(split_base("pkg.T()"), ("pkg.T", "()"));
+        assert_eq!(split_base("Box[[]T]()[]"), ("Box[[]T]", "()[]"));
+        assert_eq!(
+            split_arguments("[A,Box[B,C]].d"),
+            (vec!["A", "Box[B,C]"], ".d")
+        );
+        assert_eq!(split_arguments("[].d"), (vec![], "[].d"));
+        assert_eq!(called_path("a.Make[Box[b.T]]"), ("a.Make", "[Box[b.T]]"));
+        assert_eq!(called_path("rows[]"), ("rows[]", ""));
     }
 
     #[test]
@@ -909,7 +1011,10 @@ mod tests {
             ("rows[1:n]", expression("rows")),
             ("(*x).load(a, \")\")[i].Name", expression("x.load()[].Name")),
             ("<-events", expression("events[]")),
-            ("Map[int, T](xs)", expression("Map()")),
+            ("Map[int, T](xs)", expression("Map[int,T]()")),
+            ("Map[int, string](xs)", expression("Map()")),
+            ("handlers[1](xs)", expression("handlers()")),
+            ("Box[T]{}.V", expression("Box[T].V")),
             ("New(). // it's\n\tDepth(1)", expression("New().Depth()")),
             ("T{}.Name", expression("T.Name")),
             ("[]T{a}[0]", expression("[]T()[]")),
@@ -959,15 +1064,23 @@ mod tests {
 
     #[test]
     fn type_parameters_are_no_declared_types() {
-        assert!(is_type_parameter("func (b *Box[K, T]) Read() T", "T"));
-        assert!(is_type_parameter(
-            "func Map[T any, U comparable](xs []T) U",
-            "U"
-        ));
-        assert!(is_type_parameter("type Box[T any] struct", "T"));
-        assert!(!is_type_parameter("func Read(xs [4]T) T", "T"));
-        assert!(!is_type_parameter("type Row [N]Cell", "N"));
-        assert!(!is_type_parameter("func Map[T any](x Item) Item", "Item"));
+        for (signature, name, expected) in [
+            ("func (b *Box[K, T]) Read() T", "T", Some((1, ""))),
+            (
+                "func Map[T any, U comparable](xs []T) U",
+                "U",
+                Some((1, "comparable")),
+            ),
+            ("func All[K, V Shape]()", "K", Some((0, "Shape"))),
+            ("func Sum[N A | B]()", "N", Some((0, ""))),
+            ("type Box[T any] struct", "T", Some((0, "any"))),
+            ("func Read(xs [4]T) T", "T", None),
+            ("type Row [N]Cell", "N", None),
+            ("func Map[T any](x Item) Item", "Item", None),
+        ] {
+            let expected = expected.map(|(at, constraint)| (at, constraint.to_owned()));
+            assert_eq!(type_parameter(signature, name), expected, "{signature}");
+        }
     }
 
     #[test]
