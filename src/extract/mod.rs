@@ -141,6 +141,8 @@ mod json_reads;
 mod julia_values;
 #[cfg(feature = "lang-kotlin")]
 mod kotlin_routes;
+#[cfg(feature = "lang-kotlin")]
+mod kotlin_values;
 pub mod lang;
 #[cfg(feature = "lang-commonlisp")]
 mod lisp_forms;
@@ -287,7 +289,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 386;
+const EXTRACTION_VERSION: u32 = 387;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -906,6 +908,7 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     #[cfg(feature = "lang-kotlin")]
     if record.file_type == Some(FileType::Kotlin) {
         lang::kotlin::receiver_lambda_bindings(content, &mut facts);
+        kotlin_values::add(&String::from_utf8_lossy(content), &spans, &mut facts);
         if record.role == Role::Src {
             kotlin_routes::add(&String::from_utf8_lossy(content), &spans, &mut facts);
         }

@@ -141,6 +141,45 @@ pub(crate) fn receiver_lambda_bindings(source: &[u8], facts: &mut Facts) {
     };
     let mut found: Vec<Binding> = Vec::new();
     for index in 2..sig.len().saturating_sub(1) {
+        // `with(cat) { go() }`, `buildList { add(1) }`
+        let close = index + 1;
+        let given = if word(index, "with") && punct(close, b'(') {
+            matching_close(source, &sig, &toks, close)
+        } else {
+            None
+        };
+        let made = [
+            "buildList",
+            "buildMap",
+            "buildSet",
+            "buildString",
+            "sequence",
+        ]
+        .iter()
+        .any(|name| word(index, name))
+            && !punct(index - 1, b'.');
+        let brace = given.map_or(index + 1, |close| close + 1);
+        if (given.is_some() || made)
+            && punct(brace, b'{')
+            && let Some(end) = matching_brace(source, &sig, &toks, brace)
+        {
+            let receiver = given
+                .and_then(|close| source.get(s(index + 1).end as usize..s(close).start as usize))
+                .and_then(|slice| std::str::from_utf8(slice).ok())
+                .map(str::trim)
+                .filter(|text| text.len() <= facts::QUALIFIER_TEXT_BUDGET && !text.contains('\n'))
+                .unwrap_or("?");
+            found.push(Binding {
+                scope: enclosing_symbol_scope(facts, s(brace).line),
+                name: Name::from("this"),
+                type_name: format!("{KOTLIN_RECEIVER_PREFIX}{receiver}").into(),
+                line: s(brace).line,
+                visibility: Some(s(brace).start..s(end).end),
+                value_byte: s(brace).start,
+                declared: false,
+            });
+            continue;
+        }
         if !(word(index, "apply") || word(index, "run"))
             || !punct(index - 1, b'.')
             || !punct(index + 1, b'{')
@@ -232,6 +271,21 @@ fn matching_brace(source: &[u8], sig: &[usize], toks: &[Token], open: usize) -> 
         }
     }
     None
+}
+
+fn matching_close(source: &[u8], sig: &[usize], toks: &[Token], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    (open..sig.len()).find(|&index| {
+        let token = &toks[sig[index]];
+        if token.kind == Tok::Punct {
+            match source.get(token.start as usize) {
+                Some(b'(') => depth += 1,
+                Some(b')') => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        depth == 0
+    })
 }
 
 fn matching_open(

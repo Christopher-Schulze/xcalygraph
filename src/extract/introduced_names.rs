@@ -62,10 +62,10 @@ const OWN_BLOCK: [&str; 9] = [
 const LONGEST_SEARCH: usize = 512;
 const MOST_LEVELS: usize = 64;
 
-struct Names<'t> {
-    code: Paired<'t>,
+pub(super) struct Names<'t> {
+    pub(super) code: Paired<'t>,
     /// The bracket around each token; the own index outside of all.
-    inside: Vec<usize>,
+    pub(super) inside: Vec<usize>,
     language: FileType,
 }
 
@@ -202,7 +202,7 @@ fn head(qualifier: &str) -> Option<&str> {
 }
 
 impl<'t> Names<'t> {
-    fn new(code: Paired<'t>, language: FileType) -> Self {
+    pub(super) fn new(code: Paired<'t>, language: FileType) -> Self {
         let mut open: Vec<usize> = Vec::new();
         let mut inside = Vec::with_capacity(code.count());
         for at in 0..code.count() {
@@ -314,7 +314,7 @@ impl<'t> Names<'t> {
     }
 
     /// The bytes between which the name at `at` stands for a new value.
-    fn introduced(&self, at: usize) -> Option<(usize, usize)> {
+    pub(super) fn introduced(&self, at: usize) -> Option<(usize, usize)> {
         if matches!(self.code.before(at, 1), "." | "::" | "@" | "?.") {
             return None;
         }
@@ -573,7 +573,7 @@ impl<'t> Names<'t> {
     }
 
     /// The byte behind a token.
-    fn behind(&self, at: usize) -> usize {
+    pub(super) fn behind(&self, at: usize) -> usize {
         self.code
             .tokens
             .get(at)
@@ -597,7 +597,7 @@ impl<'t> Names<'t> {
     }
 
     /// The body of a lambda that starts at `body`.
-    fn lambda(&self, body: usize) -> (usize, usize) {
+    pub(super) fn lambda(&self, body: usize) -> (usize, usize) {
         let from = self.code.start(body);
         if self.code.at(body) == "{" {
             let close = self.code.behind(body).saturating_sub(1);
@@ -632,7 +632,7 @@ impl<'t> Names<'t> {
     }
 
     /// Behind the value of a declaration that a line break ends.
-    fn line_end(&self, sign: usize) -> usize {
+    pub(super) fn line_end(&self, sign: usize) -> usize {
         let limit = sign + LONGEST_SEARCH;
         let mut at = sign;
         while at < self.code.count() && at < limit {
@@ -664,7 +664,7 @@ impl<'t> Names<'t> {
     }
 
     /// Where the block around a name ends: that of the statement whose bracket holds it.
-    fn block_end(&self, at: usize) -> usize {
+    pub(super) fn block_end(&self, at: usize) -> usize {
         let mut current = at;
         for _ in 0..MOST_LEVELS {
             let open = self.inside[current];

@@ -38,11 +38,12 @@ ref 37 Call add qualifier=Registry scope=main args=1
 ref 16 Value users qualifier=- scope=add
 bind 7 "id": Long declared scope=User
 bind 7 "name": String declared scope=User
-bind 13 "users": mutableListOf() inferred scope=users
+bind 13 "users": List declared scope=users
 bind 15 "user": User declared scope=add
 bind 21 "db": Db declared scope=UserService
 bind 22 "": List declared scope=all
 bind 22 "limit": Int declared scope=all
+bind 22 "it": silphscope:chain:map,#arg*x0 inferred scope=all
 bind 24 "": Int declared scope=count
 bind 25 "list": all() inferred scope=count
 bind 32 "": String declared scope=shout

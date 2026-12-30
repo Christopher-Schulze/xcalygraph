@@ -1131,14 +1131,24 @@ impl Index<'_> {
             };
         };
         let value = self.path_value(file, imports, reference, path, marked);
-        #[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
+        #[cfg(any(
+            feature = "lang-java",
+            feature = "lang-csharp",
+            feature = "lang-dart",
+            feature = "lang-kotlin"
+        ))]
         if value == Argument::Unknown
             && self.has_flow(file)
             && let Some((name, class)) = self.flow_argument(file, imports, reference, path)
         {
             return Argument::Type(shared_name(csharp, name), class);
         }
-        #[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
+        #[cfg(any(
+            feature = "lang-java",
+            feature = "lang-csharp",
+            feature = "lang-dart",
+            feature = "lang-kotlin"
+        ))]
         if value == Argument::Unknown
             && csharp
             && self.flow_names_method(file, imports, reference, path)

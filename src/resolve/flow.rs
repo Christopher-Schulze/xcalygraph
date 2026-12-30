@@ -5,6 +5,7 @@
 //! every file: `Map<String,#7<#9>>`, `#7[]`. An argument that nobody states is `?`.
 
 use super::dart_flow;
+use super::kotlin_flow;
 use super::overloads::{before_name, simple, type_variables};
 use super::{HashMap, Ids, Imports, Index, NONE, Outcome, Target};
 use crate::domain::facts::{self, Binding, Ref, SymKind};
@@ -80,6 +81,7 @@ fn element(value: &str) -> Option<String> {
         {
             Some(format!("KeyValuePair<{key},{value}>"))
         }
+        [key, value] if head.ends_with("Map") => Some(format!("Entry<{key},{value}>")),
         _ => None,
     }
 }
@@ -90,7 +92,9 @@ pub(super) fn known(value: &str) -> Option<String> {
 
 /// The second part of `(Row,int)` for 1.
 fn tuple_part(value: &str, part: usize) -> Option<String> {
-    let pair = value.strip_prefix("KeyValuePair<");
+    let pair = ["KeyValuePair<", "Entry<", "Pair<", "Triple<"]
+        .iter()
+        .find_map(|head| value.strip_prefix(head));
     let inner = match pair {
         Some(pair) => pair.strip_suffix('>')?,
         None => value.strip_prefix('(')?.strip_suffix(')')?,
@@ -122,7 +126,9 @@ fn is_list(head: &str) -> bool {
 
 /// What a member of a type of the platform gives.
 fn platform_member(value: &str, name: &str, call: bool) -> Option<String> {
-    shared_member(value, name, call).or_else(|| dart_flow::member(value, name))
+    shared_member(value, name, call)
+        .or_else(|| dart_flow::member(value, name))
+        .or_else(|| kotlin_flow::member(value, name, None))
 }
 
 /// The members of Java and C#, most of which Dart has too.
@@ -453,12 +459,78 @@ impl Index<'_> {
     pub(super) fn has_flow(&self, file: u32) -> bool {
         matches!(
             self.file_type(file),
-            Some(FileType::Java | FileType::CSharp | FileType::Dart)
+            Some(FileType::Java | FileType::CSharp | FileType::Dart | FileType::Kotlin)
         )
+    }
+
+    fn is_kotlin(&self, file: u32) -> bool {
+        self.file_type(file) == Some(FileType::Kotlin)
+    }
+
+    /// Whether the name of a parameter stands in front of its type: `row: Row`.
+    fn names_first(&self, file: u32) -> bool {
+        self.is_kotlin(file)
+    }
+
+    /// The call `name` that a path at a reference means: the last one in front of a call, whose
+    /// receiver the path is, else the first one behind the start of a value.
+    fn called_near(reference: &Ref, name: &str) -> Option<u32> {
+        FLOW.with_borrow(|flow| {
+            let places = flow.named.get(name)?;
+            let behind = places.partition_point(|&at| at < reference.byte);
+            if places.get(behind) == Some(&reference.byte) {
+                return Some(reference.byte);
+            }
+            if flow.calls.contains_key(&reference.byte) {
+                return places.get(behind.checked_sub(1)?).copied();
+            }
+            places.get(behind).copied()
+        })
+    }
+
+    /// What the lambda of the call `name` at `byte` gives back, or of the first one behind it.
+    fn lambda_given(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        name: &str,
+    ) -> Option<String> {
+        let _guard = super::DepthGuard::enter()?;
+        let named = Self::called_near(reference, name)?;
+        let line = self.written_at(file, named, facts::LAMBDA_RESULT)?;
+        self.flow_placed(file, imports, reference, &line)
+    }
+
+    /// The value that stands somewhere in a file: `120:7:cats.first()`, `120:7:=Cat`.
+    fn flow_placed(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        line: &str,
+    ) -> Option<String> {
+        let mut parts = line.splitn(3, ':');
+        let byte = parts.next()?.parse().ok()?;
+        let line = parts.next()?.parse().ok()?;
+        let path = parts.next()?;
+        if let Some(written) = path.strip_prefix('=') {
+            return self.flow_type((file, reference.scope), written, &Vec::new(), 0);
+        }
+        let inside = Ref {
+            byte,
+            line,
+            ..reference.clone()
+        };
+        self.flow_path(file, imports, &inside, path)
     }
 
     /// The type of a local name with its arguments.
     fn written_local(&self, file: u32, binding: &Binding) -> Option<String> {
+        self.written_at(file, binding.value_byte, binding.name.as_str())
+    }
+
+    fn written_at(&self, file: u32, byte: u32, name: &str) -> Option<String> {
         let ready = FLOW.with_borrow(|flow| flow.locals.is_some());
         if !ready {
             let lines = self
@@ -478,9 +550,7 @@ impl Index<'_> {
         }
         FLOW.with_borrow(|flow| {
             let locals = flow.locals.as_ref()?;
-            locals
-                .get(&(binding.value_byte, binding.name.as_str()))
-                .cloned()
+            locals.get(&(byte, Name::new(name).as_str())).cloned()
         })
     }
 
@@ -571,6 +641,9 @@ impl Index<'_> {
         if self.file_type(record.file) == Some(FileType::Dart) {
             return dart_flow::variables(header, &record.name);
         }
+        if self.is_kotlin(record.file) {
+            return kotlin_flow::variables(header, &record.name);
+        }
         super::overloads::csharp_variables(header, &record.name)
     }
 
@@ -596,6 +669,26 @@ impl Index<'_> {
             }
             _ => written,
         };
+        let kotlin = self.is_kotlin(file);
+        // `out Row` and `*` of Kotlin
+        let written = match written
+            .strip_prefix("out ")
+            .or_else(|| written.strip_prefix("in "))
+        {
+            Some(plain) if kotlin => plain.trim_start(),
+            _ => written,
+        };
+        if kotlin && let Some((result, types)) = kotlin_flow::function_type(written) {
+            let types: Vec<String> = types
+                .into_iter()
+                .chain([result])
+                .map(|written| {
+                    self.flow_type((file, scope), written, variables, depth + 1)
+                        .unwrap_or_else(|| "?".to_owned())
+                })
+                .collect();
+            return Some(format!("Func<{}>", types.join(",")));
+        }
         let mut written = written.trim_end_matches('?').trim_end();
         let mut arrays = String::new();
         while let Some(plain) = written.strip_suffix("[]") {
@@ -688,6 +781,17 @@ impl Index<'_> {
             let variables = self.flow_bound(alias, &value);
             let meant = meant.trim().trim_end_matches(';');
             return self.flow_type(place, meant, &variables, depth + 1);
+        }
+        // `typealias Handler = (Row) -> Unit` of Kotlin
+        if kotlin
+            && let Some(alias) = class_of(&class)
+            && let record = &self.symbols[alias as usize]
+            && record.kind == SymKind::Alias
+            && let Some((_, meant)) = record.signature.split_once('=')
+        {
+            let value = format!("{class}<{}>", arguments.join(","));
+            let variables = self.flow_bound(alias, &value);
+            return self.flow_type((record.file, None), meant, &variables, depth + 1);
         }
         if arguments.is_empty() {
             return Some(class + &arrays);
@@ -791,6 +895,9 @@ impl Index<'_> {
             let place = (record.file, Some(class - self.base[record.file as usize]));
             let variables = self.flow_bound(class, above);
             if let Some(written) = self.written_field(class, name) {
+                if let Some(value) = written.strip_prefix('@') {
+                    return self.flow_held(class, value);
+                }
                 return self.flow_type(place, written, &variables, 0);
             }
             if let Some(written) = self.field_types.get(&(class, name)) {
@@ -799,11 +906,26 @@ impl Index<'_> {
                     .unwrap_or(written);
                 return self.flow_type(place, written, &variables, 0);
             }
-            if record.kind == SymKind::Enum && !self.members_direct(class, name).is_empty() {
-                return Some(above.clone());
+            if record.kind == SymKind::Enum {
+                if !self.members_direct(class, name).is_empty() {
+                    return Some(above.clone());
+                }
+                if name == "entries" && self.is_kotlin(record.file) {
+                    return Some(format!("List<{above}>"));
+                }
             }
         }
         None
+    }
+
+    /// The value that a property or function of Kotlin without a type is given.
+    fn flow_held(&self, holder: u32, value: &str) -> Option<String> {
+        let _guard = super::DepthGuard::enter()?;
+        let record = &self.symbols[holder as usize];
+        let scope = Some(holder - self.base[record.file as usize]);
+        let around = super::receiver_call("", scope, record.line, facts::NO_BYTE);
+        let imports = self.file_imports.get(record.file as usize)?;
+        self.flow_placed(record.file, imports, &around, value)
     }
 
     /// The type of a field with its arguments.
@@ -846,6 +968,15 @@ impl Index<'_> {
             return Some(format!("#{}", record.parent));
         }
         let header = self.header(method);
+        if self.is_kotlin(record.file) {
+            let Some(written) = kotlin_flow::result(header, &record.name) else {
+                let value = self.written_field(method, facts::LAMBDA_RESULT)?;
+                return self.flow_held(method, value.strip_prefix('@')?);
+            };
+            let variables = self.flow_called(place, method, receiver, forms);
+            let home = (record.file, Some(method - self.base[record.file as usize]));
+            return self.flow_type(home, written, &variables, 0);
+        }
         // `Row get first` of Dart
         let getter = header.strip_suffix(record.name.as_str());
         let getter = getter.and_then(|before| before.trim_end().strip_suffix(" get"));
@@ -889,15 +1020,23 @@ impl Index<'_> {
         }
         let header = self.header(method);
         let mut parameters =
-            super::overloads::parameter_list(header, &record.name, false).unwrap_or_default();
+            super::overloads::parameter_list(header, &record.name, self.names_first(record.file))
+                .unwrap_or_default();
         let mut found: Variables<'_> = Vec::new();
+        // `fun <T> T.tap(run: (T) -> Unit): T`
+        if self.is_kotlin(record.file)
+            && let Some(receiver) = receiver
+            && let Some(first) = kotlin_flow::receiver(header, &record.name)
+        {
+            self.flow_unify(record.file, first, receiver, &own, &mut found);
+        }
         let extension = parameters
             .first()
             .is_some_and(|first| first.starts_with("this "));
         if extension {
             let first = parameters.remove(0);
             if let Some(receiver) = receiver {
-                let first = super::overloads::written_type(first, false);
+                let first = super::overloads::written_type(first, self.names_first(record.file));
                 let first = first.strip_prefix("this ").unwrap_or(first);
                 self.flow_unify(record.file, first, receiver, &own, &mut found);
             }
@@ -914,7 +1053,8 @@ impl Index<'_> {
         } else {
             let forms = forms.split(',').filter(|form| !form.is_empty());
             for (parameter, form) in parameters.iter().zip(forms) {
-                let written = super::overloads::written_type(parameter, false);
+                let written =
+                    super::overloads::written_type(parameter, self.names_first(record.file));
                 if !own.iter().any(|name| written.contains(name)) {
                     continue;
                 }
@@ -1037,7 +1177,19 @@ impl Index<'_> {
         {
             return self.flow_type((file, reference.scope), &made[..open], &Vec::new(), 0);
         }
-        let text = if path.contains("[]") {
+        // `(pet as Fox).dog` of Kotlin
+        if self.is_kotlin(file)
+            && let Some((written, rest)) = kotlin_flow::cast(path)
+        {
+            let mut value = self.flow_type((file, reference.scope), written, &Vec::new(), 0)?;
+            for name in rest.split('.').filter(|name| !name.is_empty()) {
+                value = self.flow_field(&value, name.trim_end_matches(['?', '!']))?;
+            }
+            return Some(value);
+        }
+        let text = if self.is_kotlin(file) && path.contains('{') {
+            Cow::Owned(kotlin_flow::without_lambdas(path)?.replace("[]", "[0]"))
+        } else if path.contains("[]") {
             Cow::Owned(path.replace("[]", "[0]"))
         } else {
             Cow::Borrowed(path)
@@ -1076,8 +1228,21 @@ impl Index<'_> {
             head.name,
             reference.line,
             reference.byte,
-        ) {
-            self.flow_binding(place, binding)?
+        ) && let Some(value) = {
+            let value = self.flow_binding(place, binding);
+            // The value of a property of Kotlin is kept with its class; a name of a function hides
+            // the property.
+            let property = self.is_kotlin(file)
+                && binding.scope.is_some_and(|scope| {
+                    let holder = &self.symbols[(self.base[file as usize] + scope) as usize];
+                    holder.kind.is_type()
+                });
+            if value.is_none() && !property {
+                return None;
+            }
+            value
+        } {
+            value
         } else {
             let own = self
                 .enclosing_type_chain(file, reference.scope)
@@ -1128,11 +1293,12 @@ impl Index<'_> {
 
     /// What a check of the platform or of Guava gives back: its first argument.
     fn flow_kept(&self, place: (u32, &Imports, &Ref), name: &str, forms: &str) -> Option<String> {
-        const CHECKS: [&str; 4] = [
+        const CHECKS: [&str; 5] = [
             "requireNonNull",
             "requireNonNullElse",
             "checkNotNull",
             "verifyNotNull",
+            "requireNotNull",
         ];
         let (file, imports, reference) = place;
         CHECKS
@@ -1172,22 +1338,60 @@ impl Index<'_> {
             .chain(own)
             .find_map(|own| self.flow_members(&own, name));
         if let Some((holder, methods)) = found {
+            // `maker()` calls what a property of Kotlin holds.
+            if methods.is_empty() && self.is_kotlin(file) {
+                return self.flow_invoked(&self.flow_field(&holder, name)?);
+            }
             return self.flow_shared(place, &methods, Some(&holder), forms);
         }
         match imports.names.get(name) {
             Some(Target::Symbols(methods)) => self.flow_shared(place, methods, None, forms),
             // A function of the library or of an imported one.
-            _ if self.file_type(file) == Some(FileType::Dart) => {
+            _ if self.file_type(file) == Some(FileType::Dart) || self.is_kotlin(file) => {
                 let (line, byte) = (reference.line, reference.byte);
                 let call = super::receiver_call(name, reference.scope, line, byte);
                 let Outcome::Targets(targets, _) = self.resolve_ref(file, imports, &call) else {
-                    return None;
+                    return self.kotlin_made(place, name, forms);
                 };
                 let functions: Vec<u32> = targets.iter().map(|&(target, _)| target).collect();
                 self.flow_shared(place, &functions, None, forms)
             }
             _ => None,
         }
+    }
+
+    /// What a function of the library of Kotlin gives: `with(cat) { it.dog }`, `listOf(cat)`.
+    fn kotlin_made(&self, place: (u32, &Imports, &Ref), name: &str, forms: &str) -> Option<String> {
+        let (file, imports, reference) = place;
+        if !self.is_kotlin(file) {
+            return None;
+        }
+        if kotlin_flow::follows_lambda(name) {
+            let given = self.lambda_given(file, imports, reference, name)?;
+            return match name {
+                "lazy" => Some(format!("Lazy<{given}>")),
+                "async" => Some(format!("Deferred<{given}>")),
+                "buildList" => None,
+                "runCatching" => Some(format!("Result<{given}>")),
+                _ => Some(given),
+            };
+        }
+        let list = kotlin_flow::made_list(name)?;
+        let forms = match forms {
+            "" => self.flow_forms(file, Self::called_near(reference, name)?),
+            forms => forms,
+        };
+        let mut values = forms
+            .split(',')
+            .map(|form| self.flow_form(file, imports, reference, form));
+        let first = values.next()??;
+        if list == "Pair" {
+            return Some(format!(
+                "Pair<{first},{}>",
+                values.next()?.as_deref().unwrap_or("?")
+            ));
+        }
+        Some(format!("{list}<{first}>"))
     }
 
     /// What a variable outside of the classes of Dart holds: `const codec = Codec._();`.
@@ -1280,6 +1484,31 @@ impl Index<'_> {
         if name == "getClass" {
             return Some(format!("Class<{value}>"));
         }
+        let (file, imports, reference) = place;
+        if self.is_kotlin(file) {
+            if let Some(class) = class_of(value)
+                && self.symbols[class as usize].kind == SymKind::Enum
+            {
+                match name {
+                    "valueOf" => return Some(value.to_owned()),
+                    "values" => return Some(format!("Array<{value}>")),
+                    _ => {}
+                }
+            }
+            if let Some(part) = name.strip_prefix("component") {
+                return self.flow_part(value, part.parse::<usize>().ok()?.checked_sub(1)?);
+            }
+            let given = kotlin_flow::follows_lambda(name)
+                .then(|| self.lambda_given(file, imports, reference, name))
+                .flatten();
+            let found = self
+                .flow_above(value)
+                .iter()
+                .find_map(|above| kotlin_flow::member(above, name, given.as_deref()));
+            if found.is_some() {
+                return found;
+            }
+        }
         // `row.id()` of `record Row(int id)`
         if let Some(class) = class_of(value) {
             let record = &self.symbols[class as usize];
@@ -1326,6 +1555,20 @@ impl Index<'_> {
             // `s,Get(),Add,#arg0x1`: the second parameter of the lambda that `Add` takes first.
             let (callee, places) = chain.rsplit_once(",#arg")?;
             let (argument, parameter) = places.rsplit_once('x')?;
+            // `cats.forEach { (name, cat) -> .. }`
+            if let Some((parameter, part)) = parameter.split_once('/') {
+                let whole = Binding {
+                    type_name: format!(
+                        "{}{callee},{}{argument}x{parameter}",
+                        facts::CHAIN_QUALIFIER_PREFIX,
+                        facts::STEP_CLOSURE_PARAMETER
+                    )
+                    .into(),
+                    ..binding.clone()
+                };
+                let value = self.flow_binding(place, &whole)?;
+                return self.flow_part(&value, part.parse().ok()?);
+            }
             // `(Handler<Row>) row -> ..`
             if let Some(stated) = callee.strip_prefix('=') {
                 let before = Ref {
@@ -1388,12 +1631,28 @@ impl Index<'_> {
             return (self.symbols[class as usize].kind == SymKind::Enum).then_some(value);
         }
         match step.strip_prefix(facts::STEP_PART) {
-            Some(part) => tuple_part(&value, part.parse().ok()?),
+            Some(part) => self.flow_part(&value, part.parse().ok()?),
             None => self
                 .flow_above(&value)
                 .iter()
                 .find_map(|above| element(above)),
         }
+    }
+
+    /// What `val (first, second) = value` takes out.
+    fn flow_part(&self, value: &str, part: usize) -> Option<String> {
+        let Some(class) = class_of(value) else {
+            return tuple_part(value, part);
+        };
+        let record = &self.symbols[class as usize];
+        if !self.is_kotlin(record.file) {
+            return None;
+        }
+        // The properties of a data class in the order of its constructor.
+        let list = super::overloads::parameter_list(self.header(class), &record.name, true)?;
+        let written = super::overloads::written_type(list.get(part)?, true);
+        let home = (record.file, Some(class - self.base[record.file as usize]));
+        self.flow_type(home, written, &self.flow_bound(class, value), 0)
     }
 
     /// The parameter `place` of the lambda that the call at `byte` takes as its argument.
@@ -1416,8 +1675,15 @@ impl Index<'_> {
             if let Some(value) = hosting_lambda(name.as_str(), place) {
                 return Some(value.to_owned());
             }
+            let receiver = receiver?;
+            if self.is_kotlin(file) {
+                return self
+                    .flow_above(&receiver)
+                    .iter()
+                    .find_map(|above| kotlin_flow::lambda(above, name.as_str(), place));
+            }
             return self
-                .flow_above(&receiver?)
+                .flow_above(&receiver)
                 .iter()
                 .find_map(|above| platform_lambda(above, name.as_str(), place));
         };
@@ -1453,11 +1719,22 @@ impl Index<'_> {
                 }
                 taken.written
             } else {
-                let list = super::overloads::parameter_list(header, &record.name, false)?;
+                let list = super::overloads::parameter_list(
+                    header,
+                    &record.name,
+                    self.names_first(record.file),
+                )?;
                 let extension = list.first().is_some_and(|first| first.starts_with("this "));
                 let shift = usize::from(extension && receiver.is_some());
-                let argument = argument.parse::<usize>().ok()?;
-                super::overloads::written_type(list.get(argument + shift)?, false)
+                // The lambda behind the brackets is the last parameter.
+                let argument = match argument {
+                    "*" => list.len().checked_sub(1 + shift)?,
+                    _ => argument.parse::<usize>().ok()?,
+                };
+                super::overloads::written_type(
+                    list.get(argument + shift)?,
+                    self.names_first(record.file),
+                )
             };
             let variables = self.flow_called(around, callable, receiver.as_deref(), forms);
             let home = (
@@ -1481,8 +1758,13 @@ impl Index<'_> {
         let home = (record.file, Some(class - self.base[record.file as usize]));
         let header = self.header(class);
         if header.split_whitespace().any(|word| word == "delegate") {
-            let list = super::overloads::parameter_list(header, &record.name, false)?;
-            let written = super::overloads::written_type(list.get(place)?, false);
+            let list = super::overloads::parameter_list(
+                header,
+                &record.name,
+                self.names_first(record.file),
+            )?;
+            let written =
+                super::overloads::written_type(list.get(place)?, self.names_first(record.file));
             return self.flow_type(home, written, &variables, 0);
         }
         // The one method without a body that an interface has or takes over.
@@ -1515,8 +1797,13 @@ impl Index<'_> {
                 return None;
             }
             let record = &self.symbols[method as usize];
-            let list = super::overloads::parameter_list(self.header(method), &record.name, false)?;
-            let written = super::overloads::written_type(list.get(place)?, false);
+            let list = super::overloads::parameter_list(
+                self.header(method),
+                &record.name,
+                self.names_first(record.file),
+            )?;
+            let written =
+                super::overloads::written_type(list.get(place)?, self.names_first(record.file));
             let variables = self.flow_bound(class, above);
             let home = (record.file, Some(method - self.base[record.file as usize]));
             return self.flow_type(home, written, &variables, 0);
@@ -1553,7 +1840,10 @@ impl Index<'_> {
         value: &str,
         name: &str,
     ) -> Option<String> {
-        if self.file_type(file) != Some(FileType::Java) || value.contains(['#', '<', '[']) {
+        let kotlin = self.is_kotlin(file);
+        if !kotlin && self.file_type(file) != Some(FileType::Java)
+            || value.contains(['#', '<', '['])
+        {
             return None;
         }
         let facts = self.facts(file)?;
@@ -1562,6 +1852,12 @@ impl Index<'_> {
             let symbol = self.base[file as usize] + local;
             if self.flow_variables(symbol).contains(&value) {
                 let header = self.header(symbol);
+                if kotlin {
+                    let named = &self.symbols[symbol as usize].name;
+                    let bound = kotlin_flow::bound(header, named, value)?;
+                    let bound = self.flow_type((file, scope), bound, &Vec::new(), 0)?;
+                    return self.flow_members(&bound, name).is_some().then_some(bound);
+                }
                 let start = if self.symbols[symbol as usize].kind.is_callable() {
                     0
                 } else {

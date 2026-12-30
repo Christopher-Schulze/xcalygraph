@@ -10,14 +10,24 @@ mod chains;
 mod cobol;
 #[cfg(feature = "lang-cpp")]
 mod cpp_values;
-#[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
+#[cfg(any(
+    feature = "lang-java",
+    feature = "lang-csharp",
+    feature = "lang-dart",
+    feature = "lang-kotlin"
+))]
 mod dart_flow;
 mod dbt;
 pub mod derive;
 mod dotnet;
 mod dotnet_projects;
 mod ejs;
-#[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
+#[cfg(any(
+    feature = "lang-java",
+    feature = "lang-csharp",
+    feature = "lang-dart",
+    feature = "lang-kotlin"
+))]
 mod flow;
 #[cfg(feature = "lang-fortran")]
 mod fortran;
@@ -42,6 +52,13 @@ mod julia;
 mod julia_methods;
 mod jvm;
 mod known;
+#[cfg(any(
+    feature = "lang-java",
+    feature = "lang-csharp",
+    feature = "lang-dart",
+    feature = "lang-kotlin"
+))]
+mod kotlin_flow;
 mod lisp;
 mod messages;
 pub mod modules;
@@ -117,7 +134,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 325;
+pub const RESOLVE_VERSION: u32 = 326;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -256,7 +273,12 @@ struct Index<'a> {
     /// What the Lua files say about their tables.
     lua_tables: std::sync::OnceLock<LuaTables<'a>>,
     /// Fields of Java and C# whose type has arguments, as they are written.
-    #[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
+    #[cfg(any(
+        feature = "lang-java",
+        feature = "lang-csharp",
+        feature = "lang-dart",
+        feature = "lang-kotlin"
+    ))]
     written_fields: std::sync::OnceLock<HashMap<(u32, &'a str), &'a str>>,
     by_cics: std::sync::OnceLock<HashMap<String, Ids>>,
     powershell: std::sync::OnceLock<powershell::PowerShell<'a>>,
@@ -1031,7 +1053,12 @@ impl<'a> Index<'a> {
             php_items: std::sync::OnceLock::new(),
             lua_members: std::sync::OnceLock::new(),
             lua_tables: std::sync::OnceLock::new(),
-            #[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
+            #[cfg(any(
+                feature = "lang-java",
+                feature = "lang-csharp",
+                feature = "lang-dart",
+                feature = "lang-kotlin"
+            ))]
             written_fields: std::sync::OnceLock::new(),
             by_cics: std::sync::OnceLock::new(),
             powershell: std::sync::OnceLock::new(),
@@ -3543,9 +3570,19 @@ impl<'a> Index<'a> {
             .any(|import| is_stylesheet(&import.spec));
         // Method chains of other languages are followed by the same rules.
         rust_values::start_file();
-        #[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
+        #[cfg(any(
+            feature = "lang-java",
+            feature = "lang-csharp",
+            feature = "lang-dart",
+            feature = "lang-kotlin"
+        ))]
         flow::start();
-        #[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
+        #[cfg(any(
+            feature = "lang-java",
+            feature = "lang-csharp",
+            feature = "lang-dart",
+            feature = "lang-kotlin"
+        ))]
         let has_flow = self.has_flow(file);
         if file_type == Some(FileType::Rust) {
             rust::start_file();
@@ -3575,7 +3612,12 @@ impl<'a> Index<'a> {
             }
         }
         // A call comes before the ones on its result and in its lambda.
-        #[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
+        #[cfg(any(
+            feature = "lang-java",
+            feature = "lang-csharp",
+            feature = "lang-dart",
+            feature = "lang-kotlin"
+        ))]
         if has_flow {
             flow::order_calls(&mut references);
         }
@@ -4313,7 +4355,12 @@ impl<'a> Index<'a> {
                 outcome = member;
             }
             // `injector.getInstance(Row.class).go()`, `rows.get(0).go()`, `rows.forEach(row -> row.go())`
-            #[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
+            #[cfg(any(
+                feature = "lang-java",
+                feature = "lang-csharp",
+                feature = "lang-dart",
+                feature = "lang-kotlin"
+            ))]
             if has_flow
                 && reference.kind == RefKind::Call
                 && reference.qualifier.is_some()
@@ -4402,7 +4449,12 @@ impl<'a> Index<'a> {
                     outcome = chosen;
                 }
             }
-            #[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
+            #[cfg(any(
+                feature = "lang-java",
+                feature = "lang-csharp",
+                feature = "lang-dart",
+                feature = "lang-kotlin"
+            ))]
             if has_flow && reference.kind == RefKind::Call && reference.byte != facts::NO_BYTE {
                 let before = call_chains.get(&reference.byte).copied();
                 flow::keep_call(reference, before, &outcome);
@@ -7351,6 +7403,7 @@ impl<'a> Index<'a> {
         // 0. JVM and .NET class bodies: methods and constants of the enclosing class and its
         // supertypes need no `this`. A Kotlin receiver lambda's implicit `this` takes
         // precedence over the outer class.
+        let mut unsure = false;
         if !wants_type
             && self.file_type(file) == Some(FileType::Kotlin)
             && let Some(binding) =
@@ -7375,7 +7428,7 @@ impl<'a> Index<'a> {
                     }
                 }
                 Receiver::External => return Outcome::External,
-                _ => {}
+                _ => unsure = true,
             }
         }
         if !wants_type && jvm::has_implicit_this(self.file_type(file)) {
@@ -7418,7 +7471,13 @@ impl<'a> Index<'a> {
                     .module_symbol(self.module_of(file), name, None)
                     .is_empty();
             if !members.is_empty() && !hidden {
-                return pick_members(self, members, Confidence::Exact, reference.arity);
+                // The receiver of the lambda around the call may have the member as well.
+                let confidence = if unsure {
+                    Confidence::Inferred
+                } else {
+                    Confidence::Exact
+                };
+                return pick_members(self, members, confidence, reference.arity);
             }
             // `Header` with a property of that name and another type beside a class `Header`.
             if reference.kind == RefKind::Value
@@ -10159,6 +10218,29 @@ impl<'a> Index<'a> {
         else {
             return Receiver::Unknown;
         };
+        // `buildList { add(1) }`, `buildString { append("a") }`, `sequence { yield(1) }`
+        if expression == "?" {
+            let own = matches!(
+                reference.name.as_str(),
+                "add"
+                    | "addAll"
+                    | "append"
+                    | "appendLine"
+                    | "put"
+                    | "putAll"
+                    | "yield"
+                    | "yieldAll"
+            );
+            return if own {
+                Receiver::External
+            } else {
+                Receiver::Unknown
+            };
+        }
+        #[cfg(feature = "lang-kotlin")]
+        if let Some(callee) = expression.strip_prefix(facts::KOTLIN_RECEIVER_OF) {
+            return self.kotlin_lambda_receiver(file, imports, reference, binding, callee);
+        }
         let fallback_byte = binding
             .visibility
             .as_ref()

@@ -442,6 +442,9 @@ pub const LUA_LOCAL_SEPARATOR: char = '\u{1f}';
 /// Binding type of Kotlin's implicit receiver `this` inside `expr.apply { }` / `expr.run { }`;
 /// the payload is the receiver expression.
 pub const KOTLIN_RECEIVER_PREFIX: &str = "silphscope:kotlin-receiver:";
+/// In front of the call whose declaration states the receiver of its lambda.
+#[cfg(feature = "lang-kotlin")]
+pub const KOTLIN_RECEIVER_OF: &str = "?call:";
 
 /// A synthesized fact without an exact source byte offset.
 pub const NO_BYTE: u32 = u32::MAX;
@@ -627,11 +630,29 @@ pub const JSDOC_TYPE_PREFIX: &str = "jsdoc:";
 /// `Some` or `Ok`, the parameter N of a closure passed to the call before it, the tuple part N.
 pub const STEP_ITEM: &str = "#item";
 /// Last step of a path of C# in front of `+ n`: the value itself, if it is one of an enum.
-#[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
+#[cfg(any(
+    feature = "lang-java",
+    feature = "lang-csharp",
+    feature = "lang-dart",
+    feature = "lang-kotlin"
+))]
 pub const STEP_SHIFT: &str = "#shift";
 /// Step of a path of C#: a part of a tuple, `#part1` for the second.
-#[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
+#[cfg(any(
+    feature = "lang-java",
+    feature = "lang-csharp",
+    feature = "lang-dart",
+    feature = "lang-kotlin"
+))]
 pub const STEP_PART: &str = "#part";
+/// Name of what the lambda of a call gives back among the written locals, by the byte of the call.
+#[cfg(any(
+    feature = "lang-java",
+    feature = "lang-csharp",
+    feature = "lang-dart",
+    feature = "lang-kotlin"
+))]
+pub const LAMBDA_RESULT: &str = "=>";
 pub const STEP_INDEX: &str = "#index";
 pub const STEP_INNER: &str = "#some";
 pub const STEP_CLOSURE_PARAMETER: &str = "#arg";

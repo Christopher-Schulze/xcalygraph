@@ -226,7 +226,7 @@ fn next_call(text: &str, name: &str) -> Option<usize> {
     (end > 0 && called).then_some(text.len() - behind.len())
 }
 
-fn push(facts: &mut Facts, kind: SourceIdentityKind, lines: String) {
+pub(super) fn push(facts: &mut Facts, kind: SourceIdentityKind, lines: String) {
     if !lines.is_empty() {
         let identity = SourceIdentity {
             kind,

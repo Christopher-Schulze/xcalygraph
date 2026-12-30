@@ -75,6 +75,14 @@ pub(super) fn namespace_key(file_type: Option<FileType>, name: &str) -> String {
     }
 }
 
+/// Types of Kotlin that no other type is below.
+fn is_basic(name: &str) -> bool {
+    matches!(
+        name,
+        "String" | "Int" | "Long" | "Short" | "Byte" | "Double" | "Float" | "Boolean" | "Char"
+    )
+}
+
 impl Index<'_> {
     pub(super) fn jvm_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
         for import in &facts.imports {
@@ -392,6 +400,14 @@ impl Index<'_> {
         });
         candidates.sort_unstable();
         candidates.dedup();
+        // `row.go()` on a row that nobody types is no `fun String.go()` where classes have a `go`.
+        if receiver.is_none() && self.jvm_method_named(name) {
+            candidates.retain(|&mut candidate| {
+                let symbol = &self.symbols[candidate as usize];
+                extension_receiver(&symbol.signature, name)
+                    .is_none_or(|extended| !is_basic(simple_type(extended)))
+            });
+        }
         // Another type can have a member or an extension of that name that nobody sees here.
         let mut proven = false;
         if let Some(receiver) = receiver.map(simple_type) {
@@ -426,6 +442,16 @@ impl Index<'_> {
         })
     }
 
+    /// Whether a class or interface of Kotlin or Java has a method of the name.
+    fn jvm_method_named(&self, name: &str) -> bool {
+        self.by_name.get(name).into_iter().flatten().any(|&method| {
+            let symbol = &self.symbols[method as usize];
+            symbol.kind == SymKind::Method
+                && is_jvm(self.file_type(symbol.file))
+                && extension_receiver(&symbol.signature, name).is_none()
+        })
+    }
+
     /// Whether an extension of another type can still be one of `receiver`: a class of the project
     /// has to be above it, what is above a class of a library is not known.
     fn can_extend(
@@ -437,10 +463,12 @@ impl Index<'_> {
         receiver: &str,
     ) -> bool {
         let symbol = &self.symbols[extension as usize];
-        let Some(extended) = extension_receiver(&symbol.signature, &symbol.name)
-            .and_then(|written| self.resolve_type(symbol.file, None, None, written))
+        let written = extension_receiver(&symbol.signature, &symbol.name);
+        let Some(extended) =
+            written.and_then(|written| self.resolve_type(symbol.file, None, None, written))
         else {
-            return true;
+            // Nothing stands below a `String`.
+            return written.is_none_or(|written| !is_basic(simple_type(written)));
         };
         self.resolve_type(file, Some(imports), scope, receiver)
             .is_some_and(|(types, _)| {
