@@ -6,6 +6,7 @@ use crate::extract::fast::lexer::Tok;
 use std::ops::Range;
 
 /// What a condition says of a path: that it has one of these classes, or none of them.
+#[derive(Clone)]
 pub(super) struct Check {
     path: String,
     classes: String,
@@ -27,38 +28,80 @@ pub(super) struct Subject {
     at: u32,
 }
 
+/// What two conditions say together of which one holds: `isinstance(x, Disk) or isinstance(x, Lamp)`.
+fn either(one: Vec<Check>, other: &[Check]) -> Vec<Check> {
+    one.into_iter()
+        .filter(|check| check.holds)
+        .filter_map(|check| {
+            let more = other
+                .iter()
+                .find(|more| more.holds && more.path == check.path)?;
+            let inner = |classes: &str| {
+                let text = classes.strip_prefix('<')?.strip_suffix('>')?;
+                Some(text.to_owned())
+            };
+            let classes = format!("<{}|{}>", inner(&check.classes)?, inner(&more.classes)?);
+            (classes.len() <= LONGEST).then_some(Check { classes, ..check })
+        })
+        .collect()
+}
+
 impl Reader<'_, '_> {
     /// What a condition says when it holds and when it fails.
     pub(super) fn tests(&self, condition: Range<usize>) -> (Vec<Check>, Vec<Check>) {
-        let parts = |word: &str, holds: bool| {
-            self.parts(condition.clone(), word)
+        self.tested(condition, 0)
+    }
+
+    fn tested(&self, condition: Range<usize>, depth: usize) -> (Vec<Check>, Vec<Check>) {
+        const DEEPEST: usize = 32;
+        let mut range = condition;
+        while self.word(range.start) == "("
+            && self.mates[range.start] + 1 == range.end
+            && range.len() > 2
+        {
+            range = range.start + 1..range.end - 1;
+        }
+        if depth > DEEPEST {
+            return Default::default();
+        }
+        let choices = self.parts(range.clone(), "or");
+        if choices.len() > 1 {
+            let mut fails = Vec::new();
+            let mut all: Option<Vec<Check>> = None;
+            for choice in choices {
+                let (holds, fail) = self.tested(choice, depth + 1);
+                fails.extend(fail);
+                all = Some(match all {
+                    None => holds,
+                    Some(before) => either(before, &holds),
+                });
+            }
+            return (all.unwrap_or_default(), fails);
+        }
+        let parts = self.parts(range.clone(), "and");
+        if parts.len() > 1 {
+            let holds = parts
                 .into_iter()
-                .filter_map(|part| self.test(part))
-                .map(|check| Check {
-                    holds: check.holds == holds,
-                    ..check
-                })
-                .collect()
+                .flat_map(|part| self.tested(part, depth + 1).0)
+                .collect();
+            return (holds, Vec::new());
+        }
+        if self.word(range.start) == "not" && range.len() > 1 {
+            let (holds, fails) = self.tested(range.start + 1..range.end, depth + 1);
+            return (fails, holds);
+        }
+        let Some(check) = self.test(range) else {
+            return Default::default();
         };
-        (parts("and", true), parts("or", false))
+        let fails = Check {
+            holds: !check.holds,
+            ..check.clone()
+        };
+        (vec![check], vec![fails])
     }
 
     fn test(&self, range: Range<usize>) -> Option<Check> {
-        let mut range = range;
         let mut holds = true;
-        loop {
-            if self.word(range.start) == "not" {
-                holds = !holds;
-                range.start += 1;
-            } else if self.word(range.start) == "("
-                && self.mates[range.start] + 1 == range.end
-                && range.len() > 2
-            {
-                range = range.start + 1..range.end - 1;
-            } else {
-                break;
-            }
-        }
         let kind = self.word(range.start);
         let open = range.start + 1;
         if self.own_check || self.word(open) != "(" {

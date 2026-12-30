@@ -69,12 +69,12 @@ SILPHSCOPE_GUARD_SLOW_RUNS=2 SILPHSCOPE_INSTRUCTION_BASELINE="${work}/variable-b
 [[ $(cat "${SILPHSCOPE_GUARD_RUNS}") == 3 ]]
 
 printf '0\n' > "${SILPHSCOPE_GUARD_RUNS}"
-if SILPHSCOPE_GUARD_SLOW_RUNS=3 SILPHSCOPE_INSTRUCTION_BASELINE="${work}/variable-baseline.tsv" \
+if SILPHSCOPE_GUARD_SLOW_RUNS=6 SILPHSCOPE_INSTRUCTION_BASELINE="${work}/variable-baseline.tsv" \
   bash "${GUARD}" "${work}/variable-binary" 2> "${work}/stderr"; then
   echo "repeatable regression passed the guard" >&2
   exit 1
 fi
-[[ $(cat "${SILPHSCOPE_GUARD_RUNS}") == 3 ]]
+[[ $(cat "${SILPHSCOPE_GUARD_RUNS}") == 6 ]]
 grep -q 'more instructions than the baseline on root-one' "${work}/stderr"
 
 # Regressions on both the first and last configured roots fail with that root's name.

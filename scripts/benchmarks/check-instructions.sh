@@ -90,8 +90,9 @@ while IFS=$'\t' read -r root blessed; do
   fi
   best=0
   counts=()
-  # A normal result needs one run. An over-limit result needs two more fresh builds to confirm it.
-  for _attempt in 1 2 3; do
+  # A normal result needs one run. A busy machine adds up to 10 %, so an over-limit
+  # result needs five more fresh builds to confirm it.
+  for _attempt in 1 2 3 4 5 6; do
     count="$(measure "${root}")"
     counts+=("${count}")
     if (( best == 0 || count < best )); then best="${count}"; fi

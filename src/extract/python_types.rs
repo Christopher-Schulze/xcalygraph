@@ -53,9 +53,11 @@ const UNKNOWN: &str = "?";
 const MAX_NESTING: usize = 100;
 
 /// Functions whose result follows from their arguments; only their arguments are kept.
-const TRANSPARENT: [&str; 26] = [
+const TRANSPARENT: [&str; 30] = [
+    "__new__",
     "aiter",
     "anext",
+    "cache",
     "cast",
     "chain",
     "copy",
@@ -68,6 +70,7 @@ const TRANSPARENT: [&str; 26] = [
     "getattr",
     "iter",
     "list",
+    "lru_cache",
     "map",
     "max",
     "min",
@@ -79,6 +82,7 @@ const TRANSPARENT: [&str; 26] = [
     "sorted",
     "tuple",
     "type",
+    "wraps",
     "zip",
 ];
 
@@ -192,6 +196,8 @@ struct Reader<'s, 'f> {
     checked: Vec<(Range<usize>, Range<u32>)>,
     fills: fills::Fills,
     handed: Handed,
+    /// The names of `__all__`, each behind a comma; none once the source computes them.
+    exports: Option<Option<String>>,
 }
 
 /// Adds the values of a Python file to its facts.
@@ -447,6 +453,7 @@ impl<'s, 'f> Reader<'s, 'f> {
             checked: Vec::new(),
             fills: fills::Fills::default(),
             handed: Handed::default(),
+            exports: None,
         })
     }
 
@@ -1064,7 +1071,12 @@ impl<'s, 'f> Reader<'s, 'f> {
                 if keys.is_empty() {
                     format!("{{{}}}", alternatives(values))
                 } else {
-                    format!("{{{}:{}}}", alternatives(keys), alternatives(values))
+                    // The names of constants say nothing and can be long.
+                    let mut keys = alternatives(keys);
+                    if keys.contains('.') && !keys.contains(['(', '<']) {
+                        keys = UNKNOWN.to_owned();
+                    }
+                    format!("{{{keys}:{}}}", alternatives(values))
                 }
             }
         }
@@ -1430,7 +1442,9 @@ impl<'s, 'f> Reader<'s, 'f> {
             };
             let end = self.start(last.end).min(block.end);
             let word = self.word(tokens.start + usize::from(self.word(tokens.start) == "async"));
-            let leaves = self.leaves(tokens.clone(), body.clone());
+            // What a loop leaves by `break` or `return` in its last line, it keeps on other ways.
+            let leaves =
+                !matches!(word, "for" | "while") && self.leaves(tokens.clone(), body.clone());
             let mut inner = Block {
                 class: block.class,
                 end,
@@ -1771,6 +1785,9 @@ impl<'s, 'f> Reader<'s, 'f> {
             Statement::Variable(name, &value, false).write(&mut self.statements);
             return;
         }
+        if block.scope.is_none() && self.word(first) == "__all__" {
+            self.exported(range.clone());
+        }
         self.filled_by_call(range.clone(), block);
         let added = self.outer(range.clone()).find(|&at| {
             at > first
@@ -1797,6 +1814,21 @@ impl<'s, 'f> Reader<'s, 'f> {
             let Some(path) = self.path(first..colon).filter(|_| colon < end) else {
                 return;
             };
+            if self.word(end - 1) == "TypeAlias"
+                && block.scope.is_none()
+                && let Some(&equal) = equals.first()
+                && let Some(written) = self.annotated(equal + 1..range.end)
+            {
+                // `Rows: TypeAlias = "list[Row]"`
+                // Names without quotes are read as values already.
+                let quoted = (equal + 1..range.end).filter(|&at| self.tokens[at].kind == Tok::Str);
+                let quoted = quoted.map(|at| at..at + 1);
+                self.annotations.borrow_mut().extend(quoted);
+                self.globals.insert(self.word(first));
+                let value = format!("<type[{written}]>");
+                Statement::Variable(&path, &value, false).write(&mut self.statements);
+                return;
+            }
             let declared = self.annotation(colon + 1..end);
             let at = self.start(first);
             self.assign(block, path.clone(), first, (at, at), (declared, true));
@@ -1820,12 +1852,80 @@ impl<'s, 'f> Reader<'s, 'f> {
         let mut from = first;
         for equal in equals {
             if self.word(equal - 1) == "]" && from < equal - 1 {
+                self.item_assigned(from..equal, &value, (at, after), block);
                 self.filled_by_value(from..equal, source.clone(), block);
             }
             for (path, name, value) in self.unpacked(from..equal, &value, Some(source.clone())) {
                 self.assign(block, path, name, (at, after), (value, false));
             }
             from = equal + 1;
+        }
+    }
+
+    /// Notes what `__all__ = ["a", "b"]`, `__all__ += [..]`, `.append("a")` and `.extend([..])` name.
+    fn exported(&mut self, range: Range<usize>) {
+        let at = range.start + 1;
+        let (from, fresh) = match (self.word(at), self.word(at + 1)) {
+            ("=", _) => (at + 1, true),
+            (":", _) => match self.outer(range.clone()).find(|&at| self.assigns(at)) {
+                Some(equal) => (equal + 1, true),
+                None => return,
+            },
+            ("+", "=") => (at + 2, false),
+            (".", "append" | "extend") if self.word(at + 2) == "(" => (at + 2, false),
+            _ => {
+                self.exports = Some(None);
+                return;
+            }
+        };
+        let mut items = from..range.end;
+        while matches!(self.word(items.start), "(" | "[")
+            && self.mates[items.start] + 1 == items.end
+        {
+            items = items.start + 1..items.end - 1;
+        }
+        let known = if fresh {
+            Some(String::new())
+        } else {
+            self.exports.take().flatten()
+        };
+        self.exports = Some(known.and_then(|mut names| {
+            for part in self.parts(items, ",") {
+                let word = self.word(part.start);
+                let name = word.trim_matches(['"', '\'']);
+                if part.len() != 1
+                    || self.tokens[part.start].kind != Tok::Str
+                    || word.len() != name.len() + 2
+                    || name.contains([',', '\t', '\n'])
+                {
+                    return None;
+                }
+                names.push(',');
+                names.push_str(name);
+            }
+            Some(names)
+        }));
+    }
+
+    /// `row["disk"] = Disk()` holds until the next assignment, like `row.disk = Disk()`.
+    fn item_assigned(
+        &mut self,
+        target: Range<usize>,
+        value: &str,
+        places: (u32, u32),
+        block: &Block,
+    ) {
+        let close = target.end - 1;
+        let open = self.mates[close];
+        if block.scope.is_none() || block.class.is_some() || open <= target.start {
+            return;
+        }
+        let Some(key) = self.key(open + 1..close) else {
+            return;
+        };
+        if let Some(path) = self.path(target.start..open) {
+            let (path, value) = (format!("{path}[{key}]"), value.to_owned());
+            self.write(block, path, places.0, places.1, Origin::Assigned, value);
         }
     }
 
@@ -2079,6 +2179,15 @@ impl<'s, 'f> Reader<'s, 'f> {
         }
         let arrow = (close + 1..colon).find(|&at| self.word(at) == ">");
         let declared = arrow.map(|arrow| self.annotation(arrow + 1..colon));
+        if block.class.is_none()
+            && let Some(around) = block.scope
+            && self.has_twin(around, symbol)
+        {
+            // Each branch defines its own function of this name.
+            let (path, value) = (self.word(name).to_owned(), format!("#{symbol}"));
+            let at = self.start(name);
+            self.write(block, path, at, inner.end, Origin::Assigned, value);
+        }
         let before = self.written.len();
         self.suite(colon, header, body, &inner);
         // `self = other()` and `self.__class__ = Other` contradict what the header says.
@@ -2145,6 +2254,22 @@ impl<'s, 'f> Reader<'s, 'f> {
     }
 
     // ------------------------------------------------------------------ imports
+
+    /// Whether the function `around` defines another function of the name of `symbol`.
+    fn has_twin(&self, around: u32, symbol: u32) -> bool {
+        const SEARCHED: usize = 256;
+        let end = self.symbols[around as usize].end_line;
+        let own = &self.symbols[symbol as usize];
+        self.symbols
+            .iter()
+            .enumerate()
+            .skip(around as usize + 1)
+            .take(SEARCHED)
+            .take_while(|(_, other)| other.line <= end)
+            .any(|(index, other)| {
+                index != symbol as usize && other.name == own.name && other.parent == own.parent
+            })
+    }
 
     /// Whether `@pytest.mark.parametrize("disk, size", ...)` gives the parameter its values.
     fn parametrized(&self, decorators: &[Range<usize>], name: &str) -> bool {
@@ -2439,6 +2564,9 @@ impl<'s, 'f> Reader<'s, 'f> {
         let filled = self.fill(locals);
         let mut statements = std::mem::take(&mut self.statements);
         statements.push_str(&filled);
+        if let Some(Some(names)) = &self.exports {
+            Statement::Exports(names).write(&mut statements);
+        }
         for function in &self.functions {
             let Some((shape, returned)) = function.returned.split_first() else {
                 continue;

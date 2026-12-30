@@ -131,15 +131,24 @@ struct Check {
 struct OpenChecks {
     depth: usize,
     checks: Vec<(usize, usize)>,
+    /// How many checks there may be before those that ended are looked for again.
+    most: usize,
     /// The blocks around each loop and its first byte.
     loops: Vec<(usize, u32)>,
 }
 
 impl OpenChecks {
     fn add(&mut self, check: Option<Check>, scopes: &Scopes<'_>, found: &mut Vec<Binding>) {
+        const FEWEST: usize = 16;
         let Some(check) = check else {
             return;
         };
+        if self.checks.len() >= self.most.max(FEWEST) {
+            let ended = |range: &Range<u32>| range.end <= check.place;
+            self.checks
+                .retain(|&(index, _)| !found[index].visibility.as_ref().is_none_or(ended));
+            self.most = self.checks.len() * 2;
+        }
         for range in check.holds {
             self.checks.push((found.len(), self.depth));
             found.push(Binding {
@@ -1413,8 +1422,10 @@ impl Words<'_> {
         }
         // Whether the function or one around it binds the name in front of `byte`.
         let known = |owner: Option<usize>, name: Name, byte: u32| -> bool {
+            // No one writes so many functions inside of each other.
+            const DEEPEST: usize = 100;
             let mut key = (owner, name);
-            loop {
+            for _ in 0..DEEPEST {
                 if bound.get(&key).is_some_and(|&first| first < byte) {
                     return true;
                 }
@@ -1423,6 +1434,7 @@ impl Words<'_> {
                 };
                 key.0 = functions[index].around;
             }
+            false
         };
         for mut binding in renewed {
             let owner = owner_of(binding.value_byte);

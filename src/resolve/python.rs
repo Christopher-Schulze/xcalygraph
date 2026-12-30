@@ -20,7 +20,7 @@ pub(super) struct PythonImport {
     direct: bool,
     type_only: bool,
     redefined: bool,
-    target: Option<Target>,
+    pub(super) target: Option<Target>,
 }
 
 /// Module and name that an import takes a name from.
@@ -722,6 +722,143 @@ impl Index<'_> {
     /// (`__init__.py` and facade re-exports such as `from .install import claude_install`),
     /// followed through at most a few modules.
     pub(super) fn python_exported(&self, module: u32, name: &str, depth: usize) -> Ids {
+        let (found, certain) = self.python_offers(module, name, depth);
+        if certain { found } else { Ids::new() }
+    }
+
+    /// Every definition that `name` of a module can mean: one per branch of an `if`, or the own one
+    /// beside an import that can fail. None where these are too many to name.
+    pub(super) fn python_possible(&self, module: u32, name: &str) -> Ids {
+        const MOST_CHOICES: usize = 6;
+        let (mut found, certain) = self.python_offers(module, name, 0);
+        if !certain && self.python_reassigns(module, name) {
+            return Ids::new();
+        }
+        let declared = |id: &u32| self.symbols[*id as usize].flags & facts::FLAG_DECLARATION != 0;
+        // The signatures of `@overload` stand for the function behind them.
+        if !found.iter().all(declared) {
+            found.retain(|id| !declared(id));
+        }
+        if found.len() > MOST_CHOICES {
+            found.clear();
+        }
+        found
+    }
+
+    /// Whether `from module import *` brings `name`: what `__all__` lists, else what is public.
+    pub(super) fn python_star_offers(&self, module: u32, name: &str) -> bool {
+        let mut listed = false;
+        for &file in self.modules.files_of(module) {
+            if let Some(names) = self.python_all(file) {
+                if names.contains(name) {
+                    return true;
+                }
+                listed = true;
+            }
+        }
+        !listed && !name.starts_with('_')
+    }
+
+    /// What a call reaches whose name has several definitions, each of them inferred.
+    pub(super) fn python_choices(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &facts::Ref,
+        outcome: &Outcome,
+    ) -> Option<Outcome> {
+        if matches!(outcome, Outcome::Targets(_, Confidence::Exact)) {
+            return None;
+        }
+        if self.python_binds(file, reference) {
+            return None;
+        }
+        let name = reference.name.as_str();
+        // An import of the function around the call; those of the file count as the module's own.
+        let surface = self.surface(file)?;
+        let mut owner = reference.scope;
+        let candidates = imports
+            .python_names
+            .as_ref()
+            .and_then(|names| names.get(name));
+        let within = candidates.is_some_and(|candidates| {
+            while owner.is_some() {
+                if candidates.iter().any(|import| import.owner == owner) {
+                    return true;
+                }
+                owner = owner
+                    .and_then(|index| surface.symbols.get(index as usize))
+                    .and_then(|symbol| symbol.parent);
+            }
+            false
+        });
+        let imported = within
+            .then(|| self.python_imported(file, imports, reference.scope, name))
+            .flatten();
+        let (module, name) = match &imported {
+            Some((_, Some((module, name)))) => (*module, name.as_str()),
+            Some((_, None)) => return None,
+            None => (self.module_of(file), name),
+        };
+        if self.python_reassigns(module, name) {
+            return None;
+        }
+        let mut found = self.python_possible(module, name);
+        found.retain(|id| {
+            let kind = self.symbols[*id as usize].kind;
+            kind.is_callable() || kind.is_type()
+        });
+        if let Outcome::Targets(targets, _) = outcome
+            && !targets.iter().all(|(id, _)| found.contains(id))
+        {
+            return None;
+        }
+        let targets: super::Targets = found
+            .into_iter()
+            .map(|id| (id, Confidence::Inferred))
+            .collect();
+        (!targets.is_empty()).then_some(Outcome::Targets(targets, Confidence::Inferred))
+    }
+
+    /// Whether nothing in the file binds the name of a call: then no definition elsewhere is meant,
+    /// however unique its name is.
+    pub(super) fn python_unbound(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &facts::Ref,
+    ) -> bool {
+        let name = reference.name.as_str();
+        let imported = imports
+            .python_names
+            .as_ref()
+            .is_some_and(|names| names.contains_key(name));
+        let Some(surface) = self.surface(file).filter(|_| !imported) else {
+            return false;
+        };
+        let sources = &self.python_import_sources[file as usize];
+        // What another package brings by `import *` is unknown.
+        let open = surface.coverage != facts::Coverage::Complete
+            || surface.imports.iter().enumerate().any(|(index, import)| {
+                import.names.iter().any(|name| name == "*")
+                    && sources
+                        .get(index)
+                        .copied()
+                        .flatten()
+                        .is_none_or(|source| self.python_star_offers(source, name))
+            });
+        let module = self.module_of(file);
+        !open
+            && !self.python_binds(file, reference)
+            && !self.python_assigns(module, name)
+            && !self.by_name.get(name).is_some_and(|symbols| {
+                symbols
+                    .iter()
+                    .any(|&id| self.symbols[id as usize].file == file)
+            })
+    }
+
+    fn python_offers(&self, module: u32, name: &str, depth: usize) -> (Ids, bool) {
         let cache = || {
             self.python_exports
                 .lock()
@@ -733,7 +870,7 @@ impl Index<'_> {
         {
             return found.clone();
         }
-        let found = self.compute_python_exported(module, name, depth);
+        let found = self.compute_python_offers(module, name, depth);
         cache()
             .entry((module, depth))
             .or_default()
@@ -741,7 +878,8 @@ impl Index<'_> {
         found
     }
 
-    fn compute_python_exported(&self, module: u32, name: &str, depth: usize) -> Ids {
+    /// The definitions and whether exactly one of them is certain.
+    fn compute_python_offers(&self, module: u32, name: &str, depth: usize) -> (Ids, bool) {
         let mut own: Ids = self
             .module_symbol(module, name, None)
             .into_iter()
@@ -783,10 +921,16 @@ impl Index<'_> {
             }
         }
         if depth >= MAX_REEXPORT_DEPTH {
-            return own;
+            return (own, true);
         }
         let mut exported = own.clone();
         let mut uncertain = false;
+        let star_offers = |file: usize, import: usize| {
+            let source = self.python_import_sources[file].get(import).copied();
+            source
+                .flatten()
+                .is_some_and(|source| source != module && self.python_star_offers(source, name))
+        };
         for &file in self.modules.files_of(module) {
             let file = file as usize;
             let Some(surface) = self.input.surfaces[file].as_ref() else {
@@ -800,7 +944,7 @@ impl Index<'_> {
                 // `from .models import *` offers the public names of that module.
                 let star = import.names.iter().any(|imported| imported == "*");
                 let original =
-                    if star && !name.starts_with('_') {
+                    if star && star_offers(file, index) {
                         name
                     } else if let Some(original) = import.names.iter().find(|imported| {
                         import.alias.as_deref().unwrap_or(imported.as_str()) == name
@@ -879,7 +1023,7 @@ impl Index<'_> {
                     uncertain = true;
                     continue;
                 }
-                let found = self.python_exported(source, original, depth + 1);
+                let (found, certain) = self.python_offers(source, original, depth + 1);
                 if found.is_empty() {
                     if star {
                         continue;
@@ -891,16 +1035,14 @@ impl Index<'_> {
                     exported.clear();
                     uncertain = false;
                 }
+                uncertain |= !certain;
                 exported.extend(found);
             }
         }
         exported.sort_unstable();
         exported.dedup();
-        if !uncertain && exported.len() == 1 {
-            exported
-        } else {
-            Ids::new()
-        }
+        let certain = !uncertain && exported.len() == 1;
+        (exported, certain)
     }
 
     pub(super) fn python_module(&self, dotted: &str) -> Option<u32> {
@@ -1009,6 +1151,162 @@ fn located(
     }
     Some(path)
 }
+
+/// Whether a name of no file and no import is one that Python itself defines.
+pub(super) fn is_builtin(name: &str) -> bool {
+    BUILTINS.binary_search(&name).is_ok()
+}
+
+pub(super) fn is_standard_module(name: &str) -> bool {
+    STANDARD_MODULES.binary_search(&name).is_ok()
+}
+
+/// Functions and classes that every module sees.
+const BUILTINS: [&str; 143] = [
+    "ArithmeticError",
+    "AssertionError",
+    "AttributeError",
+    "BaseException",
+    "BaseExceptionGroup",
+    "BlockingIOError",
+    "BrokenPipeError",
+    "BufferError",
+    "BytesWarning",
+    "ChildProcessError",
+    "ConnectionAbortedError",
+    "ConnectionError",
+    "ConnectionRefusedError",
+    "ConnectionResetError",
+    "DeprecationWarning",
+    "EOFError",
+    "EncodingWarning",
+    "EnvironmentError",
+    "Exception",
+    "ExceptionGroup",
+    "FileExistsError",
+    "FileNotFoundError",
+    "FloatingPointError",
+    "FutureWarning",
+    "GeneratorExit",
+    "IOError",
+    "ImportCycleError",
+    "ImportError",
+    "ImportWarning",
+    "IndentationError",
+    "IndexError",
+    "InterruptedError",
+    "IsADirectoryError",
+    "KeyError",
+    "KeyboardInterrupt",
+    "LookupError",
+    "MemoryError",
+    "ModuleNotFoundError",
+    "NameError",
+    "NotADirectoryError",
+    "NotImplementedError",
+    "OSError",
+    "OverflowError",
+    "PendingDeprecationWarning",
+    "PermissionError",
+    "ProcessLookupError",
+    "PythonFinalizationError",
+    "RecursionError",
+    "ReferenceError",
+    "ResourceWarning",
+    "RuntimeError",
+    "RuntimeWarning",
+    "StopAsyncIteration",
+    "StopIteration",
+    "SyntaxError",
+    "SyntaxWarning",
+    "SystemError",
+    "SystemExit",
+    "TabError",
+    "TimeoutError",
+    "TypeError",
+    "UnboundLocalError",
+    "UnicodeDecodeError",
+    "UnicodeEncodeError",
+    "UnicodeError",
+    "UnicodeTranslateError",
+    "UnicodeWarning",
+    "UserWarning",
+    "ValueError",
+    "Warning",
+    "ZeroDivisionError",
+    "abs",
+    "aiter",
+    "all",
+    "anext",
+    "any",
+    "ascii",
+    "bin",
+    "bool",
+    "breakpoint",
+    "bytearray",
+    "bytes",
+    "callable",
+    "chr",
+    "classmethod",
+    "compile",
+    "complex",
+    "delattr",
+    "dict",
+    "dir",
+    "divmod",
+    "enumerate",
+    "eval",
+    "exec",
+    "filter",
+    "float",
+    "format",
+    "frozendict",
+    "frozenset",
+    "getattr",
+    "globals",
+    "hasattr",
+    "hash",
+    "help",
+    "hex",
+    "id",
+    "input",
+    "int",
+    "isinstance",
+    "issubclass",
+    "iter",
+    "len",
+    "list",
+    "locals",
+    "map",
+    "max",
+    "memoryview",
+    "min",
+    "next",
+    "object",
+    "oct",
+    "open",
+    "ord",
+    "pow",
+    "print",
+    "property",
+    "range",
+    "repr",
+    "reversed",
+    "round",
+    "sentinel",
+    "set",
+    "setattr",
+    "slice",
+    "sorted",
+    "staticmethod",
+    "str",
+    "sum",
+    "super",
+    "tuple",
+    "type",
+    "vars",
+    "zip",
+];
 
 /// Modules of the standard library: a file with such a name shadows none of them for the files
 /// next to it when they are imported as a package.
@@ -1212,7 +1510,7 @@ const STANDARD_MODULES: [&str; 196] = [
 ];
 
 /// `__init__.py` and its stub `__init__.pyi` stand for the directory they are in.
-fn is_package(path: &str) -> bool {
+pub(super) fn is_package(path: &str) -> bool {
     path.ends_with("__init__.py") || path.ends_with("__init__.pyi")
 }
 

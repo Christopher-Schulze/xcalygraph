@@ -35,6 +35,8 @@ pub(super) struct PythonFile<'a> {
     fields: HashMap<(u32, &'a str), Held<'a>>,
     variables: HashMap<&'a str, Held<'a>>,
     locals: Locals<'a>,
+    /// The names of `__all__` where the source lists them.
+    all: Option<HashSet<&'a str>>,
     /// The names of the declared fields of a class in the order of the source.
     order: HashMap<u32, Vec<&'a str>>,
 }
@@ -110,6 +112,9 @@ impl<'a> PythonFile<'a> {
                 Statement::Variable(name, value, declared) => {
                     file.variables.entry(name).or_default().add(value, declared)
                 }
+                Statement::Exports(names) => {
+                    file.all = Some(names.split(',').filter(|name| !name.is_empty()).collect());
+                }
             }
         }
         file.locals = Locals::read(text(SourceIdentityKind::PythonLocals));
@@ -150,6 +155,8 @@ pub(super) enum Atom {
     None,
     /// Outside of the root.
     External,
+    /// Of Python and its library: never a class of the root.
+    Library,
     Unknown,
 }
 
@@ -178,6 +185,8 @@ pub(super) enum Known {
     Flatten,
     /// `groupby(rows, key)`.
     Group,
+    /// `cache(load)`, `lru_cache()(load)`: the function itself.
+    Memo,
     /// `closing(row)`.
     Manager,
     /// `pool.submit(load, path)`, `to_thread(load, path)`.
@@ -202,6 +211,10 @@ fn add(all: &mut Type, more: Type) {
             all.push(atom);
         }
     }
+}
+
+fn is_outside(atom: &Atom) -> bool {
+    matches!(atom, Atom::External | Atom::Library)
 }
 
 /// Whether evaluation knows every alternative.
@@ -247,7 +260,7 @@ fn known_function(name: &str) -> Option<Known> {
         "max" | "min" => Known::Largest,
         "iter" | "aiter" | "reversed" | "chain" | "sorted" => Known::Iterate,
         "enumerate" => Known::Enumerate,
-        "zip" => Known::Zip,
+        "zip" | "zip_longest" => Known::Zip,
         "filter" => Known::Filter,
         "map" => Known::Map,
         "cast" => Known::Cast,
@@ -255,6 +268,9 @@ fn known_function(name: &str) -> Option<Known> {
         | "shield" | "wait_for" => Known::Same,
         "reduce" => Known::Second,
         "from_iterable" => Known::Flatten,
+        "lru_cache" | "cache" | "wraps" => Known::Memo,
+        // `object.__new__(Row)`
+        "__new__" => Known::Cast,
         "groupby" => Known::Group,
         "closing" | "aclosing" => Known::Manager,
         "submit" | "to_thread" => Known::Started,
@@ -392,6 +408,41 @@ struct Evaluator<'i, 'a> {
 impl<'a> Index<'a> {
     pub(super) fn python_files(count: usize) -> Vec<OnceLock<PythonFile<'a>>> {
         std::iter::repeat_with(OnceLock::new).take(count).collect()
+    }
+
+    /// Whether a function around `reference` binds its name.
+    pub(super) fn python_binds(&self, file: u32, reference: &Ref) -> bool {
+        let locals = &self.python_file(file).locals;
+        let base = self.base[file as usize];
+        let mut scope = reference.scope;
+        while let Some(index) = scope {
+            if locals.binds(scope, &reference.name) {
+                return true;
+            }
+            let parent = self.symbols[(base + index) as usize].parent;
+            scope = (parent != NONE).then(|| parent - base);
+        }
+        false
+    }
+
+    pub(super) fn python_assigns(&self, module: u32, name: &str) -> bool {
+        let files = self.modules.files_of(module);
+        files
+            .iter()
+            .any(|&file| self.python_file(file).variables.contains_key(name))
+    }
+
+    /// Whether the module assigns `name` something other than `None`: `load = other` puts that in
+    /// the place of every definition.
+    pub(super) fn python_reassigns(&self, module: u32, name: &str) -> bool {
+        self.modules.files_of(module).iter().any(|&file| {
+            let held = self.python_file(file).variables.get(name);
+            held.is_some_and(|held| held.values.iter().any(|value| *value != "None"))
+        })
+    }
+
+    pub(super) fn python_all(&self, file: u32) -> Option<&HashSet<&'a str>> {
+        self.python_file(file).all.as_ref()
     }
 
     fn python_file(&self, file: u32) -> &PythonFile<'a> {
@@ -536,7 +587,7 @@ impl<'a> Index<'a> {
                 evaluator.steps.set(LINK_STEPS);
                 let mut value = evaluator.value(value, &place);
                 value.retain(|atom| match atom {
-                    Atom::Unknown | Atom::External | Atom::None => false,
+                    Atom::Unknown | Atom::External | Atom::Library | Atom::None => false,
                     // The program does not know what only its tests declare.
                     Atom::Instance(class, _) | Atom::Class(class, _) => {
                         role(function) == Role::Test || role(*class) != Role::Test
@@ -640,6 +691,17 @@ impl<'a> Index<'a> {
 
     /// The member that `receiver.name` means, or the function a local name holds.
     pub(super) fn python_typed(&self, file: u32, reference: &Ref) -> Option<Outcome> {
+        self.python_typed_or_library(file, reference)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// The same, and whether the receiver is an object of Python's own library, so that no name
+    /// of the root can be meant.
+    pub(super) fn python_typed_or_library(
+        &self,
+        file: u32,
+        reference: &Ref,
+    ) -> Option<(Outcome, bool)> {
         let evaluator = Evaluator {
             index: self,
             steps: std::cell::Cell::new(MAX_STEPS),
@@ -660,7 +722,9 @@ impl<'a> Index<'a> {
                 return None;
             }
             // `make = Disk; make()`
-            evaluator.local(name, &place)?;
+            if !self.python_binds(file, reference) {
+                return None;
+            }
             let value = evaluator.name(name, &place);
             let targets: Targets = value
                 .iter()
@@ -670,7 +734,7 @@ impl<'a> Index<'a> {
                 })
                 .collect();
             return (!targets.is_empty())
-                .then_some(Outcome::Targets(targets, Confidence::Inferred));
+                .then_some((Outcome::Targets(targets, Confidence::Inferred), false));
         };
         let written;
         let expression = if let Some(steps) = qualifier.strip_prefix(facts::CHAIN_QUALIFIER_PREFIX)
@@ -699,18 +763,23 @@ impl<'a> Index<'a> {
         targets.sort_unstable();
         targets.dedup_by_key(|(id, _)| *id);
         if !targets.is_empty() {
-            return Some(Outcome::Targets(targets, Confidence::Inferred));
+            return Some((Outcome::Targets(targets, Confidence::Inferred), false));
         }
         let outside = is_known(&receiver)
             && receiver.iter().all(|atom| {
                 matches!(
                     atom,
-                    Atom::External | Atom::Standard(..) | Atom::StandardClass(..) | Atom::None
+                    Atom::External
+                        | Atom::Library
+                        | Atom::Standard(..)
+                        | Atom::StandardClass(..)
+                        | Atom::None
                 )
             });
         // The calls that are known say what a parameter can be, never what it cannot be.
         let whole = evaluator.asked.borrow().is_empty();
-        (outside && whole).then_some(Outcome::External)
+        let library = !receiver.contains(&Atom::External) && receiver != [Atom::None];
+        (outside && whole).then_some((Outcome::External, library))
     }
 }
 
@@ -749,7 +818,7 @@ impl<'a> Evaluator<'_, 'a> {
             },
             Atom::Module(module) => {
                 return index
-                    .python_exported(*module, name, 0)
+                    .python_possible(*module, name)
                     .into_iter()
                     .filter(|&id| {
                         let kind = self.symbol(id).kind;
@@ -893,6 +962,14 @@ impl<'a> Evaluator<'_, 'a> {
                 let instance = cursor.word() == "self";
                 self.receiver(place, instance)
             }
+            b'#' => {
+                cursor.at += 1;
+                let base = self.index.base[place.file as usize];
+                match cursor.word().parse::<u32>() {
+                    Ok(function) => self.symbol_value(base + function, place),
+                    Err(_) => unknown(),
+                }
+            }
             b'$' => {
                 cursor.at += 1;
                 self.handed(cursor.word(), place)
@@ -1010,9 +1087,22 @@ impl<'a> Evaluator<'_, 'a> {
                 }
                 b'[' => {
                     cursor.at += 1;
-                    plain = false;
                     let index = cursor.bracket(b'[', b']');
-                    value = self.element(&value, index, place);
+                    let path = &cursor.text[start..cursor.at];
+                    // `row["disk"] = Disk()`
+                    let seen = (plain && index.starts_with('"'))
+                        .then(|| self.seen_path(path, place))
+                        .flatten();
+                    plain = false;
+                    value = match seen {
+                        Some((held, false)) if is_known(&held) => held,
+                        Some((mut held, _)) => {
+                            held.retain(|atom| *atom != Atom::Unknown);
+                            add(&mut held, self.element(&value, index, place));
+                            held
+                        }
+                        None => self.element(&value, index, place),
+                    };
                 }
                 b'!' => {
                     cursor.at += 1;
@@ -1024,7 +1114,7 @@ impl<'a> Evaluator<'_, 'a> {
                         // The check says what the value is, however far that one was followed.
                         let left = self.steps.get();
                         self.steps.set(left.max(CHECK_STEPS));
-                        let classes = self.annotation(text, place);
+                        let classes = self.classes_named(text, place);
                         // The reserve gives nothing to what comes behind it.
                         self.steps.set(self.steps.get().min(left));
                         value = if sign == b'+' {
@@ -1070,6 +1160,32 @@ impl<'a> Evaluator<'_, 'a> {
                 }
                 _ => return value,
             }
+        }
+    }
+
+    /// The classes of a check: `Disk`, or `KINDS` for `KINDS = (Disk, Lamp)`.
+    fn classes_named(&self, text: &str, place: &Place) -> Type {
+        let named = if is_identifier(text) {
+            self.name(text, place)
+        } else {
+            Type::new()
+        };
+        let parts = match named.as_slice() {
+            [Atom::Standard(Standard::Tuple, parts)] => parts.concat(),
+            [Atom::Standard(Standard::Tuples | Standard::Items, item)] => item.concat(),
+            _ => Type::new(),
+        };
+        let made: Option<Type> = parts
+            .into_iter()
+            .map(|atom| match atom {
+                Atom::Class(class, known) => Some(Atom::Instance(class, known)),
+                Atom::StandardClass(kind, known) => Some(Atom::Standard(kind, known)),
+                _ => None,
+            })
+            .collect();
+        match made {
+            Some(made) if !made.is_empty() => made,
+            _ => self.annotation(text, place),
         }
     }
 
@@ -1161,7 +1277,11 @@ impl<'a> Evaluator<'_, 'a> {
     fn local(&self, name: &str, place: &Place) -> Option<(Seen<'a>, Option<u32>)> {
         let byte = place.byte?;
         let locals = &self.index.python_file(place.file).locals;
-        if let Some(seen) = locals.at(place.scope, name, byte) {
+        // `def make(kind=kind)`: what the name is outside.
+        let outer = |seen: &Seen| matches!(seen.values.as_slice(), [(_, value)] if *value == name);
+        if let Some(seen) = locals.at(place.scope, name, byte)
+            && !outer(&seen)
+        {
             return Some((seen, place.scope));
         }
         let base = self.index.base[place.file as usize];
@@ -1175,7 +1295,9 @@ impl<'a> Evaluator<'_, 'a> {
             if inner {
                 continue;
             }
-            if let Some(seen) = locals.captured(scope, name) {
+            if let Some(seen) = locals.captured(scope, name)
+                && !outer(&seen)
+            {
                 return Some((seen, scope));
             }
         }
@@ -1187,7 +1309,17 @@ impl<'a> Evaluator<'_, 'a> {
         let byte = place.byte?;
         let locals = &self.index.python_file(place.file).locals;
         let seen = locals.at(place.scope, path, byte)?;
-        let open = seen.open;
+        let mut open = seen.open;
+        // `row.disk = Disk(); row = other()`: the disk is gone.
+        let root = path.split(['.', '[']).next().unwrap_or(path);
+        if let Some(&(from, _)) = seen.values.first()
+            && let Some(certain) = locals.renewed(place.scope, root, from, byte)
+        {
+            if certain {
+                return None;
+            }
+            open = true;
+        }
         Some((self.seen(&seen, place.scope, place), open))
     }
 
@@ -1206,10 +1338,11 @@ impl<'a> Evaluator<'_, 'a> {
         for &(at, value) in &seen.values {
             add(&mut all, read(at, value));
         }
-        match seen.declared {
-            Some((at, value)) if !is_known(&all) || all.contains(&Atom::External) => {
-                read(at, value)
-            }
+        // `row: Row | Page` says more than the check that already took one of them away.
+        let checked = seen.narrowed
+            && (is_known(&all) || seen.values.iter().any(|(_, value)| value.contains("!-")));
+        match seen.declared.filter(|_| !checked) {
+            Some((at, value)) if !is_known(&all) || all.iter().any(is_outside) => read(at, value),
             _ if all.is_empty() => unknown(),
             _ => all,
         }
@@ -1274,7 +1407,7 @@ impl<'a> Evaluator<'_, 'a> {
                     }
                     return all;
                 }
-                Some(Target::External(_)) => return self.outside(name),
+                Some(Target::External(top)) => return self.imported(&top, name),
                 // A variable of the module is no symbol.
                 None => {
                     let found =
@@ -1287,20 +1420,68 @@ impl<'a> Evaluator<'_, 'a> {
         if let Some(found) = self.own_value(module, place.file, name, place) {
             return found;
         }
-        for &module in &imports.globs {
-            if let Some(found) = self.module_value(module, name, place) {
+        for &module in imports.globs.iter().rev() {
+            if index.python_star_offers(module, name)
+                && let Some(found) = self.module_value(module, name, place)
+            {
                 return found;
             }
+        }
+        if let Some(found) = self.brought_along(module, place.file, imports, name, place) {
+            return found;
         }
         self.outside(name)
     }
 
+    /// Two ways to a name that no statement of the module binds: `from .rows import Row` in a
+    /// package makes `rows` a name of it, and a value of a field was read inside the function
+    /// that imports the name.
+    fn brought_along(
+        &self,
+        module: u32,
+        file: u32,
+        imports: &Imports,
+        name: &str,
+        place: &Place,
+    ) -> Option<Type> {
+        let index = self.index;
+        if super::python::is_package(&index.input.files[file as usize].path) {
+            let child = format!("{}.{name}", index.modules.modules[module as usize].name);
+            if let Some(module) = index.python_module(&child) {
+                return Some(vec![Atom::Module(module)]);
+            }
+        }
+        let candidates = imports.python_names.as_ref()?.get(name)?;
+        let first = candidates.first()?;
+        let same = candidates.iter().all(|other| other.target == first.target);
+        match first.target.as_ref().filter(|_| same)? {
+            Target::Module(module) => Some(vec![Atom::Module(*module)]),
+            Target::Symbols(symbols) => {
+                let mut all = Type::new();
+                for &id in symbols {
+                    add(&mut all, self.symbol_value(id, place));
+                }
+                Some(all)
+            }
+            Target::External(top) => Some(self.imported(top, name)),
+        }
+    }
+
     /// A name that no file of the root defines: a builtin or something imported.
     fn outside(&self, name: &str) -> Type {
+        self.outside_of(name, super::python::is_builtin(name))
+    }
+
+    fn imported(&self, top: &str, name: &str) -> Type {
+        self.outside_of(name, super::python::is_standard_module(top))
+    }
+
+    fn outside_of(&self, name: &str, library: bool) -> Type {
         let name = name.rsplit('.').next().unwrap_or(name);
         vec![match (standard_type(name), known_function(name)) {
             (Some(kind), _) => Atom::StandardClass(kind, Vec::new()),
             (None, Some(known)) => Atom::Known(known),
+            (None, None) if library => Atom::Library,
             (None, None) => Atom::External,
         }]
     }
@@ -1338,7 +1519,7 @@ impl<'a> Evaluator<'_, 'a> {
     fn module_value(&self, module: u32, name: &str, place: &Place) -> Option<Type> {
         let place = &self.deeper(place)?;
         let index = self.index;
-        let exported = index.python_exported(module, name, 0);
+        let exported = index.python_possible(module, name);
         if !exported.is_empty() {
             let mut all = Type::new();
             for id in exported {
@@ -1353,14 +1534,17 @@ impl<'a> Evaluator<'_, 'a> {
             let imports = index.file_imports.get(file as usize)?;
             match index.python_imported(file, imports, None, name) {
                 Some((Some(Target::Module(module)), _)) => return Some(vec![Atom::Module(module)]),
-                Some((Some(Target::External(_)), _)) => return Some(self.outside(name)),
+                Some((Some(Target::External(top)), _)) => return Some(self.imported(&top, name)),
                 Some((None, Some((source, name)))) if source != module => {
                     return self.module_value(source, &name, place);
                 }
                 _ => {}
             }
-            for &glob in imports.globs.iter().filter(|&&glob| glob != module) {
-                if let Some(found) = self.module_value(glob, name, place) {
+            for &glob in imports.globs.iter().rev() {
+                if glob != module
+                    && index.python_star_offers(glob, name)
+                    && let Some(found) = self.module_value(glob, name, place)
+                {
                     return Some(found);
                 }
             }
@@ -1410,6 +1594,12 @@ impl<'a> Evaluator<'_, 'a> {
         };
         for text in decorators {
             let decorator = self.value(text, &here);
+            // `@lazy` with `class lazy: def __get__(self, ..)`: an object that stands for the value.
+            if let [Atom::Class(class, _)] = decorator.as_slice()
+                && self.getter_of(*class, &here).is_some()
+            {
+                return self.call(&decorator, std::slice::from_ref(&value), &here);
+            }
             if !matches!(decorator.as_slice(), [Atom::Function(..)]) {
                 continue;
             }
@@ -1418,7 +1608,7 @@ impl<'a> Evaluator<'_, 'a> {
                 continue;
             };
             let given = self.call(&made, &[], &here);
-            if *other != id && is_known(&given) && !given.contains(&Atom::External) {
+            if *other != id && is_known(&given) && !given.iter().any(is_outside) {
                 value = made;
             }
         }
@@ -1502,7 +1692,10 @@ impl<'a> Evaluator<'_, 'a> {
                     vec![Atom::Standard(kind, known)]
                 }
                 Atom::StandardClass(kind, _) => self.standard(kind, &arguments, place),
-                Atom::External | Atom::Known(_) => self.special(name, &arguments, place),
+                Atom::External | Atom::Library | Atom::Known(_) => {
+                    let library = atom != Atom::External;
+                    self.special(name, &arguments, library, place)
+                }
                 // A name for a type with arguments, or a type parameter without a value.
                 Atom::Instance(..) | Atom::Standard(..) | Atom::None => vec![atom],
                 _ => unknown(),
@@ -1530,7 +1723,7 @@ impl<'a> Evaluator<'_, 'a> {
     }
 
     /// Forms of `typing` and types outside of the root.
-    fn special(&self, name: &str, arguments: &[&str], place: &Place) -> Type {
+    fn special(&self, name: &str, arguments: &[&str], library: bool, place: &Place) -> Type {
         let first = || {
             arguments
                 .first()
@@ -1561,6 +1754,7 @@ impl<'a> Evaluator<'_, 'a> {
                     atom => atom,
                 })
                 .collect(),
+            _ if library => vec![Atom::Library],
             _ => vec![Atom::External],
         }
     }
@@ -1807,7 +2001,7 @@ impl<'a> Evaluator<'_, 'a> {
                 add(&mut open, vec![class]);
             }
         }
-        let whole = is_known(&value) && !value.contains(&Atom::External);
+        let whole = is_known(&value) && !value.iter().any(is_outside);
         if kept.is_empty() || !whole {
             add(&mut kept, open);
         }
@@ -1816,13 +2010,15 @@ impl<'a> Evaluator<'_, 'a> {
 
     /// What is left of a value that has none of these classes.
     fn without(&self, value: Type, classes: &Type, place: &Place) -> Type {
+        // `list` and `Sequence` read the same here, a tuple is no list.
+        let sure = |atom: &Atom, class: &Atom| {
+            let tuple =
+                |atom: &Atom| matches!(atom, Atom::Standard(Standard::Tuple | Standard::Tuples, _));
+            tuple(atom) == tuple(class) && self.relates(atom, class, place) == Some(true)
+        };
         let left: Type = value
             .into_iter()
-            .filter(|atom| {
-                !classes
-                    .iter()
-                    .any(|class| self.relates(atom, class, place) == Some(true))
-            })
+            .filter(|atom| !classes.iter().any(|class| sure(atom, class)))
             .collect();
         if left.is_empty() { unknown() } else { left }
     }
@@ -1838,7 +2034,7 @@ impl<'a> Evaluator<'_, 'a> {
                 Atom::Standard(Standard::Items | Standard::Tuples | Standard::Mapping, _) => {
                     vec![atom.clone()]
                 }
-                Atom::External => vec![Atom::External],
+                Atom::External | Atom::Library => vec![atom.clone()],
                 _ => unknown(),
             };
             add(&mut all, found);
@@ -2000,7 +2196,17 @@ impl<'a> Evaluator<'_, 'a> {
                 }
                 let static_method = symbol.signature.contains("@staticmethod");
                 let bound = (!static_method).then(|| Box::new(receiver.clone()));
-                return Some(self.function(member, bound, place));
+                let value = self.function(member, bound.clone(), place);
+                if !instance || matches!(value.as_slice(), [Atom::Function(..)]) {
+                    return Some(value);
+                }
+                let given = self.described(value, receiver, instance, place);
+                // What `__get__` gives back is mostly what the function gives.
+                return Some(if is_known(&given) && !given.iter().any(is_outside) {
+                    given
+                } else {
+                    self.result(member, bound.as_deref(), &[], place)
+                });
             }
             let Some(held) = home.fields.get(&(local, name)) else {
                 continue;
@@ -2019,19 +2225,49 @@ impl<'a> Evaluator<'_, 'a> {
             if !instance && held.declared.is_none() && self.is_enumeration(*owner, place) {
                 return Some(vec![Atom::Instance(class, Vec::new())]);
             }
-            if is_known(&value) {
+            // `self.disk = None` leaves what a class above declares.
+            if is_known(&value) && value != [Atom::None] {
                 return Some(value);
             }
             partial.get_or_insert(value);
+        }
+        // `items` of `class Rows(dict[str, Row])`
+        let inherited: Type = outside
+            .iter()
+            .filter(|_| instance)
+            .filter_map(|atom| match atom {
+                Atom::Standard(kind, _) => {
+                    let method = standard_method(*kind, name)?;
+                    Some(Atom::Method(Box::new(atom.clone()), method))
+                }
+                _ => None,
+            })
+            .collect();
+        if !inherited.is_empty() {
+            return Some(inherited);
         }
         partial.or_else(|| {
             (!outside.is_empty()).then(|| {
                 if outside.contains(&Atom::Unknown) {
                     unknown()
-                } else {
+                } else if outside.contains(&Atom::External) {
                     vec![Atom::External]
+                } else {
+                    vec![Atom::Library]
                 }
             })
+        })
+    }
+
+    /// The method `__get__` of a class or of one above it.
+    fn getter_of(&self, class: u32, place: &Place) -> Option<u32> {
+        self.index.by_name.get("__get__")?;
+        let left = self.steps.get();
+        let order = self.order(class, &[], place).0;
+        self.steps.set(left);
+        order.iter().find_map(|(owner, _)| {
+            let found = self.index.members_direct(*owner, "__get__");
+            found.iter().copied().max_by_key(|id| self.symbol(*id).line)
         })
     }
 
@@ -2043,13 +2279,7 @@ impl<'a> Evaluator<'_, 'a> {
         let mut all = Type::new();
         for atom in value {
             let getter = match &atom {
-                Atom::Instance(class, known) => {
-                    let order = self.order(*class, known, place).0;
-                    order.iter().find_map(|(owner, _)| {
-                        let found = self.index.members_direct(*owner, "__get__");
-                        found.iter().copied().max_by_key(|id| self.symbol(*id).line)
-                    })
-                }
+                Atom::Instance(class, _) => self.getter_of(*class, place),
                 _ => None,
             };
             let Some(getter) = getter else {
@@ -2099,17 +2329,22 @@ impl<'a> Evaluator<'_, 'a> {
                         }
                         _ => None,
                     };
-                    self.member(receiver, name, place, skip.map_or(1, |at| at + 1))
-                        .unwrap_or_else(unknown)
+                    let found = self.member(receiver, name, place, skip.map_or(1, |at| at + 1));
+                    match found {
+                        Some(found) if is_known(&found) && !found.iter().all(is_outside) => found,
+                        _ if name == "__new__" => self.outside(name),
+                        found => found.unwrap_or_else(unknown),
+                    }
                 }
                 Atom::Module(module) => self
                     .module_value(*module, name, place)
                     .unwrap_or_else(unknown),
                 Atom::Standard(kind, _) => vec![match standard_method(*kind, name) {
                     Some(method) => Atom::Method(Box::new(atom.clone()), method),
-                    None => Atom::External,
+                    None => Atom::Library,
                 }],
-                Atom::External => self.outside(name),
+                Atom::External => self.outside_of(name, false),
+                Atom::Library => self.outside_of(name, true),
                 Atom::None => continue,
                 Atom::Unknown => unknown(),
                 _ => vec![Atom::External],
@@ -2131,11 +2366,20 @@ impl<'a> Evaluator<'_, 'a> {
                     } else {
                         known.clone()
                     };
-                    vec![Atom::Instance(*class, known)]
+                    // Most classes have no such method: looking for it costs the value nothing.
+                    let left = self.steps.get();
+                    self.made_by_new(atom, arguments, place).unwrap_or_else(|| {
+                        self.steps.set(left);
+                        vec![Atom::Instance(*class, known)]
+                    })
                 }
-                Atom::Function(id, receiver) => {
-                    self.result(*id, receiver.as_deref(), arguments, place)
-                }
+                Atom::Function(id, receiver) => match arguments.first().map(Vec::as_slice) {
+                    // `Base.__new__(cls, size)` names the class to make.
+                    Some([class @ Atom::Class(..)]) if *self.symbol(*id).name == *"__new__" => {
+                        self.result(*id, Some(class), &arguments[1..], place)
+                    }
+                    _ => self.result(*id, receiver.as_deref(), arguments, place),
+                },
                 Atom::StandardClass(kind, known) => {
                     self.standard_made(*kind, known, arguments, place)
                 }
@@ -2149,7 +2393,8 @@ impl<'a> Evaluator<'_, 'a> {
                 Atom::Method(receiver, method) => self.applied(*method, receiver, arguments, place),
                 Atom::Known(known) => self.known_result(*known, arguments, place),
                 Atom::None => continue,
-                Atom::External | Atom::Standard(..) => vec![Atom::External],
+                Atom::External => vec![Atom::External],
+                Atom::Library | Atom::Standard(..) => vec![Atom::Library],
                 Atom::Module(_) | Atom::Super(..) | Atom::Unknown => unknown(),
             };
             add(&mut all, found);
@@ -2157,10 +2402,33 @@ impl<'a> Evaluator<'_, 'a> {
         if all.is_empty() { unknown() } else { all }
     }
 
+    /// What `__new__` of a class makes where that names other classes.
+    fn made_by_new(&self, class: &Atom, arguments: &[Type], place: &Place) -> Option<Type> {
+        self.index.by_name.get("__new__")?;
+        let Atom::Class(id, known) = class else {
+            return None;
+        };
+        let order = self.order(*id, known, place).0;
+        let maker = order.iter().find_map(|(owner, _)| {
+            let found = self.index.members_direct(*owner, "__new__");
+            found.iter().copied().max_by_key(|id| self.symbol(*id).line)
+        })?;
+        let (home, _, local) = self.home(maker);
+        // `object.__new__(cls)` makes an object of the class itself.
+        if home.results.get(&local)?.contains("__new__(@cls") {
+            return None;
+        }
+        let mut made = self.result(maker, Some(class), arguments, place);
+        made.retain(|atom| *atom != Atom::None);
+        let objects =
+            !made.is_empty() && made.iter().all(|atom| matches!(atom, Atom::Instance(..)));
+        objects.then_some(made)
+    }
+
     /// What a function gives back when it is called on `receiver`.
     fn result(&self, id: u32, receiver: Option<&Atom>, arguments: &[Type], place: &Place) -> Type {
         let value = self.stated_result(id, receiver, arguments, place);
-        if is_known(&value) && !value.contains(&Atom::External) {
+        if is_known(&value) && !value.iter().any(is_outside) {
             return value;
         }
         // `def build(kind: Any) -> Any` behind the `@overload` signatures that say more.
@@ -2179,7 +2447,7 @@ impl<'a> Evaluator<'_, 'a> {
         let mut all = Type::new();
         for stub in stubs {
             let mut stated = self.stated_result(stub, receiver, arguments, place);
-            stated.retain(|atom| !matches!(atom, Atom::Unknown | Atom::External));
+            stated.retain(|atom| *atom != Atom::Unknown && !is_outside(atom));
             let solved = !stated.is_empty();
             add(&mut all, stated);
             // A result that follows from the arguments proves that this signature fits.
@@ -2189,7 +2457,34 @@ impl<'a> Evaluator<'_, 'a> {
                 break;
             }
         }
-        if all.is_empty() { value } else { all }
+        if !all.is_empty() {
+            return all;
+        }
+        if symbol.flags & facts::FLAG_PYTHON_ABSTRACT_STUB != 0 && symbol.parent != NONE {
+            return self
+                .implemented_result(id, arguments, place)
+                .unwrap_or(value);
+        }
+        value
+    }
+
+    /// What the methods give back that stand in for one that only raises `NotImplementedError`.
+    fn implemented_result(&self, id: u32, arguments: &[Type], place: &Place) -> Option<Type> {
+        let place = &self.deeper(place)?;
+        let stub = self.symbol(id);
+        let name = stub.name.as_str();
+        let found =
+            self.index
+                .python_stub_implementations(stub.parent, name, facts::NO_ARITY, false)?;
+        let mut all = Type::new();
+        for method in found {
+            let own = Atom::Instance(self.symbol(method).parent, Vec::new());
+            add(
+                &mut all,
+                self.stated_result(method, Some(&own), arguments, place),
+            );
+        }
+        (!all.is_empty()).then_some(all)
     }
 
     fn stated_result(
@@ -2437,7 +2732,7 @@ impl<'a> Evaluator<'_, 'a> {
             Known::Iterate => items(self.items(&first(), false, place)),
             Known::Enumerate => {
                 let item = self.items(&first(), false, place);
-                let number = vec![Atom::External];
+                let number = vec![Atom::Library];
                 items(vec![Atom::Standard(Standard::Tuple, vec![number, item])])
             }
             Known::Zip => {
@@ -2461,6 +2756,10 @@ impl<'a> Evaluator<'_, 'a> {
                 })
                 .collect(),
             Known::Same => first(),
+            Known::Memo => match first().as_slice() {
+                [Atom::Function(..)] => first(),
+                _ => vec![Atom::Known(Known::Same)],
+            },
             Known::Second => self.items(&second(), false, place),
             Known::Flatten => {
                 let list = self.items(&first(), false, place);
@@ -2571,6 +2870,15 @@ impl<'a> Evaluator<'_, 'a> {
                     }
                     parts
                 }
+                Atom::Instance(class, _) if self.is_made_by(atom, "NamedTuple") => {
+                    let (home, _, local) = self.home(*class);
+                    let mut parts = Type::new();
+                    for at in 0..home.order.get(&local).map_or(0, Vec::len) {
+                        let part = self.field_at(atom, at, place);
+                        add(&mut parts, part.unwrap_or_else(unknown));
+                    }
+                    parts
+                }
                 Atom::Instance(..) => {
                     let (iterate, next) = if asynchronous {
                         ("__aiter__", "__anext__")
@@ -2595,21 +2903,21 @@ impl<'a> Evaluator<'_, 'a> {
                             add(&mut items, item);
                         }
                         items
-                    } else if let Some(item) = self.special_result(atom, "__getitem__", place) {
-                        item
                     } else {
+                        let item = self.special_result(atom, "__getitem__", place);
                         let bases = self.standard_bases(atom, place);
-                        if bases.is_empty() {
-                            unknown()
-                        } else {
-                            self.items(&bases, asynchronous, place)
+                        match item {
+                            Some(item) if is_known(&item) && !item.iter().any(is_outside) => item,
+                            // `class Rows(Sequence[Row])` says more than its method.
+                            _ if !bases.is_empty() => self.items(&bases, asynchronous, place),
+                            item => item.unwrap_or_else(unknown),
                         }
                     }
                 }
                 Atom::Class(class, _) if self.is_enumeration(*class, place) => {
                     vec![Atom::Instance(*class, Vec::new())]
                 }
-                Atom::External => vec![Atom::External],
+                Atom::External | Atom::Library => vec![atom.clone()],
                 Atom::None => continue,
                 _ => unknown(),
             };
@@ -2658,7 +2966,7 @@ impl<'a> Evaluator<'_, 'a> {
                     }
                 },
                 Atom::Class(..) | Atom::StandardClass(..) => vec![atom.clone()],
-                Atom::External => vec![Atom::External],
+                Atom::External | Atom::Library => vec![atom.clone()],
                 Atom::None => continue,
                 _ => unknown(),
             };
@@ -2705,7 +3013,7 @@ impl<'a> Evaluator<'_, 'a> {
                         self.awaited(&waiting, place)
                     }
                 }
-                Atom::External => vec![Atom::External],
+                Atom::External | Atom::Library => vec![atom.clone()],
                 Atom::None => continue,
                 _ => unknown(),
             };
@@ -2725,7 +3033,7 @@ impl<'a> Evaluator<'_, 'a> {
                 Atom::Instance(..) => self
                     .special_result(atom, method, place)
                     .unwrap_or_else(unknown),
-                Atom::External => vec![Atom::External],
+                Atom::External | Atom::Library => vec![atom.clone()],
                 Atom::None => continue,
                 _ => unknown(),
             };

@@ -160,7 +160,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 340;
+pub const RESOLVE_VERSION: u32 = 341;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -177,8 +177,8 @@ pub struct Input<'a> {
     pub surfaces: &'a [Option<Surface<'a>>],
 }
 
-/// `python_exported` results per (module, re-export depth), then name.
-type PythonExports = HashMap<(u32, usize), HashMap<Box<str>, Ids>>;
+/// `python_offers` results per (module, re-export depth), then name.
+type PythonExports = HashMap<(u32, usize), HashMap<Box<str>, (Ids, bool)>>;
 
 /// Indexes over all symbols, shared by every file's resolution.
 struct Index<'a> {
@@ -272,7 +272,7 @@ struct Index<'a> {
     field_names: HashSet<(u32, &'a str)>,
     /// Module each Python import names, per file and import index; `None` outside the root.
     python_import_sources: Vec<Box<[Option<u32>]>>,
-    /// Memoized `python_exported` per (module, depth) and name; cleared with the tables.
+    /// Memoized `python_offers` per (module, depth) and name; cleared with the tables.
     python_exports: Mutex<PythonExports>,
     /// What each Python file states about its values, read when a receiver needs it.
     python_files: Vec<std::sync::OnceLock<python_types::PythonFile<'a>>>,
@@ -4185,12 +4185,42 @@ impl<'a> Index<'a> {
                 && reference.byte != facts::NO_BYTE
                 && (!matches!(outcome, Outcome::Targets(_, Confidence::Exact))
                     || self.python_narrowed(file, reference))
-                && let Some(typed) = self.python_typed(file, reference)
-                && (matches!(typed, Outcome::Targets(..))
+                && let Some((typed, library)) = self.python_typed_or_library(file, reference)
+                && (library
+                    || matches!(typed, Outcome::Targets(..))
                     || !matches!(outcome, Outcome::Targets(..)))
                 && !confirms(&typed, &outcome)
             {
                 outcome = typed;
+            }
+            if file_type == Some(FileType::Python)
+                && reference.kind == RefKind::Call
+                && reference.qualifier.is_none()
+                && source_identity.is_none()
+                && matches!(outcome, Outcome::Targets(_, Confidence::Inferred))
+                && self.python_unbound(file, imports, reference)
+            {
+                outcome = Outcome::External;
+            }
+            // `def load(stream, Loader)` behind `from .loader import *`.
+            if file_type == Some(FileType::Python)
+                && reference.kind == RefKind::Call
+                && reference.qualifier.is_none()
+                && !imports.globs.is_empty()
+                && matches!(outcome, Outcome::Targets(_, Confidence::Exact))
+                && self.python_binds(file, reference)
+            {
+                outcome = self
+                    .python_typed(file, reference)
+                    .unwrap_or(Outcome::Unresolved);
+            }
+            if file_type == Some(FileType::Python)
+                && reference.kind == RefKind::Call
+                && reference.qualifier.is_none()
+                && python_shadowed.is_none_or(|kind| kind == "shadowed")
+                && let Some(choices) = self.python_choices(file, imports, reference, &outcome)
+            {
+                outcome = choices;
             }
             // Only `new` calls a class.
             if reference.kind == RefKind::Call
@@ -8008,7 +8038,14 @@ impl<'a> Index<'a> {
             }
             return self.pick_branches(&same);
         }
-        for &glob in &imports.globs {
+        let python = self.file_type(file) == Some(FileType::Python);
+        let count = imports.globs.len();
+        for at in 0..count {
+            // The last `from .. import *` of Python that offers a name wins.
+            let glob = imports.globs[if python { count - 1 - at } else { at }];
+            if python && !self.python_star_offers(glob, name) {
+                continue;
+            }
             let found: Ids = self
                 .module_symbol(glob, name, None)
                 .into_iter()

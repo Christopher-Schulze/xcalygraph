@@ -10,6 +10,8 @@
 //! first field for a pattern, `!__add__` what `e + other` gives. `!+<T>` is the value that a check
 //! found to be a `T`, `!-<T>` what is left when it is none, `!c0_1` what the second parameter of a
 //! function takes that is the first argument of `e`, `!kkey_0` the same for the argument `key`.
+//! `row["disk"]` is also the path of what is assigned to it.
+//! `#7` is the function 7 of the file.
 //! `$7_row` is what the calls of the function 7 of the file hand over as its parameter `row`.
 
 #[cfg(feature = "lang-python")]
@@ -135,6 +137,8 @@ pub struct Seen<'l> {
     pub declared: Option<(u32, &'l str)>,
     /// Another way to the place passes none of the values.
     pub open: bool,
+    /// A check says what the value is here.
+    pub narrowed: bool,
 }
 
 /// All values of the names of a file.
@@ -171,6 +175,21 @@ impl<'a> Locals<'a> {
     /// The values of `path` at `byte` of its own scope.
     pub fn at(&self, scope: Option<u32>, path: &str, byte: u32) -> Option<Seen<'a>> {
         Self::among(self.named(scope, path), byte)
+    }
+
+    pub fn binds(&self, scope: Option<u32>, name: &str) -> bool {
+        !self.named(scope, name).is_empty()
+    }
+
+    /// Whether `name` gets a new value between `from` and `byte`: `Some(true)` on every way.
+    pub fn renewed(&self, scope: Option<u32>, name: &str, from: u32, byte: u32) -> Option<bool> {
+        let mut later = self.named(scope, name).iter().filter(|local| {
+            matches!(local.origin, Origin::Assigned | Origin::Own)
+                && local.start() > from
+                && local.holds_at(byte)
+        });
+        let first = later.next()?;
+        Some(first.certain_at(byte) || later.any(|local| local.certain_at(byte)))
     }
 
     /// Which entries each name has: for a file that asks for nearly all of them.
@@ -219,6 +238,7 @@ impl<'a> Locals<'a> {
                     if seen.values.is_empty() || local.certain_at(byte) {
                         seen.values.push((local.at, local.value));
                         seen.open = false;
+                        seen.narrowed = true;
                     }
                 }
                 Origin::Assigned => {
@@ -282,6 +302,8 @@ pub enum Statement<'a> {
     Field(u32, &'a str, &'a str, bool),
     /// Variable of the module.
     Variable(&'a str, &'a str, bool),
+    /// The names of `__all__`, each behind a comma, where the source lists them all.
+    Exports(&'a str),
 }
 
 impl<'a> Statement<'a> {
@@ -307,6 +329,7 @@ impl<'a> Statement<'a> {
                 let kind = if *declared { 'V' } else { 'v' };
                 writeln!(out, "{kind}\t{name}\t{value}")
             }
+            Self::Exports(names) => writeln!(out, "a\t\t{names}"),
         };
     }
 
@@ -325,6 +348,7 @@ impl<'a> Statement<'a> {
                 Self::Field(first.parse().ok()?, name, value, kind == "F")
             }
             "V" | "v" => Self::Variable(first, value, kind == "V"),
+            "a" => Self::Exports(value),
             _ => return None,
         })
     }

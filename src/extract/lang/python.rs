@@ -593,6 +593,7 @@ pub(in crate::extract) fn post_parse(
         .collect();
     let mut shadowed_refs = FastSet::default();
     let defined = module_names(&parsed.facts);
+    let nearer = scoped_imports(&identities, &parsed.facts.imports);
     for (index, reference) in parsed.facts.refs.iter().enumerate() {
         let head = reference
             .qualifier
@@ -637,6 +638,9 @@ pub(in crate::extract) fn post_parse(
                 }
             }
             let Some(current) = owner else { break };
+            if nearer.contains(&(current, head.into())) {
+                break;
+            }
             owner = parsed
                 .facts
                 .symbols
@@ -681,6 +685,27 @@ pub(in crate::extract) fn post_parse(
     identities.dedup_by_key(|identity| (identity.kind, identity.index));
     parsed.facts.source_identities =
         (!identities.is_empty()).then(|| identities.into_boxed_slice());
+}
+
+/// What a function imports itself: names further out are hidden by it.
+pub(in crate::extract) fn scoped_imports(
+    identities: &[SourceIdentity],
+    imports: &[Import],
+) -> FastSet<(u32, Name)> {
+    identities
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.kind,
+                SourceIdentityKind::PythonImportScope | SourceIdentityKind::PythonImportAfterTry
+            )
+        })
+        .filter_map(|item| {
+            let (owner, _) = crate::domain::facts::python_import_scope(&item.identity)?;
+            let name = bound_import_name(imports.get(item.index as usize)?)?;
+            Some((owner?, name.into()))
+        })
+        .collect()
 }
 
 /// Names of the functions, classes and variables at the top of the file.

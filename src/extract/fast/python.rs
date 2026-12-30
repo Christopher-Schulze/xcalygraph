@@ -7007,6 +7007,8 @@ impl<'a> Parser<'a> {
         // Shadowed-import references and callable fallbacks per reference.
         let mut shadowed_refs: FastSet<u32> = FastSet::default();
         let defined = crate::extract::lang::python::module_names(&parsed.facts);
+        let nearer =
+            crate::extract::lang::python::scoped_imports(&identities, &parsed.facts.imports);
         for (index, reference) in parsed.facts.refs.iter().enumerate() {
             let head = reference
                 .qualifier
@@ -7057,6 +7059,9 @@ impl<'a> Parser<'a> {
                     }
                 }
                 let Some(current) = owner else { break };
+                if nearer.contains(&(current, head.into())) {
+                    break;
+                }
                 owner = parsed
                     .facts
                     .symbols

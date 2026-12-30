@@ -263,6 +263,33 @@ fn python_parameters_follow_an_edit_of_their_calls() -> Result<(), Box<dyn Error
     Ok(())
 }
 
+/// `from m import *` brings what `__all__` lists; an edit of the list reaches the files that import.
+#[test]
+fn python_star_imports_follow_an_edit_of_the_list() -> Result<(), Box<dyn Error>> {
+    let root = support::exclusive_dir("python-star-list")?;
+    let rows = root.join("rows.py");
+    let body = "def load(): pass\ndef _open(): pass\n";
+    fs::write(&rows, format!("__all__ = ['_open']\n{body}"))?;
+    fs::write(
+        root.join("main.py"),
+        "from rows import *\n\ndef start():\n    _open()\n    load()\n",
+    )?;
+    let called = |name: &str| -> Result<bool, Box<dyn Error>> {
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &root)
+            .args(["show", name, "-C"])
+            .arg(&root)
+            .output()?;
+        Ok(String::from_utf8(output.stdout)?.contains("< start"))
+    };
+    assert_eq!((called("_open")?, called("load")?), (true, false));
+    fs::write(&rows, format!("__all__ = ['load']\n{body}"))?;
+    assert_eq!((called("_open")?, called("load")?), (false, true));
+    fs::write(&rows, body)?;
+    assert_eq!((called("_open")?, called("load")?), (false, true));
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 fn copy(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {

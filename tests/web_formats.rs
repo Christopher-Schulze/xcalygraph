@@ -976,7 +976,7 @@ fn jinja_names_that_mean_something_else_reach_nothing() -> TestResult {
         &[
             (
                 "web/a.py",
-                "from datetime import datetime\nfrom web.lib import money\n\n\ndef config():\n    return 1\n\n\ndef page(request, config):\n    user = load()\n    return render(request, 'page.html', {'config': config, 'user': user, 'money': money})\n\n\nenv.globals['today'] = datetime.today\nenv.filters['cut'] = make(1)\nrender('a.py')\n",
+                "from datetime import datetime\nfrom web.lib import make, money\n\n\ndef config():\n    return 1\n\n\ndef page(request, config):\n    user = load()\n    return render(request, 'page.html', {'config': config, 'user': user, 'money': money})\n\n\nenv.globals['today'] = datetime.today\nenv.filters['cut'] = make(1)\nrender('a.py')\n",
             ),
             (
                 "web/lib.py",
