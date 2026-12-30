@@ -1,6 +1,9 @@
 //! Ruby values: what a method gives back by its last expression, and what a local, an instance
 //! variable, an `attr_reader` and an RSpec `let` hold: `res = MockRequest.new(app).get("/")`.
 
+mod checks;
+mod lists;
+
 use super::constant_reads::{Scopes, line_symbol, value};
 use super::engine::Spans;
 use super::fast::lexer::{Lexer, Tok, Token};
@@ -316,6 +319,7 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     words.other_names(facts);
     words.results(spans, facts);
     words.assignments(&scopes, facts);
+    words.list_items(&scopes, facts);
 }
 
 fn is_constant(path: &str) -> bool {
@@ -350,7 +354,7 @@ fn type_of(path: &str) -> String {
     }
 }
 
-impl Words<'_> {
+impl<'t> Words<'t> {
     /// Every end of [`Ends`] in one pass forwards and one backwards.
     fn find_ends(&self) -> Ends {
         let count = self.tokens.len();
@@ -541,11 +545,12 @@ impl Words<'_> {
 
     /// The type of a whole expression at `start`.
     fn value(&self, start: usize) -> Option<String> {
-        let (held, end) = match self.new_class(start) {
-            Some(made) => made,
-            None => self.path(start).map(|(path, end)| (type_of(&path), end))?,
-        };
-        (self.ends_statement(end) || self.at(end) == "do").then_some(held)
+        let whole = |end: usize| self.ends_statement(end) || self.at(end) == "do";
+        self.new_class(start)
+            .or_else(|| self.path(start).map(|(path, end)| (type_of(&path), end)))
+            .filter(|&(_, end)| whole(end))
+            .or_else(|| self.chosen(start).filter(|&(_, end)| whole(end)))
+            .map(|(held, _)| held)
     }
 
     /// The block that starts at a token.
@@ -1912,7 +1917,7 @@ impl Words<'_> {
                 continue;
             };
             // `new(1)` in a method of the class itself.
-            if result == "new()" {
+            if result == "new()" || result.strip_prefix(facts::TYPEOF_PREFIX) == Some("new") {
                 "self".clone_into(&mut result);
             } else if result.starts_with("new().") && !symbol.owner.is_empty() {
                 result = format!("{}.{result}", symbol.owner);
@@ -1966,8 +1971,15 @@ impl Words<'_> {
         // The start of the last statement; a chain goes on behind a line that ends or begins
         // with a dot, a bracket stays open.
         let (mut start, mut depth) = (last, 0_usize);
+        // `@row ||= begin .. end`, `if sold .. else .. end`
+        let branch = self.branches.inside.get(last - 1).copied().flatten();
+        let branch = branch.and_then(|branch| self.branches.ranges.get(branch as usize));
+        if let Some(&(first, _)) = branch.filter(|range| range.1 == last - 1 && range.0 >= body) {
+            start = first;
+        }
+        let end = start;
         while start > body {
-            if last - start > LONGEST_CALL {
+            if end - start > LONGEST_CALL {
                 return None;
             }
             match self.at(start - 1) {
@@ -2030,7 +2042,7 @@ impl Words<'_> {
     fn assignments(&self, scopes: &Scopes<'_>, facts: &mut Facts) {
         // Instance variables of a class: one type, whatever method sets it.
         let mut held: FastMap<(u32, &str), Held> = FastMap::default();
-        let mut readers: FastSet<(u32, &str)> = FastSet::default();
+        let readers = self.readers(scopes, facts);
         let mut found: Vec<Binding> = Vec::new();
         // Where a group says what its `subject` is.
         let mut stated: Vec<usize> = Vec::new();
@@ -2110,19 +2122,6 @@ impl Words<'_> {
                 continue;
             }
             let start = self.tokens[at].start as usize;
-            if matches!(word, "attr_reader" | "attr_accessor") {
-                if let Some(class) = self.class_at(scopes, start, facts) {
-                    let mut name = at + 1 + usize::from(self.at(at + 1) == "(");
-                    while self.at(name) == ":" && self.is_word(name + 1) {
-                        readers.insert((class, self.at(name + 1)));
-                        name += 2;
-                        while matches!(self.at(name), "," | "\n") {
-                            name += 1;
-                        }
-                    }
-                }
-                continue;
-            }
             let value = if self.at(at + 1) == "=" && !matches!(self.at(at + 2), "=" | "~" | ">") {
                 at + 2
             } else if self.at(at + 1) == "|" && self.at(at + 2) == "|" && self.at(at + 3) == "=" {
@@ -2193,6 +2192,7 @@ impl Words<'_> {
                 }
             }
         }
+        found.extend(self.told(scopes));
         // A parameter without a type hides what else has its name.
         let typed: FastSet<&str> = found
             .iter()
@@ -2201,8 +2201,11 @@ impl Words<'_> {
             .collect();
         let mut hidden: FastSet<usize> = FastSet::default();
         let mut hides: Vec<Binding> = Vec::new();
+        // `row = Row.new` of a parameter tells what it is without an argument.
+        let own: FastSet<u32> = found.iter().map(|binding| binding.value_byte).collect();
         for (at, block) in untyped {
-            if typed.contains(self.at(at)) && hidden.insert(at) {
+            let told = block.is_none() && own.contains(&self.tokens[at].start);
+            if typed.contains(self.at(at)) && !told && hidden.insert(at) {
                 let hiding = facts::HIDING_BINDING.to_owned();
                 hides.push(match block {
                     Some(block) => self.block_parameter(scopes, at, block, hiding),
@@ -2305,6 +2308,18 @@ impl Words<'_> {
         facts.bindings.extend(found);
         let mut held: Vec<_> = held.into_iter().collect();
         held.sort_unstable();
+        let read: FastSet<(u32, &str)> = held
+            .iter()
+            .filter(|(own, written)| written.types.len() == 1 && readers.contains(own))
+            .map(|&(own, _)| own)
+            .collect();
+        self.read_fields(&read, scopes, facts);
+        for reference in &mut facts.refs {
+            let receiver = reference.qualifier.as_deref();
+            if let Some(kept) = receiver.and_then(checks::without_copies) {
+                reference.qualifier = Some(kept.into());
+            }
+        }
         for ((class, name), written) in held {
             let unsure = written.unsure;
             let [written] = written.types.as_slice() else {
@@ -3015,10 +3030,37 @@ impl Words<'_> {
         if let Some(class) = path.strip_suffix(".new").filter(|class| is_constant(class)) {
             return Some(class.to_owned());
         }
-        if let Some(value) = path.strip_suffix(".tap") {
-            return Some(type_of(value));
+        if let Some(value) = path.strip_suffix(".tap").or(path.strip_suffix(".then")) {
+            return Some(match value.strip_suffix(".new") {
+                Some(class) if is_constant(class) => class.to_owned(),
+                _ => type_of(value),
+            });
         }
         Some(format!("{}{path}()", facts::YIELD_PREFIX))
+    }
+
+    /// The class and the name of each `attr_reader :row`.
+    fn readers(&self, scopes: &Scopes<'_>, facts: &Facts) -> FastSet<(u32, &'t str)> {
+        let mut readers = FastSet::default();
+        for at in 0..self.tokens.len() {
+            if !matches!(self.at(at), "attr_reader" | "attr_accessor") || !self.starts_statement(at)
+            {
+                continue;
+            }
+            let start = self.tokens[at].start as usize;
+            let Some(class) = self.class_at(scopes, start, facts) else {
+                continue;
+            };
+            let mut name = at + 1 + usize::from(self.at(at + 1) == "(");
+            while self.at(name) == ":" && self.is_word(name + 1) {
+                readers.insert((class, self.at(name + 1)));
+                name += 2;
+                while matches!(self.at(name), "," | "\n") {
+                    name += 1;
+                }
+            }
+        }
+        readers
     }
 
     fn class_at(&self, scopes: &Scopes<'_>, byte: usize, facts: &Facts) -> Option<u32> {
@@ -3126,6 +3168,20 @@ mod tests {
             "describe A do described_class.go; ",
             "let(:a) { A.new }; ",
             "\"#{a ",
+            "a = b ? ",
+            "a = begin ",
+            "a = if b then ",
+            "a = [A.new, ",
+            "a << A.new; ",
+            "a = b.map { ",
+            "a.first.",
+            "a.select { |b| b }.",
+            "if a.is_a?(A) && ",
+            "return unless a.is_a?(A); ",
+            "case a when A then ",
+            "case a; in A => b; ",
+            "a, b = A.new, ",
+            "def a(b = A.new, ",
         ] {
             read(&text.repeat(20_000));
         }
@@ -3134,7 +3190,7 @@ mod tests {
 
     #[test]
     fn cut_code_ends() {
-        let code = "class A\n  attr_reader :b\n  def c(d) = E.new(d)\n  def f(*g, &h)\n    @b ||= E::F.new g, h do |i|\n      return self if i&.j\n    end\n    x = %w[a b].k(\"#{l}\")\n    m\n      .n { o }\n  end\nend\n";
+        let code = "class A\n  attr_reader :b\n  def c(d) = E.new(d)\n  def f(*g, &h)\n    @b ||= E::F.new g, h do |i|\n      return self if i&.j\n    end\n    x = %w[a b].k(\"#{l}\")\n    n = [E.new]\n    n.first.p if n.is_a?(E)\n    o = q ? E.new : nil\n    m\n      .n { o }\n  end\nend\n";
         for end in 0..code.len() {
             read(&code[..end]);
             read(&code[end..]);
