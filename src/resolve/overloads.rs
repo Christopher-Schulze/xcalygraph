@@ -602,7 +602,8 @@ impl Index<'_> {
         Some(Outcome::Targets(kept, confidence))
     }
 
-    /// The extension of Kotlin or C# that a call means where no method of the class takes that many arguments:
+    /// The extension of Kotlin or C# that a call means where no method of the class takes that
+    /// many arguments:
     /// `inspector.data(name, null)` beside a method `data` with three parameters.
     pub(super) fn extension_beside(
         &self,
@@ -1285,6 +1286,21 @@ impl Index<'_> {
             let class = self.held_class(file, Some(imports), reference.scope, name);
             (name, class)
         };
+        // `rows[0]`, `this._rows[0]` of a list or dictionary
+        if csharp && let Some(list) = path.strip_suffix("[]") {
+            let list = list.strip_prefix("this.").unwrap_or(list);
+            let bound = self.binding(file, reference.scope, list, reference.line, reference.byte);
+            let written = match bound {
+                Some(binding) => Some(binding.type_name.as_str()),
+                None => own.and_then(|own| self.field_types.get(&(own, list)).copied()),
+            };
+            return written
+                .and_then(list_item)
+                .map_or(Argument::Unknown, |item| {
+                    let (name, class) = held(item);
+                    Argument::Type(shared(name), class)
+                });
+        }
         let mut parts = path.split('.');
         let first = parts.next().unwrap_or_default();
         let mut found: Option<Held<'t>> = if first == "this" {
@@ -1356,6 +1372,11 @@ impl Index<'_> {
                     classes
                         .into_iter()
                         .find_map(|class| self.part_type(class, first))
+                })
+                // `int.Parse(text)`
+                .or_else(|| {
+                    let plain = csharp && is_primitive(csharp_type(first)) || first == "string";
+                    (plain && path.contains('.')).then(|| (csharp_type(first), NONE))
                 })
                 // `Integer.valueOf(1)`
                 .or_else(|| {
@@ -1838,7 +1859,7 @@ impl Index<'_> {
             .collect();
         let mut fits = fits?;
         let bounds = if csharp && !own.is_empty() {
-            constraints(&candidate.signature)
+            constraints(header)
         } else {
             Vec::new()
         };
@@ -1851,7 +1872,13 @@ impl Index<'_> {
                 let alone = type_words(written).eq([variable]) && !written.contains(['<', '[']);
                 let met = |bound: &&str| {
                     alone
-                        .then(|| self.meets(argument, bound, symbol, |to| passes(argument, to, at)))
+                        .then(|| {
+                            self.variable_meets((file, imports, reference), argument, bound, symbol)
+                                .or_else(|| {
+                                    let passes = |to: &str| passes(argument, to, at);
+                                    self.meets(argument, bound, symbol, passes)
+                                })
+                        })
                         .flatten()
                 };
                 let met: Vec<Option<bool>> = bounds.iter().map(met).collect();
@@ -1864,6 +1891,46 @@ impl Index<'_> {
             }
         }
         Some(taking(fits, types, spare))
+    }
+
+    /// Whether a type parameter at the place of a call is what `where T : IRow` asks for: only its
+    /// own bounds say so, and one without bounds is nothing but an `object`.
+    fn variable_meets(
+        &self,
+        (file, _, reference): Place<'_>,
+        argument: &Argument<'_>,
+        bound: &str,
+        method: u32,
+    ) -> Option<bool> {
+        let Argument::Type(given, NONE) = *argument else {
+            return None;
+        };
+        let name = simple(bound.split('<').next().unwrap_or(bound)).trim_end_matches('?');
+        let home = self.symbols[method as usize].file;
+        let scope = Some(method - self.base[home as usize]);
+        let (wanted, _) = self.resolve_type(home, None, scope, name)?;
+        let mut around = reference
+            .scope
+            .map(|scope| scope + self.base[file as usize]);
+        while let Some(place) = around {
+            let symbol = &self.symbols[place as usize];
+            if csharp_variables(self.header(place), &symbol.name).contains(&given) {
+                let own = constraints(self.header(place));
+                let own = own.iter().filter(|(variable, _)| *variable == given);
+                let mut bounds = own.flat_map(|(_, bounds)| bounds.iter());
+                return Some(bounds.any(|bound| {
+                    let name = simple(bound.split('<').next().unwrap_or(bound));
+                    let class = self.held_class(file, None, reference.scope, name);
+                    class != NONE
+                        && self
+                            .declaring_types(class)
+                            .iter()
+                            .any(|above| wanted.contains(above))
+                }));
+            }
+            around = (symbol.parent != NONE).then_some(symbol.parent);
+        }
+        None
     }
 
     /// Whether a type of the project takes no `[first, second]` of C#: none of its parts and of
@@ -2831,12 +2898,59 @@ fn is_factory(step: &str) -> bool {
     )
 }
 
+/// `Row` of `type:List<Row>` and `type:Dictionary<string,Row>`, what `rows[0]` gives.
+fn list_item(written: &str) -> Option<&str> {
+    let written = written.strip_prefix(facts::FULL_TYPE_PREFIX)?;
+    let (name, arguments) = crate::domain::type_text::parts(written);
+    let indexed = match simple(name) {
+        "Dictionary" | "IDictionary" | "IReadOnlyDictionary" | "SortedDictionary" => 2,
+        "Collection" | "IList" | "IReadOnlyList" | "ImmutableArray" | "ImmutableList" | "List"
+        | "ReadOnlyCollection" => 1,
+        _ => return None,
+    };
+    let item = arguments.last().filter(|_| arguments.len() == indexed)?;
+    item.chars()
+        .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '.'))
+        .then_some(*item)
+}
+
+/// Whether a class of the platform holds items that it counts.
+fn is_list(class: &str) -> bool {
+    matches!(
+        class,
+        "ArrayList"
+            | "Collection"
+            | "Deque"
+            | "Dictionary"
+            | "HashMap"
+            | "HashSet"
+            | "ICollection"
+            | "IDictionary"
+            | "IEnumerable"
+            | "IList"
+            | "IReadOnlyCollection"
+            | "IReadOnlyDictionary"
+            | "IReadOnlyList"
+            | "LinkedHashMap"
+            | "LinkedList"
+            | "List"
+            | "Map"
+            | "Queue"
+            | "Set"
+            | "Stack"
+    )
+}
+
 /// The type of a step on a class of the platform, which the project cannot show.
 fn platform_result(class: &str, step: &str) -> Option<&'static str> {
     let failure = class == "Throwable" || class.ends_with("Exception") || class.ends_with("Error");
     let Some(method) = step.strip_suffix("()") else {
         return match (class, step) {
             ("String", "Length") => Some("int"),
+            ("int" | "long", "MaxValue" | "MinValue") => {
+                Some(if class == "int" { "int" } else { "long" })
+            }
+            (_, "Count") if is_list(class) => Some("int"),
             ("Math", "PI" | "E") => Some("double"),
             ("Console", "Out" | "Error") => Some("TextWriter"),
             ("Encoding", "UTF8" | "ASCII" | "Unicode" | "Default" | "Latin1") => Some("Encoding"),
@@ -2858,7 +2972,10 @@ fn platform_result(class: &str, step: &str) -> Option<&'static str> {
         (_, "floatValue") if number => "float",
         (_, "doubleValue") if number => "double",
         (_, "valueOf") if let Some((_, boxed)) = wrapper => *boxed,
-        ("Integer", "parseInt") => "int",
+        ("Integer", "parseInt") | ("int", "Parse") => "int",
+        ("double", "Parse") => "double",
+        ("boolean", "Parse") => "boolean",
+        (_, "size" | "Count") if is_list(class) => "int",
         ("Long", "parseLong") => "long",
         ("Double", "parseDouble") => "double",
         ("Boolean", "parseBoolean" | "booleanValue") => "boolean",

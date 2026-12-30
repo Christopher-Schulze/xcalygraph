@@ -40,6 +40,13 @@ struct Open {
 
 struct Words<'t>(TokenText<'t>);
 
+/// `Rows` of `Rows`, `this.Rows` and `this.Rows()`; nothing for a member of another object.
+fn own_name(path: &str) -> Option<&str> {
+    let name = path.strip_prefix("this.").unwrap_or(path);
+    let name = name.trim_end_matches("()");
+    (!name.is_empty() && !name.contains('.')).then_some(name)
+}
+
 impl<'t> std::ops::Deref for Words<'t> {
     type Target = TokenText<'t>;
 
@@ -594,7 +601,8 @@ impl<'t> Words<'t> {
         start: usize,
         elements: &FastMap<&str, Option<&str>>,
     ) -> Option<(String, bool)> {
-        let start = start + usize::from(self.at(start) == "await");
+        let awaits = self.at(start) == "await";
+        let start = start + usize::from(awaits);
         if let Some(plain) = self.plain_value(start) {
             return Some((plain.to_owned(), true));
         }
@@ -687,7 +695,7 @@ impl<'t> Words<'t> {
             "[" if !path.contains('(')
                 && self.behind(index).is_some_and(|end| self.at(end) == ";") =>
             {
-                match elements.get(path.rsplit('.').next()?) {
+                match own_name(&path).and_then(|name| elements.get(name)) {
                     Some(element) => (*element).map(|element| (type_name(element), false)),
                     None => {
                         let (prefix, item) = (facts::TYPEOF_PREFIX, facts::STEP_ITEM);
@@ -696,11 +704,12 @@ impl<'t> Words<'t> {
                 }
             }
             // `rows.First(x => x.Id == id)`
-            ";" if let Some((
-                collection,
-                "First()" | "FirstOrDefault()" | "Single()" | "SingleOrDefault()" | "Last()"
-                | "LastOrDefault()" | "Find()" | "ElementAt()",
-            )) = path.rsplit_once('.')
+            ";" if own_name(path.rsplit_once('.').map_or("", |(list, _)| list)).is_some()
+                && let Some((
+                    collection,
+                    "First()" | "FirstOrDefault()" | "Single()" | "SingleOrDefault()" | "Last()"
+                    | "LastOrDefault()" | "Find()" | "ElementAt()",
+                )) = path.rsplit_once('.')
                 && let Some(Some(element)) =
                     elements.get(collection.rsplit('.').next()?.trim_end_matches("()")) =>
             {
@@ -714,6 +723,18 @@ impl<'t> Words<'t> {
             {
                 let (prefix, step) = (facts::TYPEOF_PREFIX, facts::STEP_SHIFT);
                 Some((format!("{prefix}{path}.{step}"), false))
+            }
+            ";" if awaits => {
+                let (prefix, step) = (facts::TYPEOF_PREFIX, facts::STEP_AWAIT);
+                Some((format!("{prefix}{path}.{step}"), false))
+            }
+            // `var row = found ?? new Row();` has the type of `found`.
+            "?" if self.at(index + 1) == "?" && self.at(index + 2) != "=" => {
+                if path.ends_with("()") {
+                    Some((path, false))
+                } else {
+                    Some((format!("{}{path}", facts::TYPEOF_PREFIX), false))
+                }
             }
             ";" if path.ends_with("()") => Some((path, false)),
             ";" if path.contains('.') || !matches!(&*path, "default" | "null" | "this") => {
@@ -743,53 +764,61 @@ impl<'t> Words<'t> {
         }
     }
 
-    /// The last name of the collection of a `foreach`.
+    /// The collection of a `foreach` that the class itself declares: `rows`, `this.Load()`. The
+    /// `Rows` of another object can hold something else than those of this file.
     fn collection(&self, start: usize) -> Option<&'t str> {
         let mut index = start + usize::from(self.at(start) == "await");
-        loop {
-            if !self.is_word(index) {
-                return None;
-            }
-            let name = self.at(index);
-            index += 1;
-            if self.at(index) == "(" {
-                index = self.behind(index)?;
-            }
-            match self.at(index) {
-                "." => index += 1,
-                ")" => return Some(name),
-                _ => return None,
-            }
+        if self.at(index) == "this" && self.at(index + 1) == "." {
+            index += 2;
         }
+        let name = self.at(index);
+        if !self.is_word(index) {
+            return None;
+        }
+        index += 1;
+        if self.at(index) == "(" {
+            index = self.behind(index)?;
+        }
+        (self.at(index) == ")").then_some(name)
     }
 
-    /// `Model.Rows` of `foreach (var row in Model.Rows.OrderBy(r => r.Id))`.
+    /// `Model.Rows` of `foreach (var row in Model.Rows.OrderBy(r => r.Id))`, `store.Load().#await`
+    /// of `foreach (var row in await store.Load())`.
     fn path(&self, start: usize) -> Option<String> {
         let mut path = String::new();
-        let mut index = start;
+        let awaits = self.at(start) == "await";
+        let mut index = start + usize::from(awaits);
         loop {
             let name = self.at(index);
             if !self.is_word(index) || is_keyword(name) && name != "this" {
                 return None;
             }
             index += 1;
-            if self.at(index) == "(" {
-                if !KEEPS_ITEMS.contains(&name) {
-                    return None;
-                }
+            let called = self.at(index) == "(";
+            if called {
                 index = self.behind(index)?;
-            } else {
+            }
+            if !called || !KEEPS_ITEMS.contains(&name) {
                 if !path.is_empty() {
                     path.push('.');
                 }
                 path.push_str(name);
+                if called {
+                    path.push_str("()");
+                }
             }
             while matches!(self.at(index), "!" | "?") {
                 index += 1;
             }
             match self.at(index) {
                 "." => index += 1,
-                ")" => return (!path.is_empty()).then_some(path),
+                ")" => {
+                    if awaits {
+                        path.push('.');
+                        path.push_str(facts::STEP_AWAIT);
+                    }
+                    return (!path.is_empty()).then_some(path);
+                }
                 _ => return None,
             }
         }
@@ -1080,12 +1109,12 @@ mod tests {
             ),
             (
                 "var a = await s.Open(1, f(2)).Read();",
-                Some(("a", "s.Open().Read()".to_owned())),
+                Some(("a", "typeof:s.Open().Read().#await".to_owned())),
             ),
             ("var a = s.Rows;", Some(("a", "typeof:s.Rows".to_owned()))),
             (
                 "List<Row<A>> rows; var a = x.rows.First(b => b.c);",
-                Some(("a", "Row".to_owned())),
+                Some(("a", "x.rows.First()".to_owned())),
             ),
             ("var a = b + c;", Some(("a", "typeof:b.#shift".to_owned()))),
             ("var a = (b + c) * d;", None),
@@ -1101,7 +1130,7 @@ mod tests {
             ),
             (
                 "List<Row> rows; foreach (var a in x.rows) {}",
-                Some(("a", "Row".to_owned())),
+                Some(("a", "typeof:x.rows.#item".to_owned())),
             ),
             (
                 "Row[] Load(); foreach (var a in Load()) {}",
@@ -1117,6 +1146,10 @@ mod tests {
             ),
             (
                 "foreach (var a in x.Rows.Select(b => b.c)) {}",
+                Some(("a", "typeof:x.Rows.Select().#item".to_owned())),
+            ),
+            (
+                "foreach (var a in x + y) {}",
                 Some(("a", facts::PATTERN_BINDING.to_owned())),
             ),
             (

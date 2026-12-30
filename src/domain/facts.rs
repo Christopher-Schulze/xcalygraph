@@ -655,6 +655,14 @@ pub const STEP_PART: &str = "#part";
     feature = "lang-kotlin"
 ))]
 pub const LAMBDA_RESULT: &str = "=>";
+/// Step of a path of C# that waits: `await store.Load()` gives the row of a `Task<Row>`.
+#[cfg(any(
+    feature = "lang-java",
+    feature = "lang-csharp",
+    feature = "lang-dart",
+    feature = "lang-kotlin"
+))]
+pub const STEP_AWAIT: &str = "#await";
 pub const STEP_INDEX: &str = "#index";
 pub const STEP_INNER: &str = "#some";
 pub const STEP_CLOSURE_PARAMETER: &str = "#arg";

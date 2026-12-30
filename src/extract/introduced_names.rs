@@ -148,6 +148,100 @@ pub(super) fn add(language: FileType, text: &str, spans: &Spans, facts: &mut Fac
     }
 }
 
+/// Keeps the fields of an anonymous class of Java apart from those of the class around it: with
+/// `new Object() { Fox row; }` a `row` is a fox in that body alone.
+#[cfg(feature = "lang-java")]
+pub(super) fn end_with_body(text: &str, spans: &Spans, facts: &mut Facts) {
+    let names = Names::new(
+        Paired::new(text, Lexer::new_java(text.as_bytes())),
+        FileType::Java,
+    );
+    let code = &names.code;
+    let scopes = Scopes::new(spans);
+    // The bodies behind `new Row(..)`.
+    let mut bodies: FastSet<usize> = FastSet::default();
+    for at in 1..code.count() {
+        let made = code.at(at) == "{" && code.at(at - 1) == ")";
+        let Some(open) = made
+            .then(|| code.partner[at - 1] as usize)
+            .filter(|open| *open < at)
+        else {
+            continue;
+        };
+        let mut name = open;
+        for _ in 0..LONGEST_SEARCH {
+            let Some(before) = name.checked_sub(1) else {
+                break;
+            };
+            name = match code.at(before) {
+                "." | "<" | ">" | "," | "?" | "@" | "[" | "]" => before,
+                "new" => {
+                    bodies.insert(at);
+                    break;
+                }
+                _ if code.is_word(before) => before,
+                _ => break,
+            };
+        }
+    }
+    if bodies.is_empty() {
+        return;
+    }
+    let mut found = Vec::new();
+    for at in 1..code.count() {
+        if !code.is_word(at)
+            || !matches!(code.at(at + 1), "=" | ";" | ",")
+            || !bodies.contains(&names.inside[at])
+        {
+            continue;
+        }
+        let close = code.partner[names.inside[at]] as usize;
+        let Some(written) = names.written_type(at) else {
+            continue;
+        };
+        let start = code.start(at);
+        let mut owner = scopes.at(start);
+        while let Some(symbol) = owner.and_then(|owner| facts.symbols.get(owner as usize)) {
+            if symbol.kind().is_type() {
+                break;
+            }
+            owner = symbol.parent;
+        }
+        let plain = |written: &str| written.split('<').next().unwrap_or(written).to_owned();
+        let group = facts
+            .fields
+            .iter_mut()
+            .find(|group| Some(group.owner) == owner);
+        if let Some(group) = group {
+            let taken = (0..group.names.len()).rev().find(|&index| {
+                matches!(&group.names[index], facts::FieldName::Text(name) if name == code.at(at))
+                    && plain(&group.types[index]).ends_with(&plain(written))
+            });
+            if let Some(taken) = taken {
+                group.names.remove(taken);
+                group.types.remove(taken);
+            }
+        }
+        let place = [code.start(names.inside[at]), code.start(close), start].map(u32::try_from);
+        if let [Ok(from), Ok(to), Ok(byte)] = place {
+            found.push(Binding {
+                scope: scopes.at(start),
+                name: code.at(at).into(),
+                type_name: written.into(),
+                line: code.line(at),
+                visibility: Some(from..to),
+                value_byte: byte,
+                declared: true,
+            });
+        }
+    }
+    if !found.is_empty() {
+        facts.fields.retain(|group| !group.names.is_empty());
+        facts.bindings.extend(found);
+        facts.bindings.sort_by_key(|binding| binding.line);
+    }
+}
+
 /// Ends the variables of C, C++ and Objective-C with their block: behind `{ Dog pet; }` the `pet`
 /// of the function is meant again, and the parameter of a lambda is known in its body only.
 #[cfg(any(feature = "lang-c", feature = "lang-cpp", feature = "lang-objc"))]
@@ -268,6 +362,11 @@ impl<'t> Names<'t> {
     /// `typeof:builder(name).tag(1)` for `val row = builder(name).tag(1)`.
     fn value(&self, at: usize) -> Option<String> {
         const LONGEST: usize = 160;
+        if self.language == FileType::CSharp
+            && let Some(value) = self.item(at)
+        {
+            return Some(value);
+        }
         if self.code.at(at + 1) != "=" || !self.code.is_word(at + 2) {
             return None;
         }
@@ -311,6 +410,53 @@ impl<'t> Names<'t> {
         ) && !word.starts_with(|ch: char| ch.is_ascii_digit());
         (plain && text.len() <= LONGEST && !text.contains(['"', '\'', '{']))
             .then(|| format!("{}{text}", facts::TYPEOF_PREFIX))
+    }
+
+    /// An item of a list of C#: `from row in rows`, `rows.TryGetValue(key, out var row)`.
+    fn item(&self, at: usize) -> Option<String> {
+        let item = |path: &str, part: &str| {
+            let (prefix, item) = (facts::TYPEOF_PREFIX, facts::STEP_ITEM);
+            format!("{prefix}{path}.{item}{part}")
+        };
+        if self.code.before(at, 1) == "from" && self.code.at(at + 1) == "in" {
+            let first = at + 2;
+            let mut last = first;
+            while self.code.is_word(last) && self.code.at(last + 1) == "." {
+                last += 2;
+            }
+            let path = self
+                .code
+                .text
+                .get(self.code.start(first)..self.behind(last))?;
+            let plain = self.code.is_word(last)
+                && matches!(
+                    self.code.at(last + 1),
+                    "from" | "group" | "join" | "let" | "orderby" | "select" | "where"
+                );
+            return plain.then(|| item(path, ""));
+        }
+        if self.code.before(at, 1) != "var" || self.code.before(at, 2) != "out" {
+            return None;
+        }
+        let open = self.inside[at];
+        let name = open.checked_sub(1)?;
+        // The values of a dictionary, the items of a queue.
+        let part = match self.code.at(name) {
+            "TryGetValue" | "TryRemove" => format!(".{}1", facts::STEP_PART),
+            "TryDequeue" | "TryPeek" | "TryPop" | "TryTake" => String::new(),
+            _ => return None,
+        };
+        let mut first = name;
+        while first >= 2 && self.code.at(first - 1) == "." && self.code.is_word(first - 2) {
+            first -= 2;
+        }
+        let list = self
+            .code
+            .text
+            .get(self.code.start(first)..self.code.start(name))?
+            .strip_suffix('.')?;
+        let whole = !matches!(self.code.before(first, 1), "." | ")" | "]" | "?");
+        whole.then(|| item(list, &part))
     }
 
     /// The bytes between which the name at `at` stands for a new value.
@@ -842,7 +988,7 @@ mod tests {
             (
                 CSharp,
                 "{ var q = from row in rows select row.Go(); }",
-                &["|in rows select row.Go();"],
+                &["typeof:rows.#item|in rows select row.Go();"],
             ),
             (
                 CSharp,

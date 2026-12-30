@@ -519,7 +519,18 @@ impl Index<'_> {
         let Some(types) = self.enclosing_type_chain(file, scope) else {
             return Ids::new();
         };
-        let mut each = types.iter().map(|&owner| self.members(owner, name));
+        // A static class inside of another one has no object of it.
+        let inside = types
+            .iter()
+            .position(|&class| self.is_static_nested(class))
+            .unwrap_or(types.len());
+        let mut each = types.iter().enumerate().map(|(at, &owner)| {
+            let mut members = self.members(owner, name);
+            if at > inside {
+                members.retain(|&mut member| !self.needs_object(member));
+            }
+            members
+        });
         // The nearest class with the name hides the ones around it; Kotlin goes on outwards when
         // the arguments do not fit.
         let mut found: Ids = if self.file_type(file) == Some(FileType::Kotlin) {
@@ -530,6 +541,41 @@ impl Index<'_> {
         found.sort_unstable();
         found.dedup();
         found
+    }
+
+    /// Whether a nested class can use nothing that belongs to an object of the class around it: each
+    /// one of C#, one of Java that is `static` or no class. The graph does not tell what stands in a
+    /// `companion object` of Kotlin, so nothing is said about a class of it.
+    fn is_static_nested(&self, class: u32) -> bool {
+        let symbol = &self.symbols[class as usize];
+        let nested = self
+            .symbols
+            .get(symbol.parent as usize)
+            .is_some_and(|around| around.kind.is_type());
+        let states = |word: &str| {
+            let head = symbol.signature.split(symbol.name.as_str()).next();
+            head.unwrap_or_default()
+                .split_whitespace()
+                .any(|stated| stated == word)
+        };
+        nested
+            && match self.file_type(symbol.file) {
+                Some(FileType::CSharp) => true,
+                Some(FileType::Java) => symbol.kind != SymKind::Class || states("static"),
+                _ => false,
+            }
+    }
+
+    /// Whether a method runs on an object of its class.
+    fn needs_object(&self, method: u32) -> bool {
+        let symbol = &self.symbols[method as usize];
+        let head = symbol
+            .signature
+            .split(&format!("{}(", symbol.name.as_str()))
+            .next();
+        let head = head.unwrap_or_default();
+        let states = |word: &str| head.split_whitespace().any(|stated| stated == word);
+        symbol.kind == SymKind::Method && !states("static")
     }
 
     /// Type of a field of the enclosing class used without `this`: `None` when the class has no

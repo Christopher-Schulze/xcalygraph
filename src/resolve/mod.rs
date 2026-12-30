@@ -136,7 +136,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 329;
+pub const RESOLVE_VERSION: u32 = 330;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -3312,6 +3312,51 @@ impl<'a> Index<'a> {
             current = symbol.parent;
         }
         None
+    }
+
+    /// The type that the declaration of a plain receiver states: `string` of `string text`.
+    fn written_receiver(&self, file: u32, reference: &Ref, chain: &[&str]) -> Option<String> {
+        let &[head] = chain else {
+            return None;
+        };
+        let whole = |written: &str| {
+            let whole = written.strip_prefix(facts::FULL_TYPE_PREFIX);
+            whole.unwrap_or(written).to_owned()
+        };
+        let bound = self.binding(file, reference.scope, head, reference.line, reference.byte);
+        if let Some(binding) = bound {
+            // `Box<Cell> box` is bound to the cell, which the box may hold.
+            #[cfg(feature = "lang-csharp")]
+            if self.file_type(file) == Some(FileType::CSharp)
+                && let Some(written) = self.written_local(file, binding)
+            {
+                return Some(written);
+            }
+            return binding.declared.then(|| whole(&binding.type_name));
+        }
+        if self.file_type(file) != Some(FileType::CSharp) {
+            return None;
+        }
+        // `template.Format(1)` with a field `string template` of the class, or behind `using static`
+        let around = self.enclosing_type_chain(file, reference.scope);
+        let mut classes = around.unwrap_or_default();
+        classes.extend(self.static_usings(file));
+        let written = classes.iter().find_map(|&class| {
+            #[cfg(feature = "lang-csharp")]
+            if let Some(written) = self.written_field(class, head) {
+                return Some(written);
+            }
+            let field = self.field_types.get(&(class, head)).copied();
+            field.or_else(|| {
+                // `const string template = "{0}";`
+                let constant = *self.members(class, head).first()?;
+                let signature = &self.symbols[constant as usize].signature;
+                let (before, _) = signature.split_once(&format!(" {head}"))?;
+                let constant = before.split_whitespace().any(|word| word == "const");
+                before.rsplit(' ').next().filter(|_| constant)
+            })
+        })?;
+        Some(whole(written))
     }
 
     /// Owning type of `scope` and every enclosing type, innermost first. Nested Java, Kotlin,
@@ -8573,11 +8618,7 @@ impl<'a> Index<'a> {
                 }
             };
             // Declared type of a single receiver variable: selects among extension overloads.
-            let receiver_name = (chain.len() == 1)
-                .then(|| self.binding(file, reference.scope, head, reference.line, reference.byte))
-                .flatten()
-                .filter(|binding| binding.declared)
-                .map(|binding| binding.type_name.as_ref());
+            let receiver_name = self.written_receiver(file, reference, &chain);
             if let Receiver::External = receiver {
                 if rust
                     && let Some(steps) = chains::indexed_steps(qualifier)
@@ -8586,7 +8627,13 @@ impl<'a> Index<'a> {
                     return member;
                 }
                 return self
-                    .extension(file, imports, reference.scope, name, receiver_name)
+                    .extension(
+                        file,
+                        imports,
+                        reference.scope,
+                        name,
+                        receiver_name.as_deref(),
+                    )
                     .unwrap_or(Outcome::External);
             }
             if let Receiver::Known(types, confidence) = receiver {
@@ -8819,6 +8866,11 @@ impl<'a> Index<'a> {
                     let owner = types
                         .first()
                         .map(|&owner| self.symbols[owner as usize].name.as_str());
+                    // The box of `Box<Cell> box`, not the cell.
+                    let written = (self.file_type(file) == Some(FileType::CSharp))
+                        .then(|| self.written_receiver(file, reference, &chain))
+                        .flatten();
+                    let owner = written.as_deref().or(owner);
                     return self
                         .extension(file, imports, reference.scope, name, owner)
                         .unwrap_or(Outcome::Unresolved);
@@ -8839,12 +8891,19 @@ impl<'a> Index<'a> {
             && self
                 .binding(file, reference.scope, head, reference.line, reference.byte)
                 .is_none();
-        let written_receiver = (self.file_type(file) == Some(FileType::Kotlin))
-            .then(|| kotlin_receiver_type(qualifier))
-            .flatten();
+        let written_receiver = match self.file_type(file) {
+            Some(FileType::Kotlin) => kotlin_receiver_type(qualifier).map(str::to_owned),
+            Some(FileType::CSharp) => self.written_receiver(file, reference, &chain),
+            _ => None,
+        };
         if !static_call
-            && let Some(extension) =
-                self.extension(file, imports, reference.scope, name, written_receiver)
+            && let Some(extension) = self.extension(
+                file,
+                imports,
+                reference.scope,
+                name,
+                written_receiver.as_deref(),
+            )
         {
             return extension;
         }
@@ -9755,6 +9814,23 @@ impl<'a> Index<'a> {
             {
                 return self.php_item(file, imports, scope, binding, path.trim_end_matches('.'));
             }
+        }
+        // Without the value flow `await` changes nothing.
+        #[cfg(feature = "lang-csharp")]
+        if let Some(path) = binding.type_name.strip_prefix(facts::TYPEOF_PREFIX)
+            && let Some(path) = path
+                .strip_suffix(facts::STEP_AWAIT)
+                .and_then(|path| path.strip_suffix('.'))
+        {
+            let plain = Binding {
+                type_name: if path.ends_with("()") {
+                    path.into()
+                } else {
+                    format!("{}{path}", facts::TYPEOF_PREFIX).into()
+                },
+                ..binding.clone()
+            };
+            return self.binding_type(file, imports, scope, &plain);
         }
         if let Some(expression) = binding.type_name.strip_prefix(facts::TYPEOF_PREFIX) {
             if let Some(path) = expression

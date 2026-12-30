@@ -143,6 +143,8 @@ mod julia_values;
 mod kotlin_routes;
 #[cfg(feature = "lang-kotlin")]
 mod kotlin_values;
+#[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+mod lambda_results;
 pub mod lang;
 #[cfg(feature = "lang-commonlisp")]
 mod lisp_forms;
@@ -289,7 +291,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 391;
+const EXTRACTION_VERSION: u32 = 392;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -827,6 +829,8 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
             call_arguments::add_names(file_type, &text, &texts, &spans, &mut facts);
             #[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
             written_types::add(&text, &texts, &spans, &mut facts);
+            #[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+            lambda_results::add(file_type, &text, &mut facts);
         }
         call_arguments::add(file_type, &text, &texts, &spans, &mut facts);
         call_arguments::add_parameters(&text, &spans, &mut facts);
@@ -1101,6 +1105,10 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         language @ (FileType::Java | FileType::CSharp | FileType::Kotlin | FileType::Swift),
     ) = record.file_type
     {
+        #[cfg(feature = "lang-java")]
+        if language == FileType::Java {
+            introduced_names::end_with_body(&String::from_utf8_lossy(content), &spans, &mut facts);
+        }
         // After every reader of types: what none of them has typed hides the names around it.
         introduced_names::add(
             language,

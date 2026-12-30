@@ -51,6 +51,32 @@ thread_local! {
     static FLOW: RefCell<Flow> = RefCell::default();
 }
 
+/// Where a path stands: in the brackets of a call, behind `var row =`, in front of a call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Argument,
+    Value,
+    Receiver,
+}
+
+/// In front of the forms of a call whose lambdas are asked for what they take.
+const ASKED: char = '!';
+
+/// Whether the last type argument of a functional type is its result.
+fn gives_its_last(head: &str) -> bool {
+    matches!(
+        head,
+        "BiFunction"
+            | "BinaryOperator"
+            | "Callable"
+            | "Converter"
+            | "Func"
+            | "Function"
+            | "Supplier"
+            | "UnaryOperator"
+    )
+}
+
 /// Type parameters with what they stand for.
 type Variables<'t> = Vec<(&'t str, String)>;
 
@@ -82,7 +108,18 @@ fn element(value: &str) -> Option<String> {
             Some(format!("KeyValuePair<{key},{value}>"))
         }
         [key, value] if head.ends_with("Map") => Some(format!("Entry<{key},{value}>")),
+        [_, item] if head.ends_with("Grouping") => known(item),
         _ => None,
+    }
+}
+
+/// `Row` of `Task<Row>`, which `await` waits for; any other value stays.
+fn waited(value: String) -> Option<String> {
+    let (head, arguments) = parts(&value);
+    match arguments.as_slice() {
+        [one] if matches!(head, "Task" | "ValueTask") => known(one),
+        [] if matches!(head, "Task" | "ValueTask") => None,
+        _ => Some(value),
     }
 }
 
@@ -488,6 +525,158 @@ impl Index<'_> {
         })
     }
 
+    /// The call `name` of a path that is made on the result of `before`: the first one behind the
+    /// start of a value, the last one in front of the call whose receiver the path is.
+    fn called_in(place: Place, byte: u32, before: Option<u32>, name: &str) -> Option<u32> {
+        const NEAR: usize = 16;
+        FLOW.with_borrow(|flow| {
+            let places = flow.named.get(name)?;
+            let made = |at: &&u32| flow.calls.get(at).is_some_and(|call| call.before == before);
+            let found = if place == Place::Value {
+                let first = places.partition_point(|&at| at < byte);
+                places[first..].iter().take(NEAR).find(made)
+            } else {
+                let last = places.partition_point(|&at| at < byte);
+                places[..last].iter().rev().take(NEAR).find(made)
+            };
+            found.copied()
+        })
+    }
+
+    /// What the lambda or method gives that a call of Java or C# takes as its argument `argument`.
+    fn argument_gives(
+        &self,
+        (file, imports, reference): (u32, &Imports, &Ref),
+        argument: usize,
+    ) -> Option<String> {
+        let _guard = super::DepthGuard::enter()?;
+        let name = format!("{}{argument}", facts::LAMBDA_RESULT);
+        let line = self.written_at(file, reference.byte, &name)?;
+        let path = line.splitn(3, ':').nth(2)?;
+        let Some((class, method)) = path.split_once("::") else {
+            return self.flow_placed(file, imports, reference, &line);
+        };
+        if matches!(class, "this" | "super") {
+            return self.flow_bare((file, imports, reference), method, "");
+        }
+        let class = self.flow_type((file, reference.scope), class, &Vec::new(), 0)?;
+        if method == "new" {
+            return Some(class);
+        }
+        self.flow_call((file, imports, reference), &class, method, "")
+    }
+
+    /// What a method of the platform gives whose result its arguments decide: `rows.map(row ->
+    /// row.page())`, `Task.Run(() => new Row())`, `List.of(row)`.
+    fn flow_given(
+        &self,
+        place: (u32, &Imports, &Ref),
+        value: &str,
+        name: &str,
+        forms: &str,
+    ) -> Option<String> {
+        let (file, imports, reference) = place;
+        let (_, forms) = super::overloads::stated_types(forms).unwrap_or(("", forms));
+        let form = |argument: usize| forms.split(',').nth(argument).filter(|it| !it.is_empty());
+        let argument = |at: usize| self.flow_form(file, imports, reference, form(at)?);
+        let gives = |at: usize| {
+            self.argument_gives(place, at).or_else(|| {
+                // `rows.Select(Convert)`
+                let method = form(at)?.strip_prefix('@')?;
+                let plain = !method.contains(['.', '(', '[']);
+                plain.then(|| self.flow_bare(place, method, ""))?
+            })
+        };
+        let any = |value: Option<String>| value.unwrap_or_else(|| "?".to_owned());
+        let (head, arguments) = parts(value);
+        if arguments.is_empty() {
+            return match (head, name) {
+                ("Task", "Run") => {
+                    let given = gives(0)?;
+                    let waits = parts(&given).0 == "Task";
+                    Some(if waits {
+                        given
+                    } else {
+                        format!("Task<{given}>")
+                    })
+                }
+                ("Task" | "ValueTask", "FromResult") => Some(format!("Task<{}>", argument(0)?)),
+                ("Task", "WhenAll") => {
+                    let task = element(&argument(0)?)?;
+                    Some(format!("Task<{}[]>", waited(task)?))
+                }
+                ("CompletableFuture", "supplyAsync") => {
+                    Some(format!("CompletableFuture<{}>", gives(0)?))
+                }
+                ("CompletableFuture", "completedFuture") => {
+                    Some(format!("CompletableFuture<{}>", argument(0)?))
+                }
+                ("Optional", "of" | "ofNullable") => Some(format!("Optional<{}>", argument(0)?)),
+                ("Stream", "of") | ("List" | "Set", "of") => {
+                    let one = argument(0)?;
+                    let one = one.strip_suffix("[]").unwrap_or(&one);
+                    Some(format!("{head}<{one}>"))
+                }
+                ("List" | "Set", "copyOf") => Some(format!("{head}<{}>", element(&argument(0)?)?)),
+                ("Arrays", "asList" | "stream") => {
+                    let one = argument(0)?;
+                    let one = one.strip_suffix("[]").unwrap_or(&one);
+                    let list = if name == "stream" { "Stream" } else { "List" };
+                    Some(format!("{list}<{one}>"))
+                }
+                ("Collections", "singletonList" | "singleton") => {
+                    Some(format!("List<{}>", argument(0)?))
+                }
+                ("Stream", "generate") => Some(format!("Stream<{}>", gives(0)?)),
+                _ => None,
+            };
+        }
+        if let (true, [_]) = (
+            matches!(head, "Optional" | "CompletableFuture"),
+            &arguments[..],
+        ) {
+            return match name {
+                "map" | "thenApply" | "thenApplyAsync" => Some(format!("{head}<{}>", gives(0)?)),
+                "flatMap" | "thenCompose" => gives(0),
+                _ => None,
+            };
+        }
+        let one = element(value)?;
+        let list = if value.ends_with("[]") || !head.starts_with("Stream") {
+            "IEnumerable"
+        } else {
+            "Stream"
+        };
+        match name {
+            "map" | "mapToObj" | "Select" => Some(format!("{list}<{}>", gives(0)?)),
+            "flatMap" => Some(format!("{list}<{}>", element(&gives(0)?)?)),
+            // `SelectMany(row => row.Pages, (row, page) => page)`
+            "SelectMany" => match gives(1) {
+                Some(given) => Some(format!("{list}<{given}>")),
+                None => Some(format!("{list}<{}>", element(&gives(0)?)?)),
+            },
+            "Zip" => Some(format!("{list}<{}>", gives(1)?)),
+            "Aggregate" if form(0).is_some() && form(1).is_none() => Some(one),
+            "GroupBy" if form(0).is_some() && form(1).is_none() => {
+                Some(format!("{list}<IGrouping<{},{one}>>", any(gives(0))))
+            }
+            "ToDictionary" if form(0).is_some() => {
+                let held = if form(1).is_some() { gives(1)? } else { one };
+                Some(format!("Dictionary<{},{held}>", any(gives(0))))
+            }
+            "ToLookup" if form(0).is_some() && form(1).is_none() => {
+                Some(format!("Dictionary<{},IEnumerable<{one}>>", any(gives(0))))
+            }
+            "collect" => match form(0)?.strip_prefix('@')?.rsplit('.').next()? {
+                "toList()" | "toUnmodifiableList()" => Some(format!("List<{one}>")),
+                "toSet()" | "toUnmodifiableSet()" => Some(format!("Set<{one}>")),
+                "joining()" => Some("String".to_owned()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// What the lambda of the call `name` at `byte` gives back, or of the first one behind it.
     fn lambda_given(
         &self,
@@ -522,11 +711,11 @@ impl Index<'_> {
             line,
             ..reference.clone()
         };
-        self.flow_path(file, imports, &inside, path)
+        self.flow_item((file, imports, &inside), path)
     }
 
     /// The type of a local name with its arguments.
-    fn written_local(&self, file: u32, binding: &Binding) -> Option<String> {
+    pub(super) fn written_local(&self, file: u32, binding: &Binding) -> Option<String> {
         self.written_at(file, binding.value_byte, binding.name.as_str())
     }
 
@@ -929,7 +1118,7 @@ impl Index<'_> {
     }
 
     /// The type of a field with its arguments.
-    fn written_field(&self, class: u32, name: &str) -> Option<&str> {
+    pub(super) fn written_field(&self, class: u32, name: &str) -> Option<&str> {
         let fields = self.written_fields.get_or_init(|| {
             let mut fields = HashMap::default();
             for (file, surface) in self.input.surfaces.iter().enumerate() {
@@ -1041,6 +1230,10 @@ impl Index<'_> {
                 self.flow_unify(record.file, first, receiver, &own, &mut found);
             }
         }
+        let (asked, forms) = match forms.strip_prefix(ASKED) {
+            Some(forms) => (true, forms),
+            None => (false, forms),
+        };
         let (types, forms) = super::overloads::stated_types(forms).unwrap_or(("", forms));
         // `Get<Row>()`
         let stated: Vec<&str> = types.split(' ').skip(1).collect();
@@ -1052,10 +1245,21 @@ impl Index<'_> {
             }
         } else {
             let forms = forms.split(',').filter(|form| !form.is_empty());
-            for (parameter, form) in parameters.iter().zip(forms) {
+            for (at, (parameter, form)) in parameters.iter().zip(forms).enumerate() {
                 let written =
                     super::overloads::written_type(parameter, self.names_first(record.file));
                 if !own.iter().any(|name| written.contains(name)) {
+                    continue;
+                }
+                if form.starts_with("->") {
+                    // `R` of `Function<T, R>` is what the lambda gives.
+                    let (head, types) = parts(written.trim_end_matches('?'));
+                    let result = types.last().filter(|_| gives_its_last(head));
+                    if let Some(result) = result.filter(|_| !asked)
+                        && let Some(value) = self.argument_gives(place, at)
+                    {
+                        self.flow_unify(record.file, result, &value, &own, &mut found);
+                    }
                     continue;
                 }
                 if let Some(value) = self.flow_form(file, imports, reference, form) {
@@ -1130,7 +1334,13 @@ impl Index<'_> {
             }
             return self.flow_type((file, reference.scope), written, &Vec::new(), 0);
         }
-        self.flow_steps(file, imports, reference, form.strip_prefix('@')?, true)
+        self.flow_steps(
+            file,
+            imports,
+            reference,
+            form.strip_prefix('@')?,
+            Place::Argument,
+        )
     }
 
     /// The value of `store.rows[].name()`.
@@ -1141,7 +1351,7 @@ impl Index<'_> {
         reference: &Ref,
         path: &str,
     ) -> Option<String> {
-        self.flow_steps(file, imports, reference, path, false)
+        self.flow_steps(file, imports, reference, path, Place::Receiver)
     }
 
     /// The value of a path in front of a call, or of an `argument` of it.
@@ -1151,14 +1361,27 @@ impl Index<'_> {
         imports: &Imports,
         reference: &Ref,
         path: &str,
-        argument: bool,
+        place_of_path: Place,
     ) -> Option<String> {
         let _guard = super::DepthGuard::enter()?;
         // The arguments of a call in the path stand behind it.
+        let follows = matches!(
+            self.file_type(file),
+            Some(FileType::Java | FileType::CSharp)
+        );
+        // The call in front of the next one; nothing once one was not found.
+        let chain = std::cell::Cell::new(Some(None));
         let called = |name: &str| {
-            let byte = argument
-                .then(|| self.inner_call(file, reference.byte, name))
-                .flatten();
+            let byte = if place_of_path == Place::Argument {
+                self.inner_call(file, reference.byte, name)
+            } else {
+                let before = chain.get().filter(|_| follows);
+                let found = before.and_then(|before| {
+                    Self::called_in(place_of_path, reference.byte, before, name)
+                });
+                chain.set(found.map(Some));
+                found
+            };
             byte.map(|byte| Ref {
                 byte,
                 ..reference.clone()
@@ -1176,6 +1399,21 @@ impl Index<'_> {
             && body.ends_with('}')
         {
             return self.flow_type((file, reference.scope), &made[..open], &Vec::new(), 0);
+        }
+        // `(await store.Load()).Page` of C#
+        if let Some(waits) = path.strip_prefix("(await ")
+            && let Some(close) = super::chains::closing(path.as_bytes(), 0, b'(', b')')
+        {
+            let inner = &waits[..close - "(await ".len()];
+            let mut value =
+                waited(self.flow_steps(file, imports, reference, inner, place_of_path)?)?;
+            for name in path[close + 1..].split('.').filter(|name| !name.is_empty()) {
+                value = match name.strip_suffix("()") {
+                    Some(name) => self.flow_call((file, imports, reference), &value, name, "")?,
+                    None => self.flow_field(&value, name)?,
+                };
+            }
+            return Some(value);
         }
         // `(pet as Fox).dog` of Kotlin
         if self.is_kotlin(file)
@@ -1529,6 +1767,15 @@ impl Index<'_> {
             .filter(|above| class_of(above).is_none())
             .find_map(|above| platform_member(above, name, true))
             .or_else(|| {
+                let follows = matches!(
+                    self.file_type(file),
+                    Some(FileType::Java | FileType::CSharp)
+                );
+                let above = follows.then(|| self.flow_above(value))?;
+                let mut above = above.iter().filter(|above| class_of(above).is_none());
+                above.find_map(|above| self.flow_given(place, above, name, forms))
+            })
+            .or_else(|| {
                 let (types, _) = super::overloads::stated_types(forms)?;
                 let (_, stated) = types.split_once(' ')?;
                 let (file, _, reference) = place;
@@ -1604,6 +1851,10 @@ impl Index<'_> {
                 .unwrap_or(written);
             return self.flow_type((file, binding.scope), written, &Vec::new(), 0);
         }
+        // `var rows = new List<Row>()`
+        if let Some(kept) = self.written_local(file, binding) {
+            return self.flow_type((file, binding.scope), &kept, &Vec::new(), 0);
+        }
         if let Some(path) = written.strip_prefix(facts::TYPEOF_PREFIX) {
             return self.flow_item((file, imports, &before), path);
         }
@@ -1611,7 +1862,7 @@ impl Index<'_> {
             return None;
         }
         if written.contains(['(', '.']) {
-            return self.flow_path(file, imports, &before, written);
+            return self.flow_steps(file, imports, &before, written, Place::Value);
         }
         self.flow_type((file, binding.scope), written, &Vec::new(), 0)
     }
@@ -1623,9 +1874,12 @@ impl Index<'_> {
             .rsplit_once('.')
             .filter(|(_, step)| step.starts_with('#'))
         else {
-            return self.flow_path(file, imports, reference, path);
+            return self.flow_steps(file, imports, reference, path, Place::Value);
         };
         let value = self.flow_item(place, whole)?;
+        if step == facts::STEP_AWAIT {
+            return waited(value);
+        }
         if step == facts::STEP_SHIFT {
             let class = class_of(&value)?;
             return (self.symbols[class as usize].kind == SymKind::Enum).then_some(value);
@@ -1699,7 +1953,8 @@ impl Index<'_> {
         } else {
             Ids::from_slice(&[target])
         };
-        let forms = self.flow_forms(file, byte);
+        // What the lambda gives is not asked for what it takes.
+        let forms = format!("{ASKED}{}", self.flow_forms(file, byte));
         let mut found = callables.iter().filter_map(|&callable| {
             let record = &self.symbols[callable as usize];
             let header = self.header(callable);
@@ -1736,7 +1991,7 @@ impl Index<'_> {
                     self.names_first(record.file),
                 )
             };
-            let variables = self.flow_called(around, callable, receiver.as_deref(), forms);
+            let variables = self.flow_called(around, callable, receiver.as_deref(), &forms);
             let home = (
                 record.file,
                 Some(callable - self.base[record.file as usize]),
@@ -1958,7 +2213,7 @@ impl Index<'_> {
         reference: &Ref,
         path: &str,
     ) -> Option<(&'static str, u32)> {
-        let value = self.flow_steps(file, imports, reference, path, true)?;
+        let value = self.flow_steps(file, imports, reference, path, Place::Argument)?;
         let arrays = &value[value.trim_end_matches("[]").len()..];
         let head = head(&value[..value.len() - arrays.len()]);
         let (name, class) = match head.strip_prefix('#') {

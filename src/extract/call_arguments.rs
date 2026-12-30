@@ -264,7 +264,11 @@ pub(super) fn add_parameters(source: &str, spans: &Spans, facts: &mut Facts) {
         };
         // A header that ends before the limit is whole.
         let near = &text.as_bytes()[..text.len().min(SIGNATURE)];
-        if memchr::memchr2(b'{', b';', near).is_some() && !symbol.signature.contains('…') {
+        let clause = bounds(text, &symbol.name).filter(|_| !symbol.signature.contains(" where "));
+        if clause.is_none()
+            && memchr::memchr2(b'{', b';', near).is_some()
+            && !symbol.signature.contains('…')
+        {
             continue;
         }
         let list = list_open(text, &symbol.name)
@@ -273,22 +277,44 @@ pub(super) fn add_parameters(source: &str, spans: &Spans, facts: &mut Facts) {
             continue;
         };
         let list = tidy_brackets(&facts::normalize_space(&without_comments(list)));
-        if symbol.signature.contains(&list) {
+        if clause.is_none() && symbol.signature.contains(&list) {
             continue;
         }
+        let clause = clause.map_or_else(String::new, |clause| format!(" {clause}"));
         let head = list_open(&symbol.signature, &symbol.name)
             .map_or(symbol.name.as_str(), |open| &symbol.signature[..open]);
         if let Ok(index) = u32::try_from(index) {
             added.push(SourceIdentity {
                 kind: SourceIdentityKind::Parameters,
                 index,
-                identity: format!("{head}{list}"),
+                identity: format!("{head}{list}{clause}"),
             });
         }
     }
     if !added.is_empty() {
         push_all(facts, added);
     }
+}
+
+/// `where T : IRow` behind the parameters of a method of C#, which mostly has a line of its own.
+fn bounds(text: &str, name: &str) -> Option<String> {
+    const LONGEST: usize = 1024;
+    let near = &text[..text.len().min(LONGEST)
+        - (0..4)
+            .find(|less| text.is_char_boundary(text.len().min(LONGEST) - less))
+            .unwrap_or_default()];
+    let end = near.find("where ").and_then(|at| {
+        let ends = ["{", ";", "=>"]
+            .iter()
+            .filter_map(|sign| near[at..].find(sign));
+        ends.min().map(|end| at + end)
+    })?;
+    let open = list_open(near, name)?;
+    let behind = open + brackets(near.get(open..end)?)?;
+    let clause = near.get(behind..end)?.trim();
+    clause
+        .starts_with("where ")
+        .then(|| facts::normalize_space(clause))
 }
 
 /// Adds for each class of C# the types that become another one without a cast, a line
@@ -1057,6 +1083,8 @@ impl<'t> Arrays<'t> {
             Some(array) if read == 0 && behind.is_empty() => {
                 format!("={}{}", array.element, "[]".repeat(array.brackets))
             }
+            // `rows[0]` of a list, which its declaration tells.
+            None => form.to_owned(),
             Some(_) if read == 0 && matches!(behind, "length" | "Length") => "=int".to_owned(),
             Some(_) if read == 0 && behind == "AsSpan()" => "=Span".to_owned(),
             _ => "?".to_owned(),
@@ -2461,7 +2489,8 @@ mod tests {
         for (scope, form, expected) in [
             (0, "@a", "=int[]"),
             (1, "@a", "@a"),
-            (1, "@a[]", "?"),
+            // No array here: its declaration tells whether it is a list.
+            (1, "@a[]", "@a[]"),
             (0, "@a[]", "=int"),
             (1, "@b[]", "?"),
             (1, "@b[][].c()", "@b.c()"),

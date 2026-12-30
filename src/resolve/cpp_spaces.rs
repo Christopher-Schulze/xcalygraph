@@ -234,7 +234,7 @@ impl<'a> Index<'a> {
                 used.first <= lines.1
                     && lines.0 <= used.last
                     && if used.whole {
-                        joined(used.path, name) == full
+                        ends_with_path(full, &joined(used.path, name))
                     } else {
                         last_name(used.path) == name && ends_with_path(full, used.path)
                     }

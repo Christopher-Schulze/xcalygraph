@@ -8,6 +8,8 @@ use super::{HashMap, Imports, Index, NONE, Outcome, Target};
 use crate::domain::facts::{self, Binding, Facts, Ref, SourceIdentityKind, SymKind};
 use crate::domain::filetype::FileType;
 use crate::domain::graph::Confidence;
+#[cfg(feature = "lang-csharp")]
+use crate::extract::call_arguments::csharp_type;
 
 /// Namespace prefixes of the platform: never external dependencies.
 const PLATFORM: [&str; 3] = ["System", "Microsoft", "Windows"];
@@ -50,6 +52,42 @@ pub(super) fn extended_type(signature: &str) -> Option<&str> {
         .next()?
         .rsplit('.')
         .next()
+}
+
+/// Types of .NET that nothing extends.
+#[cfg(feature = "lang-csharp")]
+const BASIC: [&str; 12] = [
+    "DateTime",
+    "DateTimeOffset",
+    "Guid",
+    "String",
+    "TimeSpan",
+    "Type",
+    "Uri",
+    "boolean",
+    "decimal",
+    "double",
+    "int",
+    "long",
+];
+
+/// Whether a type of .NET is a list of items by its name.
+#[cfg(feature = "lang-csharp")]
+fn is_listed(name: &str) -> bool {
+    let lists = [
+        "[]",
+        "Array",
+        "Collection",
+        "Dictionary",
+        "Enumerable",
+        "Grouping",
+        "List",
+        "Lookup",
+        "Queue",
+        "Set",
+        "Stack",
+    ];
+    lists.iter().any(|list| name.contains(list))
 }
 
 /// The type of the parameter of a lambda that a method takes as its argument `argument`.
@@ -456,11 +494,50 @@ impl Index<'_> {
     }
 
     /// Whether a class declares a method of that name: a receiver of unknown type may have it.
+    #[cfg(feature = "lang-csharp")]
+    /// Whether an extension serves a receiver of another type than the one it names: a type above
+    /// it, a type parameter or, for a list of .NET, what all lists are.
+    fn can_extend_type(&self, file: u32, extension: u32, receiver: &str) -> bool {
+        let symbol = &self.symbols[extension as usize];
+        let Some(extended) = extended_type(&symbol.signature) else {
+            return true;
+        };
+        let variables = super::overloads::csharp_variables(&symbol.signature, &symbol.name);
+        if variables.contains(&extended) || csharp_type(extended) == "Object" {
+            return true;
+        }
+        let own = self.resolve_type(file, None, None, receiver);
+        if let Some((types, _)) = own {
+            // What the project does not show above a class stands in its head.
+            return types.iter().any(|&class| {
+                self.declaring_types(class).into_iter().any(|above| {
+                    let symbol = &self.symbols[above as usize];
+                    *symbol.name == *extended
+                        || crate::domain::places::places(&symbol.signature, extended)
+                            .next()
+                            .is_some()
+                })
+            });
+        }
+        !self.types_by_name.contains_key(extended)
+            && !BASIC.contains(&csharp_type(extended))
+            && (!is_listed(extended) || is_listed(receiver))
+    }
+
+    #[cfg(any(
+        feature = "lang-java",
+        feature = "lang-csharp",
+        feature = "lang-kotlin",
+        feature = "lang-scala",
+        feature = "lang-groovy",
+        feature = "lang-dart"
+    ))]
     pub(super) fn instance_method_named(&self, name: &str) -> bool {
         self.by_name.get(name).into_iter().flatten().any(|&method| {
             let symbol = &self.symbols[method as usize];
             symbol.kind == SymKind::Method
                 && !symbol.signature.contains("(this ")
+                && !symbol.signature.contains("static ")
                 && self.file_type(symbol.file) == Some(FileType::CSharp)
         })
     }
@@ -810,6 +887,18 @@ impl Index<'_> {
 
     /// C# extension methods `name` with a `this` parameter in a namespace visible from the file,
     /// narrowed by the receiver's declared type when known.
+    #[cfg(not(feature = "lang-csharp"))]
+    pub(super) fn csharp_extension(
+        &self,
+        _file: u32,
+        _imports: &Imports,
+        _name: &str,
+        _receiver: Option<&str>,
+    ) -> Option<Outcome> {
+        None
+    }
+
+    #[cfg(feature = "lang-csharp")]
     pub(super) fn csharp_extension(
         &self,
         file: u32,
@@ -852,7 +941,30 @@ impl Index<'_> {
             proven = !matching.is_empty();
             if proven {
                 candidates = matching;
+            } else {
+                candidates.retain(|candidate| self.can_extend_type(file, *candidate, receiver));
             }
+        } else if self.by_name.get(name).into_iter().flatten().any(|&method| {
+            let symbol = &self.symbols[method as usize];
+            let module = self.module_of(symbol.file);
+            symbol.kind == SymKind::Method
+                && !symbol.signature.contains("(this ")
+                && !symbol.signature.contains("static ")
+                && self.file_type(symbol.file) == Some(FileType::CSharp)
+                && (module == own
+                    || imports.globs.contains(&module)
+                    || imports.modules.contains(&module))
+        }) {
+            // `row.Go()` of an unknown row is no `Go(this string text)` where rows have a `Go`.
+            let common = |&candidate: &u32| {
+                let signature = &self.symbols[candidate as usize].signature;
+                extended_type(signature).is_some_and(|extended| {
+                    !self.types_by_name.contains_key(extended)
+                        && !super::overloads::csharp_variables(signature, name).contains(&extended)
+                        && (BASIC.contains(&csharp_type(extended)) || is_listed(extended))
+                })
+            };
+            candidates.retain(|candidate| !common(candidate));
         }
         candidates.sort_unstable();
         candidates.dedup();
