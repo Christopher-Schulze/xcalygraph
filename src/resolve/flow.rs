@@ -1193,29 +1193,6 @@ impl Index<'_> {
         self.flow_placed(record.file, imports, &around, value)
     }
 
-    /// The type of a field with its arguments.
-    pub(super) fn written_field(&self, class: u32, name: &str) -> Option<&str> {
-        let fields = self.written_fields.get_or_init(|| {
-            let mut fields = HashMap::default();
-            for (file, surface) in self.input.surfaces.iter().enumerate() {
-                let lines = surface.as_ref().and_then(|surface| {
-                    surface.source_identity(facts::SourceIdentityKind::WrittenFields, 0)
-                });
-                for line in lines.unwrap_or_default().lines() {
-                    let mut parts = line.split('\t');
-                    if let (Some(class), Some(name), Some(written)) =
-                        (parts.next(), parts.next(), parts.next())
-                        && let Ok(class) = class.parse::<u32>()
-                    {
-                        fields.insert((self.base[file] + class, name), written);
-                    }
-                }
-            }
-            fields
-        });
-        fields.get(&(class, name)).copied()
-    }
-
     /// What a method gives that was called on `receiver`, `forms` being the arguments.
     fn flow_result(
         &self,

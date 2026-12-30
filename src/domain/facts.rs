@@ -797,6 +797,45 @@ pub const XAML_NAME: &str = "silphscope:xaml:";
 /// Symbol identity of a function that only the block around it sees, followed by `start:end`.
 pub const BLOCK_LOCAL: &str = "block:";
 
+/// How a line of [`SourceIdentityKind::WrittenLocals`] of a Rust file takes its value apart.
+#[cfg(feature = "lang-rust")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RustValueKind {
+    /// `let PATTERN = VALUE`, an arm of a `match`.
+    Value,
+    /// `for PATTERN in VALUE`.
+    Loop,
+    /// `VALUE |PATTERNS| ..`: the value is the call up to the closure.
+    Closure,
+    /// `NAME = VALUE`: more of what a name holds.
+    Held,
+    /// `NAME.push(VALUE)`: an item of what a name holds.
+    Item,
+}
+
+#[cfg(feature = "lang-rust")]
+impl RustValueKind {
+    const SIGNS: [(Self, &str); 5] = [
+        (Self::Value, "="),
+        (Self::Loop, "in"),
+        (Self::Closure, "|"),
+        (Self::Held, "+"),
+        (Self::Item, "+["),
+    ];
+
+    pub fn sign(self) -> &'static str {
+        Self::SIGNS
+            .iter()
+            .find(|(kind, _)| *kind == self)
+            .map_or("", |(_, sign)| sign)
+    }
+
+    pub fn of(sign: &str) -> Option<Self> {
+        let found = Self::SIGNS.iter().find(|(_, known)| *known == sign)?;
+        Some(found.0)
+    }
+}
+
 /// Kind of local fact with a complete source-backed identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
@@ -937,7 +976,8 @@ pub enum SourceIdentityKind {
     /// File-level lines `class, name, type` of fields of Java and C# whose type has arguments
     /// (`src/extract/written_types.rs`).
     WrittenFields,
-    /// File-level lines `byte, name, type` of such local names, which no other file sees.
+    /// File-level lines `byte, name, type` of such local names, which no other file sees. Of a Rust
+    /// file: lines `line, at, from, to, kind, pattern, value` (`src/extract/rust_values.rs`).
     WrittenLocals,
     /// The header of a method of Java, C#, Kotlin, Scala or Groovy whose signature had to be
     /// shortened (`src/extract/call_arguments.rs`), by the index of its symbol.

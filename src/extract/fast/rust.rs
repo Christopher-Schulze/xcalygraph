@@ -6972,6 +6972,8 @@ pub fn extract(
     };
     parser.push_generated_functions();
     let mut parsed = parser.assemble(path)?;
+    let tokens = std::mem::take(&mut parser.toks);
+    crate::extract::rust_values::add(text, tokens.into_iter(), &mut parsed);
     if capture_sql {
         crate::extract::sql::embedded_from_literals(text, &literals, &mut parsed.facts);
     }

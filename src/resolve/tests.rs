@@ -4636,6 +4636,8 @@ pub fn by_error(value: Result<Entry, Failure>) -> Option<u32> {
             ("by_result", "crate::Failure::rank"),
             ("by_value", "crate::Entry::rank"),
             ("compare", "crate::Entry::rank"),
+            // The own `map_or_else` hands a `Key` over.
+            ("custom", "crate::Key::rank"),
             ("fallback", "crate::Failure::rank"),
             ("keep", "crate::Entry::rank"),
             ("keep", "crate::Key::rank"),

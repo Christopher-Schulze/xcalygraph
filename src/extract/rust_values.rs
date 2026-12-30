@@ -1,0 +1,946 @@
+//! What `crate::resolve::rust_flow` follows in a Rust file: the text of the value behind each name
+//! that a `let`, a pattern, a loop or a closure introduces. The bindings of the readers keep the
+//! head of a call or a type; here stands what is written, with arguments and closures.
+//!
+//! A line is `line\tat\tfrom\tto\tkind\tpattern\tvalue`: where the pattern stands, where its names
+//! hold, how the value is taken apart, and both texts. A value with an open bracket is the call
+//! that takes the closure whose parameters the pattern lists.
+
+use super::constant_reads::Scopes;
+use super::engine::{Parsed, Spans};
+use super::fast::lexer::{Tok, Token};
+use super::paired::Paired;
+use crate::domain::facts::{
+    self, Binding, Facts, RefKind, RustValueKind, SourceIdentity, SourceIdentityKind, SymKind,
+};
+use crate::domain::hash::{FastMap, FastSet};
+use std::ops::Range;
+
+/// Characters of a value or pattern that is kept.
+const LONGEST: usize = 400;
+/// Tokens of a pattern, and of the path in front of a call.
+const PATTERN: usize = 96;
+
+struct Line {
+    at: usize,
+    holds: Range<usize>,
+    kind: RustValueKind,
+    pattern: Range<usize>,
+    value: Range<usize>,
+}
+
+struct Reader<'t> {
+    code: Paired<'t>,
+    /// The bracket around each open one, by nesting; filled while the file is read.
+    around: Vec<usize>,
+    lines: Vec<Line>,
+}
+
+/// Adds the lines of a file whose words are `tokens`: the fast reader has them at hand.
+pub(super) fn add(text: &str, tokens: impl Iterator<Item = Token>, parsed: &mut Parsed) {
+    let (spans, facts) = (&parsed.spans, &mut parsed.facts);
+    let mut read: FastSet<&str> = FastSet::default();
+    // Most calls of a file stand behind the same few receivers.
+    let qualifiers: FastSet<_> = facts
+        .refs
+        .iter()
+        .filter(|reference| reference.kind == RefKind::Call)
+        .filter_map(|reference| reference.qualifier)
+        .collect();
+    for qualifier in &qualifiers {
+        read.extend(words(qualifier.as_str()));
+    }
+    let code = Paired::new(text, tokens);
+    let fields = written_fields(&code, spans, facts);
+    let mut locals = String::new();
+    if !read.is_empty() {
+        let mut reader = Reader {
+            code,
+            around: Vec::new(),
+            lines: Vec::new(),
+        };
+        reader.read();
+        locals = reader.kept(read, facts);
+    }
+    let mut identities = facts
+        .source_identities
+        .take()
+        .unwrap_or_default()
+        .into_vec();
+    for (kind, identity) in [
+        (SourceIdentityKind::WrittenLocals, locals),
+        (SourceIdentityKind::WrittenFields, fields),
+    ] {
+        if !identity.is_empty() {
+            identities.push(SourceIdentity {
+                kind,
+                index: 0,
+                identity,
+            });
+        }
+    }
+    identities.sort_by_key(|identity| (identity.kind, identity.index));
+    facts.source_identities = (!identities.is_empty()).then(|| identities.into_boxed_slice());
+}
+
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+        .filter(|word| !word.is_empty())
+}
+
+/// The fields of the variants of enums, `symbol\tname\ttype`, and the ones of structs whose type
+/// has brackets of its own: a tuple or a function.
+fn written_fields(code: &Paired<'_>, spans: &Spans, facts: &Facts) -> String {
+    let mut lines = String::new();
+    let scopes = Scopes::new(spans);
+    for at in 0..code.count() {
+        let kind = code.at(at);
+        if !code.is_word(at) || !matches!(kind, "struct" | "enum") || !code.is_word(at + 1) {
+            continue;
+        }
+        let Some(body) = (at + 2..code.count().min(at + PATTERN))
+            .find(|&open| matches!(code.at(open), "{" | ";" | "("))
+            .filter(|&open| code.at(open) != ";")
+        else {
+            continue;
+        };
+        let Some(owner) = scopes.at(code.start(at + 1)) else {
+            continue;
+        };
+        if kind == "struct" {
+            for (place, field) in code.arguments(body).into_iter().enumerate() {
+                let place = place.to_string();
+                let found = if code.at(body) == "(" {
+                    Some((place.as_str(), behind_visibility(code, field)))
+                } else {
+                    named_field(code, field)
+                };
+                if let Some((name, written)) = found
+                    && written.clone().any(|at| code.at(at) == "(")
+                {
+                    push_field(code, owner, name, written, &mut lines);
+                }
+            }
+            continue;
+        }
+        if code.at(body) != "{" {
+            continue;
+        }
+        let mut variants: FastMap<&str, u32> = FastMap::default();
+        for (index, symbol) in facts.symbols.iter().enumerate().skip(owner as usize + 1) {
+            if symbol.parent != Some(owner) {
+                break;
+            }
+            if symbol.kind() == SymKind::Const {
+                variants.insert(symbol.name.as_str(), index as u32);
+            }
+        }
+        for variant in code.arguments(body) {
+            let variant = behind_visibility(code, variant);
+            if code.at(variant.start + 1) != "{" {
+                continue;
+            }
+            let Some(&symbol) = variants.get(code.at(variant.start)) else {
+                continue;
+            };
+            for field in code.arguments(variant.start + 1) {
+                if let Some((name, written)) = named_field(code, field) {
+                    push_field(code, symbol, name, written, &mut lines);
+                }
+            }
+        }
+    }
+    lines
+}
+
+fn push_field(
+    code: &Paired<'_>,
+    owner: u32,
+    name: &str,
+    written: Range<usize>,
+    lines: &mut String,
+) {
+    let mut text = String::new();
+    push_text(code, written, false, &mut text);
+    if text.len() <= LONGEST {
+        lines.push_str(&format!("{owner}\t{name}\t{text}\n"));
+    }
+}
+
+/// Behind the attributes and the `pub(crate)` of a field.
+fn behind_visibility(code: &Paired<'_>, mut field: Range<usize>) -> Range<usize> {
+    while field.start < field.end && code.at(field.start) == "#" {
+        field.start = code.behind(field.start + 1);
+    }
+    if code.at(field.start) == "pub" {
+        field.start += 1;
+        if code.at(field.start) == "(" && !field.is_empty() {
+            let inside = code.at(field.start + 1);
+            if matches!(inside, "crate" | "super" | "self" | "in") {
+                field.start = code.behind(field.start);
+            }
+        }
+    }
+    field.start = field.start.min(field.end);
+    field
+}
+
+fn named_field<'t>(code: &Paired<'t>, field: Range<usize>) -> Option<(&'t str, Range<usize>)> {
+    let field = behind_visibility(code, field);
+    (code.is_word(field.start) && code.at(field.start + 1) == ":" && field.start + 2 < field.end)
+        .then(|| (code.at(field.start), field.start + 2..field.end))
+}
+
+/// The code of a range without comments, literals as their quotes. A block that is `short`ened
+/// keeps its last expression.
+fn push_text(code: &Paired<'_>, range: Range<usize>, short: bool, text: &mut String) {
+    let mut at = range.start;
+    let mut behind_word = false;
+    while at < range.end.min(code.count()) && text.len() <= LONGEST {
+        if short && code.at(at) == "{" && code.opens(at) {
+            let inner = at + 1..code.behind(at).saturating_sub(1).max(at + 1);
+            text.push('{');
+            push_text(code, last_expression(code, inner), true, text);
+            text.push('}');
+            at = code.behind(at);
+            behind_word = false;
+            continue;
+        }
+        let word = matches!(code.tokens[at].kind, Tok::Word | Tok::Number);
+        if word && behind_word {
+            text.push(' ');
+        }
+        match code.tokens[at].kind {
+            Tok::Str | Tok::RawStr => text.push_str("\"\""),
+            Tok::Rune if code.at(at).ends_with('\'') && code.at(at).len() > 1 => {
+                text.push_str("' '");
+            }
+            _ => text.push_str(code.at(at)),
+        }
+        // A lifetime takes the blank behind it along.
+        behind_word = word;
+        at += 1;
+    }
+}
+
+/// What a block gives back; a `match` keeps its arms.
+fn last_expression(code: &Paired<'_>, block: Range<usize>) -> Range<usize> {
+    let (mut start, mut at) = (block.start, block.start);
+    while at < block.end {
+        if code.opens(at) {
+            at = code.behind(at);
+            continue;
+        }
+        if code.at(at) == ";" {
+            start = at + 1;
+        } else if code.at(at) == ">" && code.before(at, 1) == "=" {
+            return block;
+        }
+        at += 1;
+    }
+    start.min(block.end)..block.end
+}
+
+impl<'t> Reader<'t> {
+    fn read(&mut self) {
+        for at in 0..self.code.count() {
+            let word = self.code.at(at);
+            if self.code.tokens[at].kind == Tok::Punct {
+                match word {
+                    "(" | "[" | "{" => self.around.push(at),
+                    ")" | "]" | "}" => {
+                        self.around.pop();
+                    }
+                    "|" => self.closure(at),
+                    "=" => self.assigned(at),
+                    _ => {}
+                }
+            } else if self.code.is_word(at) {
+                match word {
+                    "let" => self.bound(at),
+                    "for" => self.looped(at),
+                    "match" => self.matched(at),
+                    "matches" if self.code.at(at + 1) == "!" => self.tested(at),
+                    "fn" => self.parameters(at),
+                    "push" | "push_back" | "push_front" | "insert"
+                        if self.code.before(at, 1) == "." && self.code.at(at + 1) == "(" =>
+                    {
+                        self.filled(at);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Whether the signs `=>`, `==` and the like do not hold the `=` at `at`.
+    fn assigns(&self, at: usize) -> bool {
+        self.code.at(at) == "="
+            && !(matches!(self.code.at(at + 1), "=" | ">") && self.joined(at))
+            && !(at > 0
+                && matches!(
+                    self.code.at(at - 1),
+                    "=" | "!" | "<" | ">" | "+" | "-" | "*" | "/" | "|" | "&" | "%" | "^" | "."
+                )
+                && self.joined(at - 1))
+    }
+
+    /// Whether the next token stands directly behind the one at `at`.
+    fn joined(&self, at: usize) -> bool {
+        let end = self.code.tokens[at].end;
+        self.code
+            .tokens
+            .get(at + 1)
+            .is_some_and(|next| next.start == end)
+    }
+
+    /// The first token of `range` outside of brackets that `stops`; its end for none.
+    fn until(&self, range: Range<usize>, stops: impl Fn(usize) -> bool) -> usize {
+        let mut at = range.start;
+        while at < range.end {
+            if stops(at) {
+                return at;
+            }
+            at = if self.code.opens(at) {
+                self.code.behind(at)
+            } else {
+                at + 1
+            };
+        }
+        range.end
+    }
+
+    /// The end of the innermost block around the place that is read.
+    fn block_end(&self) -> usize {
+        let block = self
+            .around
+            .iter()
+            .rev()
+            .find(|&&open| self.code.at(open) == "{");
+        block.map_or(self.code.count(), |&open| {
+            self.code.behind(open).saturating_sub(1)
+        })
+    }
+
+    /// The `=` of a `let`: behind a type its arguments can hold one, `Iterator<Item = Row>`.
+    fn sign(&self, from: usize) -> Option<usize> {
+        let mut angles = 0_i32;
+        let end = (from + PATTERN).min(self.code.count());
+        let mut at = from;
+        while at < end {
+            match self.code.at(at) {
+                "<" => angles += 1,
+                ">" if self.code.before(at, 1) != "-" => angles -= 1,
+                ";" => return None,
+                "=" if angles <= 0 && self.assigns(at) => return Some(at),
+                _ => {}
+            }
+            at = if self.code.opens(at) {
+                self.code.behind(at)
+            } else {
+                at + 1
+            };
+        }
+        None
+    }
+
+    fn keep(
+        &mut self,
+        kind: RustValueKind,
+        pattern: Range<usize>,
+        value: Range<usize>,
+        holds: Range<usize>,
+    ) {
+        if !pattern.is_empty() && holds.start < holds.end {
+            self.lines.push(Line {
+                at: self.code.start(pattern.start),
+                holds,
+                kind,
+                pattern,
+                value,
+            });
+        }
+    }
+
+    fn bound(&mut self, at: usize) {
+        let Some(sign) = self.sign(at + 1) else {
+            return;
+        };
+        let count = self.code.count();
+        let condition = matches!(self.code.before(at, 1), "if" | "while" | "&");
+        if condition {
+            let end = self.until(sign + 1..count, |at| {
+                self.code.at(at) == "{"
+                    || matches!(self.code.at(at), "&" | "|")
+                        && self.code.at(at + 1) == self.code.at(at)
+                        && self.joined(at)
+                        && at > sign + 1
+            });
+            let body = self.until(end..count, |at| self.code.at(at) == "{");
+            self.keep(
+                RustValueKind::Value,
+                at + 1..sign,
+                sign + 1..end,
+                end..self.code.behind(body),
+            );
+            return;
+        }
+        let branches = matches!(
+            self.code.at(sign + 1),
+            "if" | "match" | "unsafe" | "loop" | "while" | "for"
+        );
+        let end = self.until(sign + 1..count, |at| {
+            matches!(self.code.at(at), ";" | "}") || !branches && self.code.at(at) == "else"
+        });
+        let behind = self.until(end..count, |at| matches!(self.code.at(at), ";" | "}"));
+        self.keep(
+            RustValueKind::Value,
+            at + 1..sign,
+            sign + 1..end,
+            behind..self.block_end(),
+        );
+    }
+
+    /// `best = Some(row);`: more of what a name can hold.
+    fn assigned(&mut self, at: usize) {
+        if at == 0
+            || !self.code.is_word(at - 1)
+            || !self.assigns(at)
+            || !matches!(self.code.before(at, 2), ";" | "{" | "}")
+        {
+            return;
+        }
+        let end = self.until(at + 1..self.code.count(), |at| {
+            matches!(self.code.at(at), ";" | "}" | ",")
+        });
+        let holds = at..self.block_end().max(at + 1);
+        self.keep(RustValueKind::Held, at - 1..at, at + 1..end, holds);
+    }
+
+    /// `rows.push(row)`: what a list holds.
+    fn filled(&mut self, at: usize) {
+        if at < 2
+            || !self.code.is_word(at - 2)
+            || matches!(self.code.before(at, 3), "." | ":")
+            || !self.code.opens(at + 1)
+        {
+            return;
+        }
+        let value = at + 2..self.code.behind(at + 1).saturating_sub(1);
+        let holds = at..self.block_end().max(at + 1);
+        self.keep(RustValueKind::Item, at - 2..at - 1, value, holds);
+    }
+
+    fn looped(&mut self, at: usize) {
+        let count = self.code.count();
+        if self.code.at(at + 1) == "<" {
+            return;
+        }
+        let word = self.until(at + 1..(at + PATTERN).min(count), |at| {
+            matches!(self.code.at(at), "in" | "{" | ";")
+        });
+        if self.code.at(word) != "in" {
+            return;
+        }
+        let body = self.until(word + 1..count, |at| self.code.at(at) == "{");
+        self.keep(
+            RustValueKind::Loop,
+            at + 1..word,
+            word + 1..body,
+            body..self.code.behind(body),
+        );
+    }
+
+    fn matched(&mut self, at: usize) {
+        let count = self.code.count();
+        let body = self.until(at + 1..count, |at| matches!(self.code.at(at), "{" | ";"));
+        if self.code.at(body) != "{" || !self.code.opens(body) {
+            return;
+        }
+        let close = self.code.behind(body).saturating_sub(1);
+        let mut arm = body + 1;
+        while arm < close {
+            while self.code.at(arm) == "#" {
+                arm = self.code.behind(arm + 1);
+            }
+            let arrow = self.until(arm..close, |at| {
+                self.code.at(at) == "=" && self.code.at(at + 1) == ">"
+            });
+            if arrow >= close {
+                return;
+            }
+            let guard = self.until(arm..arrow, |at| self.code.at(at) == "if");
+            let mut end = self.until(arrow + 2..close, |at| self.code.at(at) == ",");
+            if self.code.at(arrow + 2) == "{" && self.code.opens(arrow + 2) {
+                end = self.code.behind(arrow + 2);
+            }
+            self.keep(RustValueKind::Value, arm..guard, at + 1..body, guard..end);
+            arm = end + usize::from(self.code.at(end) == ",");
+        }
+    }
+
+    /// `matches!(event, Event::Row(row) if row.is_open())`.
+    fn tested(&mut self, at: usize) {
+        if self.code.at(at + 2) != "(" || !self.code.opens(at + 2) {
+            return;
+        }
+        let close = self.code.behind(at + 2).saturating_sub(1);
+        let comma = self.until(at + 3..close, |at| self.code.at(at) == ",");
+        let guard = self.until(comma..close, |at| self.code.at(at) == "if");
+        if guard < close {
+            self.keep(
+                RustValueKind::Value,
+                comma + 1..guard,
+                at + 3..comma,
+                guard..close,
+            );
+        }
+    }
+
+    /// Parameters that are functions or patterns; the readers bind the others with their type.
+    fn parameters(&mut self, at: usize) {
+        let count = self.code.count();
+        let open = self.until(at + 1..(at + PATTERN).min(count), |at| {
+            matches!(self.code.at(at), "(" | "{" | ";")
+        });
+        // `fn apply<F: Fn(Row)>(run: F)`: the brackets of the bound come first.
+        let open = if self.code.at(at + 2) == "<" {
+            self.behind_types(at + 2)
+        } else {
+            open
+        };
+        if self.code.at(open) != "(" || !self.code.opens(open) {
+            return;
+        }
+        let behind = self.code.behind(open);
+        let body = self.until(behind..count, |at| matches!(self.code.at(at), "{" | ";"));
+        if self.code.at(body) != "{" {
+            return;
+        }
+        for parameter in self.code.arguments(open) {
+            let function = parameter.clone().any(|at| {
+                matches!(
+                    self.code.at(at),
+                    "Fn" | "FnMut" | "FnOnce" | "fn" | "(" | "{"
+                )
+            });
+            if function {
+                self.keep(
+                    RustValueKind::Value,
+                    parameter,
+                    0..0,
+                    body..self.code.behind(body),
+                );
+            }
+        }
+    }
+
+    /// Behind the `>` for the `<` at `open`.
+    fn behind_types(&self, open: usize) -> usize {
+        let (mut depth, mut at) = (0_i32, open);
+        let end = (open + PATTERN * 2).min(self.code.count());
+        while at < end {
+            match self.code.at(at) {
+                "<" => depth += 1,
+                ">" if self.code.before(at, 1) != "-" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return at + 1;
+                    }
+                }
+                "{" | ";" => break,
+                _ => {}
+            }
+            at = if self.code.opens(at) {
+                self.code.behind(at)
+            } else {
+                at + 1
+            };
+        }
+        end
+    }
+
+    fn closure(&mut self, at: usize) {
+        let starts = at == 0
+            || matches!(
+                self.code.at(at - 1),
+                "(" | ","
+                    | "="
+                    | "{"
+                    | "}"
+                    | ";"
+                    | "move"
+                    | "return"
+                    | ":"
+                    | ">"
+                    | "["
+                    | "&"
+                    | "else"
+            );
+        // `||` takes nothing.
+        if !starts || self.code.at(at + 1) == "|" {
+            return;
+        }
+        let limit = (at + PATTERN).min(self.code.count());
+        let close = self.until(at + 1..limit, |at| {
+            matches!(self.code.at(at), "|" | ";" | "}")
+        });
+        if self.code.at(close) != "|" {
+            return;
+        }
+        let around = self.around.last().copied();
+        let end = around.map_or(self.code.count(), |open| {
+            self.code.behind(open).saturating_sub(1)
+        });
+        let body = self.until(close + 1..end, |at| self.code.at(at) == "{");
+        let holds = if body == close + 1 || self.code.at(close + 1) == "-" {
+            close..self.code.behind(body)
+        } else {
+            close..self.until(close + 1..end, |at| matches!(self.code.at(at), "," | ";"))
+        };
+        let first = if self.code.before(at, 1) == "move" {
+            at - 1
+        } else {
+            at
+        };
+        let value = around
+            .filter(|&open| self.code.at(open) == "(")
+            .and_then(|open| self.callee(open))
+            .map_or(at..at, |from| from..first);
+        self.keep(RustValueKind::Closure, at + 1..close, value, holds);
+    }
+
+    /// Where the expression starts that is called at `open`.
+    fn callee(&self, open: usize) -> Option<usize> {
+        let mut start = open;
+        for _ in 0..PATTERN {
+            let before = start.checked_sub(1)?;
+            let word = self.code.at(before);
+            // What starts a value and what goes on with one.
+            let part = match word {
+                ")" | "]" | "}" => {
+                    let open = self.code.partner[before] as usize;
+                    if open >= before || word == "}" && self.code.at(start) != "." {
+                        break;
+                    }
+                    open
+                }
+                ">" => {
+                    // `make::<Row>()`, not the `=>` of an arm.
+                    match self.type_start(before) {
+                        Some(from) if self.code.before(from, 1) == ":" => from,
+                        _ => break,
+                    }
+                }
+                "." | "?" => before,
+                ":" if self.code.before(before, 1) == ":" => before - 1,
+                "!" => return None,
+                _ if self.code.tokens[before].kind == Tok::Punct => break,
+                _ if matches!(
+                    word,
+                    "return"
+                        | "in"
+                        | "if"
+                        | "match"
+                        | "else"
+                        | "move"
+                        | "let"
+                        | "while"
+                        | "as"
+                        | "mut"
+                        | "ref"
+                        | "break"
+                ) =>
+                {
+                    break;
+                }
+                // Two words in a row are no path.
+                _ if start < open
+                    && !matches!(self.code.at(start), "." | "?" | ":" | "(" | "[") =>
+                {
+                    break;
+                }
+                _ => before,
+            };
+            start = part;
+        }
+        (start < open).then_some(start)
+    }
+
+    /// The `<` for the `>` at `close`.
+    fn type_start(&self, close: usize) -> Option<usize> {
+        let (mut depth, mut at) = (0_i32, close);
+        for _ in 0..PATTERN {
+            match self.code.at(at) {
+                ">" if self.code.before(at, 1) != "-" => depth += 1,
+                "<" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(at);
+                    }
+                }
+                ";" | "{" | "}" => return None,
+                _ => {}
+            }
+            at = at.checked_sub(1)?;
+        }
+        None
+    }
+
+    /// The names of a pattern: `row` of `Some(Row { row, id: _ })`, none of a type behind `:`.
+    fn names(&self, pattern: Range<usize>) -> Vec<&'t str> {
+        let mut names = Vec::new();
+        let mut open: Vec<usize> = Vec::new();
+        let mut at = pattern.start;
+        while at < pattern.end {
+            let word = self.code.at(at);
+            match word {
+                "(" | "[" | "{" => open.push(at),
+                ")" | "]" | "}" => {
+                    open.pop();
+                }
+                ":" if self.code.at(at + 1) == ":" => at += 1,
+                ":" if open.last().is_none_or(|&open| self.code.at(open) != "{") => {
+                    at = self.until(at..pattern.end, |at| self.code.at(at) == ",");
+                    continue;
+                }
+                _ if self.code.is_word(at)
+                    && !word.starts_with(|ch: char| ch.is_ascii_uppercase())
+                    && !matches!(self.code.at(at + 1), "(" | "{" | "!" | ":") =>
+                {
+                    names.push(word);
+                }
+                // `row: Row`: the name of a parameter.
+                _ if self.code.is_word(at)
+                    && self.code.at(at + 1) == ":"
+                    && self.code.at(at + 2) != ":"
+                    && open.is_empty() =>
+                {
+                    names.push(word);
+                }
+                _ => {}
+            }
+            at += 1;
+        }
+        names
+    }
+
+    /// The lines whose names are read in front of a call or in a value that is kept.
+    fn kept(&self, mut read: FastSet<&'t str>, facts: &Facts) -> String {
+        let mut known: Vec<&Binding> = facts.bindings.iter().collect();
+        known.sort_by_key(|binding| binding.line);
+        let mut order: Vec<usize> = (0..self.lines.len()).collect();
+        order.sort_by_key(|&index| std::cmp::Reverse(self.lines[index].at));
+        let mut kept: Vec<(usize, String)> = Vec::new();
+        for index in order {
+            let line = &self.lines[index];
+            let wanted = self
+                .names(line.pattern.clone())
+                .iter()
+                .any(|name| read.contains(name));
+            if !wanted || self.is_told(line, &known) {
+                continue;
+            }
+            let (mut pattern, mut value) = (String::new(), String::new());
+            push_text(&self.code, line.pattern.clone(), false, &mut pattern);
+            push_text(&self.code, line.value.clone(), false, &mut value);
+            if value.len() > LONGEST {
+                value.clear();
+                push_text(&self.code, line.value.clone(), true, &mut value);
+            }
+            if pattern.len() > LONGEST {
+                continue;
+            }
+            if value.len() > LONGEST {
+                // The name still hides an outer one.
+                value = "?".to_owned();
+            } else {
+                read.extend(
+                    line.value
+                        .clone()
+                        .filter(|&at| self.code.is_word(at))
+                        .map(|at| self.code.at(at)),
+                );
+            }
+            let text = format!(
+                "{}\t{}\t{}\t{}\t{}\t{pattern}\t{value}\n",
+                self.code.line(line.pattern.start),
+                line.at,
+                self.code.start(line.holds.start),
+                self.code.start(line.holds.end),
+                line.kind.sign(),
+            );
+            kept.push((index, text));
+        }
+        kept.sort_by_key(|&(index, _)| (self.lines[index].at, index));
+        kept.into_iter().map(|(_, text)| text).collect()
+    }
+
+    /// Whether the binding of the reader says as much: `let row = rows.first();`.
+    fn is_told(&self, line: &Line, known: &[&Binding]) -> bool {
+        if line.kind != RustValueKind::Value || line.pattern.len() > 2 || line.value.is_empty() {
+            return false;
+        }
+        // What an empty list holds is told by what is put into it.
+        let last = |back: usize| self.code.before(line.value.end, back);
+        if matches!(last(1), "None") || last(1) == ")" && matches!(last(3), "new" | "default") {
+            return false;
+        }
+        let plain = line.value.clone().all(|at| {
+            matches!(self.code.at(at), "." | ":" | "?" | "&" | "*")
+                || self.code.is_word(at)
+                || self.code.at(at) == "(" && self.code.at(at + 1) == ")"
+                || self.code.at(at) == ")" && self.code.before(at, 1) == "("
+        });
+        if !plain {
+            return false;
+        }
+        let last = line.pattern.end - 1;
+        let (name, number) = (self.code.at(last), self.code.line(last));
+        known[known.partition_point(|binding| binding.line < number)..]
+            .iter()
+            .take_while(|binding| binding.line == number)
+            .filter(|binding| binding.name.as_str() == name)
+            .any(|binding| {
+                let recorded = binding.type_name.as_str();
+                !recorded.is_empty() && !recorded.starts_with(facts::PATTERN_BINDING)
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extract::fast::lexer::Lexer;
+
+    fn read(text: &str) -> Vec<(String, String)> {
+        let mut reader = Reader {
+            code: Paired::new(text, Lexer::new_rs(text.as_bytes())),
+            around: Vec::new(),
+            lines: Vec::new(),
+        };
+        reader.read();
+        let read = words(text).collect();
+        let lines = reader.kept(read, &Facts::default());
+        let parts = lines.lines().map(|line| {
+            let mut parts = line.split('\t').skip(5);
+            let mut part = || parts.next().unwrap_or("").to_owned();
+            (part(), part())
+        });
+        parts.collect()
+    }
+
+    #[test]
+    fn names_get_the_text_of_their_values() {
+        for (text, pattern, value) in [
+            (
+                "{ let row = Rc::new(Row { id: 1 }); }",
+                "row",
+                "Rc::new(Row{id:1})",
+            ),
+            (
+                "{ let rows: Vec<_> = a.iter().map(|x| x.b(\"}\")).collect(); }",
+                "rows:Vec<_>",
+                "a.iter().map(|x|x.b(\"\")).collect()",
+            ),
+            (
+                "{ let Some(row) = rows.get(1) else { return }; }",
+                "Some(row)",
+                "rows.get(1)",
+            ),
+            (
+                "{ while let Some(row) = next(1) && row.ok() { } }",
+                "Some(row)",
+                "next(1)",
+            ),
+            (
+                "{ for (at, row) in rows.iter().rev() { } }",
+                "(at,row)",
+                "rows.iter().rev()",
+            ),
+            (
+                "{ match event { Event::Row { row: own, .. } if own.ok() => 1, _ => 2 } }",
+                "Event::Row{row:own,..}",
+                "event",
+            ),
+            (
+                "{ assert!(matches!(event, Event::Row(row) if row.ok())); }",
+                "Event::Row(row)",
+                "event",
+            ),
+            (
+                "{ stack.change::<u8>(1, move |row, _| row.page()) }",
+                "row,_",
+                "stack.change::<u8>(1,",
+            ),
+            ("{ best = Some(row); }", "best", "Some(row)"),
+            ("{ rows.push(Row::new()); }", "rows", "Row::new()"),
+            (
+                "fn a(run: impl Fn(&Row) -> Page) { }",
+                "run:impl Fn(&Row)->Page",
+                "",
+            ),
+        ] {
+            let found = read(text);
+            let expected = (pattern.to_owned(), value.to_owned());
+            assert!(found.contains(&expected), "{text}: {found:?}");
+        }
+        // Comparisons, bit operations and the names of a type are none.
+        for text in [
+            "{ a == b; a |= b; a | b; a <= b; }",
+            "impl<T> A for B<T> { }",
+            "{ let row: str; }",
+        ] {
+            assert_eq!(read(text), Vec::new(), "{text}");
+        }
+    }
+
+    #[test]
+    fn long_values_keep_what_they_give() {
+        let text = format!(
+            "{{ let row = {{ {} Row::new(1) }}; }}",
+            "work(1, 2);".repeat(200)
+        );
+        assert_eq!(
+            read(&text).last(),
+            Some(&("row".to_owned(), "{Row::new(1)}".to_owned()))
+        );
+    }
+
+    #[test]
+    fn cut_code_ends() {
+        let started = std::time::Instant::now();
+        for piece in [
+            "let a = ",
+            "let (a, ",
+            "let a: Vec<",
+            "match a { ",
+            "match a { b => ",
+            "a(|b| ",
+            "|a, ",
+            "for a in ",
+            "if let Some(a) = b && ",
+            "matches!(a, ",
+            "fn a(b: fn(",
+            "a.push(",
+            "a = b; ",
+            "enum A { B { c: ",
+            "struct A { b: (",
+            "a::<",
+            "a.b(|c| c)",
+            "{ let a = { ",
+            "=> ",
+        ] {
+            read(&piece.repeat(5_000));
+        }
+        assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+        let text = "enum E { A { b: (C, D) } } fn f(g: Fn(H)) { let I { j, k: l }: M<N = O> = match p { Q(r) if s => { t(|u, (v, w)| x) } }; }";
+        for end in 0..text.len() {
+            for part in [&text[..end], &text[end..]] {
+                read(part);
+                let code = Paired::new(part, Lexer::new_rs(part.as_bytes()));
+                written_fields(&code, &Vec::new(), &Facts::default());
+            }
+        }
+    }
+}

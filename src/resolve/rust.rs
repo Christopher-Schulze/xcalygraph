@@ -560,7 +560,7 @@ impl<'a> Index<'a> {
     }
 
     /// Name of the type whose `impl` block holds a method.
-    fn rust_owner(&self, member: u32) -> Option<&str> {
+    pub(super) fn rust_owner(&self, member: u32) -> Option<&str> {
         let file = self.symbols[member as usize].file;
         let symbol = &self.facts(file)?.symbols[(member - self.base[file as usize]) as usize];
         Some(symbol.owner.as_str())

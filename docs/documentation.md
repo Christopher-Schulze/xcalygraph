@@ -620,6 +620,8 @@ An overload leaves only when the language forbids to pass an argument to its par
 
 An update resolves other files again when a fact changes that they can read: declarations, imports, declared types, results, and the locals that a result or a `yield` starts with.
 
+Rust receivers that the receiver chains leave open are read as expressions with the arguments of their types (`src/resolve/rust_flow.rs`, texts in `src/resolve/rust_text.rs`): own generic types (`stack.pop()` of a `Stack<Row>`), what closures and function values give, `Rc::new(row)`, tuples, lists and what is pushed into them, `Event::Row { row, .. }`, `Err(e)`, `Deref`, operators of the project, turbofish, blocks and branches as values. `src/extract/rust_values.rs` keeps the text of the value behind each such name with the place where the name holds; a value over 400 characters keeps what its blocks give, a longer one is unknown. A name of a type in front of `::` is no value, and of several methods of one name only the one for the type arguments counts.
+
 Java, C#, Dart and Kotlin follow type arguments (`src/resolve/flow.rs`, for Dart also `src/resolve/dart_flow.rs`, for Kotlin `src/resolve/kotlin_flow.rs`): the elements of lists, arrays, maps, tuples and streams, the results of generic methods whose type parameters the receiver, an argument (`make(Row.class)`), a written `<Row>` or the result of a lambda tells, the parameters of lambdas by the function type that the callee takes, and the types that a class states above itself (`class Rows extends Base<Row>`). `src/extract/written_types.rs` keeps the types of fields and local names with their arguments. Tables name what collections, `Optional`, streams, LINQ, tasks and the hosting packages of .NET give and take. Calls are read in the order of the source, so that a chain goes on from the method that was found. In Dart this covers futures with and without `await`, function types (`void Function(Row)`), aliases of them, closures under a named argument (`onTap: (row) { .. }`), getters, methods that an extension adds and constants outside of a class. Such a receiver is inferred; an unknown argument ends the way without an answer.
 
 In Kotlin (`src/extract/kotlin_values.rs`) this covers `it` and named or taken apart parameters of lambdas, also behind the brackets of a call; what a lambda gives back (`cats.map { it.dog }`, `groupBy`, `let`, `run`, `with`); properties and functions whose value alone states the type (`private val foxes = listOf(Fox())`, `by lazy { Fox() }`, `fun makeFox() = Fox()`); loops over lists and maps; bounds of type parameters; and checks (`if (pet is Cat)`, `pet is Cat && ..`, `when (pet) { is Cat -> .. }`, `if (pet !is Cat) return`), which prove a type exactly. A lambda with a receiver, of `apply`, `run`, `with` or of a function that declares `Fox.() -> Unit`, calls the members of that receiver before those of the class around it. An extension of `String` or another basic type is stated for a receiver of that type only, once classes have a method of the name.
@@ -1082,7 +1084,7 @@ The retained timing artifacts and exact source identities are required when comp
 
 ### Relation accuracy
 
-Measured 2026-12-30 with extraction 393 and resolution 331. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
+Measured 2026-12-30 with extraction 394 and resolution 332. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
 
 Recall counts distinct reference pairs found. Exact and inferred count right/wrong claims, including compiler-confirmed targets whose caller remains unproven in the compiler index comparison. Unjudged counts explicit unknown verdicts outside precision. Files counts extracted files of all roles across the project. Oracle scope differs by language. SQL lacks a pinned run. Bash, Groovy, Kotlin and Scala lack comparable totals.
 
@@ -1140,7 +1142,7 @@ Recall counts distinct reference pairs found. Exact and inferred count right/wro
 | robot | webdemo † | 21/21 | 21/0 | 0/0 | 0 | 19 |
 | ruby | grape † | 2282/2568 | 1274/0 | 1401/14 | 1038 | 472 |
 | ruby | rack | 824/955 | 734/0 | 310/4 | 217 | 177 |
-| rust | ripgrep | 3292/3332 | 7479/0 | 2354/2 | 452 | 204 |
+| rust | ripgrep | 3309/3332 | 7479/0 | 2392/2 | 463 | 204 |
 | solidity | solidity-erc721 † | 149/149 | 237/0 | 0/0 | 18 | 76 |
 | solidity | solmate | 92/92 | 149/0 | 0/0 | 1644 | 67 |
 | swift | SwiftFormat † | 3419/3444 | 2392/0 | 3012/29 | 13792 | 702 |

@@ -66,7 +66,7 @@ pub(super) fn start_file() {
 const KNOWN_TYPES: char = '#';
 
 #[derive(Clone, Copy, PartialEq)]
-enum Container {
+pub(super) enum Container {
     Wrapper,
     Sequence,
     Set,
@@ -141,7 +141,7 @@ pub(super) fn pointee(text: &str) -> &str {
 }
 
 /// Container kind and arguments of a type that names one.
-fn container(text: &str) -> Option<(Container, Vec<&str>)> {
+pub(super) fn container(text: &str) -> Option<(Container, Vec<&str>)> {
     let text = pointee(text);
     if let Some(inner) = text.strip_prefix('(') {
         let parts: Vec<&str> = arguments(inner.strip_suffix(')')?).collect();
@@ -209,7 +209,7 @@ pub(super) fn is_tuple(text: &str) -> bool {
 }
 
 /// Type that a call of `method` on the container gives, `None` when its arguments are lost.
-fn method_result(kind: Container, parts: &[&str], method: &str) -> Option<String> {
+pub(super) fn method_result(kind: Container, parts: &[&str], method: &str) -> Option<String> {
     let first = *parts.first()?;
     let option = |inner: &str| Some(format!("Option<{inner}>"));
     let iterator = |item: &str| Some(format!("Iterator<Item = {item}>"));
@@ -325,7 +325,7 @@ fn method_result(kind: Container, parts: &[&str], method: &str) -> Option<String
 }
 
 /// Item type of a loop over `text`.
-fn item(text: &str) -> Option<String> {
+pub(super) fn item(text: &str) -> Option<String> {
     let (kind, parts) = container(text)?;
     match kind {
         Container::Map => Some(format!("({}, {})", parts.first()?, parts.get(1)?)),
@@ -335,7 +335,7 @@ fn item(text: &str) -> Option<String> {
 }
 
 /// Type of parameter `index` of the closure given to `method`.
-fn closure_parameter(
+pub(super) fn closure_parameter(
     kind: Container,
     parts: &[&str],
     method: &str,
@@ -442,7 +442,7 @@ fn closure_parameter(
 }
 
 /// Conversions that keep the type when the type declares no method of that name.
-fn keeps_type(method: &str) -> bool {
+pub(super) fn keeps_type(method: &str) -> bool {
     matches!(
         method,
         "as_deref"
@@ -520,22 +520,11 @@ impl Index<'_> {
         };
         // A path through a module of the project (`crate::custom::Vec<T>`, a local `mod std`)
         // names the project's type, never the standard one.
-        if let Some((root, _)) = bare.split('<').next().unwrap_or(bare).split_once("::") {
-            let root = root.trim();
-            let project_root = matches!(root, "crate" | "self" | "super")
-                || self.facts(file).is_some_and(|facts| {
-                    facts
-                        .symbols
-                        .iter()
-                        .any(|symbol| symbol.kind() == SymKind::Mod && *symbol.name == *root)
-                })
-                || matches!(self.rust_path(file, &[root]), Some(Target::Module(_)));
-            if project_root {
-                return match named {
-                    Some((types, Confidence::Exact)) => Ok(RustValue::Project(types)),
-                    _ => Err(ChainFailure::External),
-                };
-            }
+        if self.rust_project_path(file, bare) {
+            return match named {
+                Some((types, Confidence::Exact)) => Ok(RustValue::Project(types)),
+                _ => Err(ChainFailure::External),
+            };
         }
         if let Some((kind, _)) = container(text) {
             let standard = match &named {
@@ -598,6 +587,36 @@ impl Index<'_> {
         }
     }
 
+    /// Whether a written path starts at a module of the project: `crate::custom::Vec<T>`, or
+    /// `std::Vec<T>` behind a local `mod std`.
+    pub(super) fn rust_project_path(&self, file: u32, written: &str) -> bool {
+        let path = written.split('<').next().unwrap_or(written);
+        path.split_once("::").is_some_and(|(root, _)| {
+            let root = root.trim();
+            if matches!(root, "crate" | "self" | "super") {
+                return true;
+            }
+            // `use std::io::{self, Read};` beside a module `io` of the crate.
+            let standard = self.facts(file).is_some_and(|facts| {
+                facts.imports.iter().any(|import| {
+                    let mut path = import.spec.split("::");
+                    let named = |name: &Name| name.as_str() == root;
+                    matches!(path.next(), Some("std" | "core" | "alloc"))
+                        && (import.alias.as_ref().is_some_and(named)
+                            || import.names.iter().any(named)
+                            || path.last() == Some(root))
+                })
+            });
+            !standard
+                && (self.facts(file).is_some_and(|facts| {
+                    facts
+                        .symbols
+                        .iter()
+                        .any(|symbol| symbol.kind() == SymKind::Mod && *symbol.name == *root)
+                }) || matches!(self.rust_path(file, &[root]), Some(Target::Module(_))))
+        })
+    }
+
     /// Member `name` of the project type inside a generic value of another crate:
     /// `response.body_mut().read_to_string()` on a `Response<Body>`.
     pub(super) fn rust_foreign_member(
@@ -651,7 +670,12 @@ impl Index<'_> {
     }
 
     /// Trait bounds of a generic parameter declared by the item at `scope` or around it.
-    fn rust_owner_bound(&self, file: u32, scope: Option<u32>, name: &str) -> Option<Ids> {
+    pub(super) fn rust_owner_bound(
+        &self,
+        file: u32,
+        scope: Option<u32>,
+        name: &str,
+    ) -> Option<Ids> {
         let imports = self.file_imports.get(file as usize)?;
         let mut current = scope;
         while let Some(scope) = current {
@@ -1046,7 +1070,11 @@ impl Index<'_> {
     }
 
     /// The associated type `name` of a project type, when all its `impl` blocks agree on it.
-    fn rust_agreed_type(&self, types: &Ids, name: &str) -> Option<(&str, u32, Option<u32>)> {
+    pub(super) fn rust_agreed_type(
+        &self,
+        types: &Ids,
+        name: &str,
+    ) -> Option<(&str, u32, Option<u32>)> {
         let mut found = self.rust_associated_types(types, name);
         let first = found.next()?;
         found.all(|other| other.0 == first.0).then_some(first)
@@ -1254,7 +1282,7 @@ impl Index<'_> {
 
     /// Value of a path: the enum of the variant `Flag::Left`, the type of the constant
     /// `Self::MAGIC`.
-    fn rust_path_value(
+    pub(super) fn rust_path_value(
         &self,
         file: u32,
         imports: &Imports,
@@ -1471,7 +1499,7 @@ impl Index<'_> {
     }
 
     /// Type whose `impl` holds the function.
-    fn rust_owner_of(&self, symbol: u32) -> Option<Ids> {
+    pub(super) fn rust_owner_of(&self, symbol: u32) -> Option<Ids> {
         let file = self.symbols[symbol as usize].file;
         self.owner_type(file, Some(symbol - self.base[file as usize]))
     }

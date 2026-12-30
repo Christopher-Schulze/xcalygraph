@@ -220,6 +220,8 @@ mod ruby_routes;
 mod ruby_values;
 #[cfg(feature = "lang-rust")]
 mod rust_routes;
+#[cfg(feature = "lang-rust")]
+mod rust_values;
 mod salesforce;
 mod sections;
 pub mod sfc;
@@ -291,7 +293,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 393;
+const EXTRACTION_VERSION: u32 = 394;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -731,7 +733,8 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
                 ) {
                     return parsed;
                 }
-                engine::extract_with_post_parse(
+                #[cfg_attr(not(feature = "lang-rust"), expect(unused_mut))]
+                let mut parsed = engine::extract_with_post_parse(
                     &language,
                     query,
                     &pack.hooks,
@@ -739,7 +742,14 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
                     content,
                     capture_identities,
                     &post_parse,
-                )
+                );
+                #[cfg(feature = "lang-rust")]
+                if pack.file_type == FileType::Rust {
+                    let text = String::from_utf8_lossy(content);
+                    let words = fast::lexer::Lexer::new_rs(text.as_bytes());
+                    rust_values::add(&text, words, &mut parsed);
+                }
+                parsed
             })
         })
         .unwrap_or_else(|| {

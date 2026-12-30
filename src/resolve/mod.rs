@@ -92,6 +92,10 @@ mod robot;
 mod routes;
 mod ruby;
 mod rust;
+#[cfg(feature = "lang-rust")]
+mod rust_flow;
+#[cfg(feature = "lang-rust")]
+mod rust_text;
 mod rust_values;
 mod salesforce;
 #[cfg(feature = "lang-solidity")]
@@ -147,7 +151,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 331;
+pub const RESOLVE_VERSION: u32 = 332;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -3754,6 +3758,9 @@ impl<'a> Index<'a> {
         if file_type == Some(FileType::Swift) {
             order = flow::call_order(&references);
         }
+        #[cfg(feature = "lang-rust")]
+        let rust_flow = (file_type == Some(FileType::Rust))
+            .then(|| rust_flow::RustFlow::new(self, file, imports, &references));
         for place in 0..references.len() {
             let reference_index = order.get(place).copied().unwrap_or(place);
             let reference = &references[reference_index];
@@ -4380,6 +4387,16 @@ impl<'a> Index<'a> {
                 if targets.is_empty() {
                     outcome = Outcome::Unresolved;
                 }
+            }
+            // `stack.pop().open()` of a `Stack<Row>`: the type arguments tell the receiver.
+            #[cfg(feature = "lang-rust")]
+            if let Some(flow) = &rust_flow
+                && reference.kind == RefKind::Call
+                && reference.qualifier.is_some()
+                && (!matches!(outcome, Outcome::Targets(..)) || flow.is_newer(reference))
+                && let Some(found) = flow.outcome(reference)
+            {
+                outcome = found;
             }
             if reference.kind == RefKind::Call
                 && matches!(file_type, Some(FileType::Elixir | FileType::Erlang))
@@ -9008,6 +9025,37 @@ impl<'a> Index<'a> {
             seen
         });
         reached.contains(&wanted).then_some(method)
+    }
+
+    /// The type of a field with its arguments.
+    #[cfg(any(
+        feature = "lang-java",
+        feature = "lang-csharp",
+        feature = "lang-dart",
+        feature = "lang-kotlin",
+        feature = "lang-swift",
+        feature = "lang-rust"
+    ))]
+    fn written_field(&self, class: u32, name: &str) -> Option<&str> {
+        let fields = self.written_fields.get_or_init(|| {
+            let mut fields = HashMap::default();
+            for (file, surface) in self.input.surfaces.iter().enumerate() {
+                let lines = surface.as_ref().and_then(|surface| {
+                    surface.source_identity(facts::SourceIdentityKind::WrittenFields, 0)
+                });
+                for line in lines.unwrap_or_default().lines() {
+                    let mut parts = line.split('\t');
+                    if let (Some(class), Some(name), Some(written)) =
+                        (parts.next(), parts.next(), parts.next())
+                        && let Ok(class) = class.parse::<u32>()
+                    {
+                        fields.insert((self.base[file] + class, name), written);
+                    }
+                }
+            }
+            fields
+        });
+        fields.get(&(class, name)).copied()
     }
 
     /// The signature of a symbol with its whole parameter list, also where it had to be shortened.

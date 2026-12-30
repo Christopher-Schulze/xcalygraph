@@ -3140,7 +3140,19 @@ mod tests_rust {
         let (pack, language, query) =
             super::super::lang::lookup_for_source(FileType::Rust, path, Some(source))
                 .expect("Rust pack");
-        engine::extract_with_post_parse(&language, query, &pack.hooks, path, source, false, &[])
+        let mut parsed = engine::extract_with_post_parse(
+            &language,
+            query,
+            &pack.hooks,
+            path,
+            source,
+            false,
+            &[],
+        );
+        let text = String::from_utf8_lossy(source);
+        let words = super::lexer::Lexer::new_rs(text.as_bytes());
+        crate::extract::rust_values::add(&text, words, &mut parsed);
+        parsed
     }
 
     /// Ok(true) identical, Ok(false) bail, Err(first difference).
