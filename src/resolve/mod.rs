@@ -134,7 +134,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 326;
+pub const RESOLVE_VERSION: u32 = 327;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -4323,6 +4323,13 @@ impl<'a> Index<'a> {
                     self.inherited_type(file, reference.scope, &reference.name)
             {
                 outcome = pick(&types, confidence);
+            }
+            if file_type == Some(FileType::Php)
+                && reference.kind == RefKind::Call
+                && !matches!(outcome, Outcome::Targets(..))
+                && let Some(member) = self.php_enum_member(file, imports, reference)
+            {
+                outcome = member;
             }
             #[cfg(any(feature = "lang-java", feature = "lang-groovy"))]
             if matches!(file_type, Some(FileType::Java | FileType::Groovy))
@@ -9232,6 +9239,11 @@ impl<'a> Index<'a> {
             };
             match bound {
                 Some(found) => Some(found),
+                None if self.file_type(file) == Some(FileType::Php)
+                    && php::is_followed_item(&binding.type_name) =>
+                {
+                    None
+                }
                 None if binding.type_name == facts::HIDING_BINDING
                     || binding.name == facts::HIDING_BINDING =>
                 {

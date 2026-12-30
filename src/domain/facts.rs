@@ -442,6 +442,8 @@ pub const LUA_LOCAL_SEPARATOR: char = '\u{1f}';
 /// Binding type of Kotlin's implicit receiver `this` inside `expr.apply { }` / `expr.run { }`;
 /// the payload is the receiver expression.
 pub const KOTLIN_RECEIVER_PREFIX: &str = "silphscope:kotlin-receiver:";
+/// In front of the name of a property of PHP that code also gives a value of unknown type.
+pub const UNSURE_PROPERTY: &str = "?";
 /// In front of the call whose declaration states the receiver of its lambda.
 #[cfg(feature = "lang-kotlin")]
 pub const KOTLIN_RECEIVER_OF: &str = "?call:";

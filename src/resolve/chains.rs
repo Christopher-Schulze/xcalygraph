@@ -528,6 +528,16 @@ impl Index<'_> {
     }
 
     pub(super) fn advance_chain(&self, types: &Ids, step: Step<'_>) -> Result<Ids, ChainFailure> {
+        // `Kind::from('a')` and `Kind::A` of PHP are values of the enum.
+        if self.is_php_enum(types)
+            && (step.call && matches!(step.name, "from" | "tryFrom")
+                || !step.call
+                    && types
+                        .iter()
+                        .any(|&kind| !self.members(kind, step.name).is_empty()))
+        {
+            return Ok(types.clone());
+        }
         (!step.call)
             .then(|| {
                 types.iter().find_map(|&part| {

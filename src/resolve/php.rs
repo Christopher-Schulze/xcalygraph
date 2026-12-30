@@ -8,6 +8,16 @@ use super::*;
 pub(super) fn is_check(binding: &Binding) -> bool {
     let range = binding.visibility.as_ref();
     range.is_some_and(|range| range.start > binding.value_byte)
+        && !is_followed_item(&binding.type_name)
+}
+
+/// Whether a name holds an item of a local list or of what a function gives: `$rows[0]`. Where
+/// nothing says what the list holds, the name hides what it was.
+pub(super) fn is_followed_item(written: &str) -> bool {
+    written
+        .strip_prefix(facts::TYPEOF_PREFIX)
+        .and_then(|path| path.strip_suffix(facts::STEP_ITEM))
+        .is_some_and(|path| !path.trim_end_matches('.').contains('.'))
 }
 
 /// The first index of `range` that `holds` is false for; it is true for all in front of it.
@@ -101,11 +111,13 @@ impl<'a> Index<'a> {
         binding: &Binding,
         path: &str,
     ) -> Option<(Ids, Confidence)> {
-        let (owner, last) = path.rsplit_once('.')?;
+        let Some((owner, last)) = path.rsplit_once('.') else {
+            return self.php_held_item(file, imports, scope, binding, path);
+        };
         let owners = if owner == "$this" {
             self.owner_type(file, scope)?
         } else {
-            let type_name = if owner.ends_with("()") {
+            let type_name = if owner.ends_with("()") || is_identifier(owner) {
                 owner.into()
             } else {
                 format!("{}{owner}", facts::TYPEOF_PREFIX).into()
@@ -116,6 +128,101 @@ impl<'a> Index<'a> {
             };
             self.binding_type(file, imports, scope, &owner)?.0
         };
+        // The nearest class that says it, a class before the interfaces above it.
+        let found = owners.iter().find_map(|&owner| {
+            let above = self.declaring_types(owner);
+            let mut above = std::iter::once(owner).chain(above);
+            above.find_map(|class| Some((class, self.php_stated_item(class, last)?)))
+        });
+        if found.is_none() && last == "cases()" {
+            return Some((owners, Confidence::Inferred))
+                .filter(|(owners, _)| self.is_php_enum(owners));
+        }
+        let (class, element) = found?;
+        self.php_item_type(class, element)
+    }
+
+    fn php_item_type(&self, holder: u32, element: &str) -> Option<(Ids, Confidence)> {
+        let home = self.symbols[holder as usize].file;
+        let (types, _) =
+            self.resolve_type(home, self.file_imports.get(home as usize), None, element)?;
+        Some((types, Confidence::Inferred))
+    }
+
+    /// What `$rows` or `rows()` holds: the variable by what it was given, the function by its
+    /// documentation.
+    fn php_held_item(
+        &self,
+        file: u32,
+        imports: &Imports,
+        scope: Option<u32>,
+        binding: &Binding,
+        path: &str,
+    ) -> Option<(Ids, Confidence)> {
+        let _guard = super::DepthGuard::enter()?;
+        if let Some(name) = path.strip_suffix("()") {
+            let call = super::receiver_call(name, scope, binding.line, binding.value_byte);
+            let Outcome::Targets(targets, _) = self.resolve_ref(file, imports, &call) else {
+                return None;
+            };
+            let &(function, _) = targets.first()?;
+            return self.php_item_type(function, self.php_stated_item(function, "()")?);
+        }
+        let given = self.binding(file, scope, path, binding.line, binding.value_byte)?;
+        let given_path = given
+            .type_name
+            .strip_prefix(facts::TYPEOF_PREFIX)
+            .unwrap_or(&given.type_name);
+        let follows = given_path != path
+            && (given_path.ends_with("()") || given.type_name.starts_with(facts::TYPEOF_PREFIX));
+        let given_path = given_path
+            .strip_suffix(facts::STEP_ITEM)
+            .map_or(given_path, |_| "");
+        (follows && !given_path.is_empty())
+            .then(|| self.php_item(file, imports, given.scope, given, given_path))?
+    }
+
+    pub(super) fn is_php_enum(&self, types: &[u32]) -> bool {
+        !types.is_empty()
+            && types.iter().all(|&class| {
+                let class = &self.symbols[class as usize];
+                class.kind == SymKind::Enum && self.file_type(class.file) == Some(FileType::Php)
+            })
+    }
+
+    /// `Kind::A->go()`, `Kind::from('a')->go()`: a case of an enum is one of its values.
+    pub(super) fn php_enum_member(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+    ) -> Option<Outcome> {
+        let (class, case) = reference.qualifier.as_deref()?.split_once("::")?;
+        let (types, _) = self.resolve_type(file, Some(imports), reference.scope, class)?;
+        if !self.is_php_enum(&types) {
+            return None;
+        }
+        let &class = types.first()?;
+        let named = case.split('(').next()?;
+        let value = match case.len() == named.len() {
+            true => !self.members(class, named).is_empty(),
+            false => case.ends_with(')') && matches!(named, "from" | "tryFrom"),
+        };
+        let mut members = self.members(class, &reference.name);
+        members.retain(|&mut member| self.symbols[member as usize].kind.is_callable());
+        let &[member] = members.as_slice() else {
+            return None;
+        };
+        value.then(|| {
+            Outcome::Targets(
+                smallvec::smallvec![(member, Confidence::Exact)],
+                Confidence::Exact,
+            )
+        })
+    }
+
+    /// The items of a member of a class or of a function (`()`) by their documentation.
+    fn php_stated_item(&self, holder: u32, name: &str) -> Option<&str> {
         let items = self.php_items.get_or_init(|| {
             let mut items = super::HashMap::default();
             for (file, surface) in self.input.surfaces.iter().enumerate() {
@@ -137,17 +244,7 @@ impl<'a> Index<'a> {
             }
             items
         });
-        // The nearest class that says it, a class before the interfaces above it.
-        let found = owners.iter().find_map(|&owner| {
-            let above = self.declaring_types(owner);
-            let mut above = std::iter::once(owner).chain(above);
-            above.find_map(|class| Some((class, *items.get(&(class, last))?)))
-        });
-        let (class, element) = found?;
-        let home = self.symbols[class as usize].file;
-        let (types, _) =
-            self.resolve_type(home, self.file_imports.get(home as usize), None, element)?;
-        Some((types, Confidence::Inferred))
+        items.get(&(holder, name)).copied()
     }
 
     /// What a name is behind a check (`$row instanceof Row`) or by its documentation: the narrower
@@ -294,6 +391,21 @@ impl<'a> Index<'a> {
         types: &Ids,
         confidence: Confidence,
     ) -> Confidence {
+        // `$this->row = $given->load();` beside `$this->row = new Row();`
+        if let &["$this", name] = chain
+            && confidence == Confidence::Exact
+            && self.file_type(file) == Some(FileType::Php)
+            && self
+                .owner_type(file, reference.scope)
+                .is_some_and(|owners| {
+                    let unsure = format!("{}{name}", facts::UNSURE_PROPERTY);
+                    owners
+                        .iter()
+                        .any(|&owner| self.php_stated_item(owner, &unsure).is_some())
+                })
+        {
+            return Confidence::Inferred;
+        }
         let &[head] = chain else {
             return confidence;
         };

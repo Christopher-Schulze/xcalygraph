@@ -18,7 +18,13 @@ struct Words<'t> {
     inner: TokenText<'t>,
     /// The other bracket of each bracket, found once.
     partners: Vec<Option<u32>>,
+    /// Where the expression ends that goes on at each token.
+    ends: Vec<u32>,
+    /// The `:` that ends the first branch of a `? :` there.
+    colons: Vec<u32>,
 }
+
+const NO_COLON: u32 = u32::MAX;
 
 impl<'t> std::ops::Deref for Words<'t> {
     type Target = TokenText<'t>;
@@ -45,7 +51,15 @@ impl<'t> Words<'t> {
                 _ => {}
             }
         }
-        Words { inner, partners }
+        let mut words = Words {
+            inner,
+            partners,
+            ends: Vec::new(),
+            colons: Vec::new(),
+        };
+        words.ends = words.expression_ends();
+        words.colons = words.next_colons();
+        words
     }
 
     fn partner(&self, bracket: usize) -> Option<usize> {
@@ -83,12 +97,14 @@ const ONE_ITEM: [&str; 6] = [
     "next",
     "reset",
 ];
-const SAME_ITEMS: [&str; 5] = [
+const SAME_ITEMS: [&str; 7] = [
     "array_filter",
+    "array_merge",
     "array_reverse",
     "array_slice",
     "array_unique",
     "array_values",
+    "iterator_to_array",
 ];
 
 /// Element types by what holds them: `$rows` of a function, `rows` of a class, `rows()`.
@@ -292,8 +308,10 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     let scopes = Scopes::new(spans);
     let mut elements = Elements::default();
     let mut found = words.documented(&docs, &scopes, spans, facts, &mut elements);
+    words.filled(&scopes, facts, &mut elements);
+    words.given_back(&scopes, facts, &mut elements);
+    words.properties(&scopes, facts, &mut elements);
     share_items(facts, &elements);
-    words.properties(&scopes, facts);
     // Behind the last class without a name: `self` in it is not the class around it.
     let mut nameless = 0;
     let mut open = OpenChecks::default();
@@ -362,6 +380,15 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
                         .or_else(|| words.assignment(at, &scopes)),
                     Some(_) => None,
                 };
+                let followed = |value: &Binding| {
+                    let path = value.type_name.strip_prefix(facts::TYPEOF_PREFIX);
+                    path.and_then(|path| path.strip_suffix(facts::STEP_ITEM))
+                        .is_some_and(|path| !path.trim_end_matches('.').contains('.'))
+                };
+                let (value, item) = match value {
+                    Some(value) if followed(&value) => (None, Some(value)),
+                    value => (value, None),
+                };
                 let (mut holds, mut leaves) = (Vec::new(), false);
                 if value.is_none() && words.is_set(at) {
                     let from = words.start(words.expression_end(at + 3));
@@ -379,10 +406,16 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
                         let written = format!("{KEPT_OR}{other}");
                         found.extend(words.valued(&scopes, at, place, &written, &holds));
                     }
-                    None => {
-                        let unknown = facts::HIDING_BINDING;
-                        renewed.extend(words.valued(&scopes, at, place, unknown, &holds));
-                    }
+                    None => match item {
+                        // `$row = $rows[0];`: the resolver looks for what the list holds.
+                        Some(item) => {
+                            found.extend(words.valued(&scopes, at, place, &item.type_name, &holds));
+                        }
+                        None => {
+                            let unknown = facts::HIDING_BINDING;
+                            renewed.extend(words.valued(&scopes, at, place, unknown, &holds));
+                        }
+                    },
                 }
                 found.extend(value);
             }
@@ -411,6 +444,9 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
                 {
                     found.push(words.named(&scopes, end, written, true));
                 }
+            }
+            _ if words.at(at + 1) == "(" && words.takes_list(at).is_some() => {
+                found.extend(words.handed(at, &scopes, facts, &elements));
             }
             "instanceof" => open.add(words.tested(at), &scopes, &mut found),
             "assertInstanceOf" if words.at(at + 1) == "(" => {
@@ -815,6 +851,9 @@ impl Words<'_> {
                         };
                         let symbol = &facts.symbols[function as usize];
                         if let Some(element) = element_of(written) {
+                            if symbol.parent.is_none() {
+                                elements.insert((declared, "()".to_owned()), Some(element.clone()));
+                            }
                             elements
                                 .entry((symbol.parent, format!("{}()", symbol.name)))
                                 .or_insert(Some(element));
@@ -908,7 +947,18 @@ impl Words<'_> {
 
     /// `$this->rows = new Rows()` and `$this->rows = $rows` with a typed parameter, for a property
     /// that states no type.
-    fn properties(&self, scopes: &Scopes<'_>, facts: &mut Facts) {
+    fn properties(&self, scopes: &Scopes<'_>, facts: &mut Facts, elements: &mut Elements) {
+        // `private Row $row;` holds rows, whatever gives them.
+        let stated: FastSet<(u32, String)> = facts
+            .fields
+            .iter()
+            .flat_map(|group| {
+                let typed = group.names.iter().zip(&group.types);
+                typed
+                    .filter(|(_, kind)| !kind.is_empty())
+                    .filter_map(|(name, _)| Some((group.owner, name.text()?.to_owned())))
+            })
+            .collect();
         for at in 0..self.tokens.len() {
             if self.at(at) != "$"
                 || self.at(at + 1) != "this"
@@ -943,6 +993,12 @@ impl Words<'_> {
             };
             if let Some(written) = written {
                 set_field(facts, class, self.at(at + 4), written);
+            } else if self.at(at + 6) != "null"
+                && !stated.contains(&(class, self.at(at + 4).to_owned()))
+            {
+                // Something else may stand in the property as well.
+                let name = format!("{}{}", facts::UNSURE_PROPERTY, self.at(at + 4));
+                elements.insert((Some(class), name), Some("?".to_owned()));
             }
         }
     }
@@ -1420,6 +1476,10 @@ impl Words<'_> {
             && self
                 .behind(at + 3)
                 .is_some_and(|end| matches!(self.at(end), ";" | "," | ")" | "]"));
+        // `$row = $old ? new Row() : $this->load();`: a new object tells more than a call.
+        if let Some(class) = self.chosen(at + 3) {
+            return Some(self.named(scopes, at, class, false));
+        }
         let (path, end) = self.path(at + 3 + usize::from(grouped))?;
         let end = end + usize::from(grouped);
         // `$a = $b->load() ?? $c`, but not `$a = $b->is() ? 1 : 2`.
@@ -1431,6 +1491,41 @@ impl Words<'_> {
             matches!(self.at(at + 3 + usize::from(grouped)), "new") && !path.contains(['.', '(']);
         let written = if made { path } else { type_of(&path)? };
         Some(self.named(scopes, at, written, false))
+    }
+
+    /// The class of the new object that `test ? new Row() : other` gives, if it names one alone.
+    fn chosen(&self, from: usize) -> Option<String> {
+        let mut at = from;
+        let mut question = None;
+        while !matches!(self.at(at), ";" | "" | "," | ")" | "]" | "}") {
+            match (self.at(at), self.at(at + 1)) {
+                ("(" | "[" | "{", _) => at = self.behind(at)?,
+                ("?", "?") => return None,
+                ("?", next) if next != "-" && question.is_none() => {
+                    question = Some(at);
+                    at += 1;
+                }
+                (":", ":") => at += 2,
+                (":", _) if let Some(question) = question => {
+                    let first = (self.at(question + 1) == "new").then(|| self.path(question + 1));
+                    let second = (self.at(at + 1) == "new").then(|| self.path(at + 1));
+                    let class = |made: Option<Option<(String, usize)>>| {
+                        made.flatten()
+                            .map(|(path, _)| path)
+                            .filter(|path| !path.contains(['.', '(']))
+                    };
+                    return match (class(first), class(second)) {
+                        (Some(first), Some(second)) => (first == second).then_some(first),
+                        (first, second) => first.or(second),
+                    };
+                }
+                _ => at += 1,
+            }
+            if at > from + 256 {
+                return None;
+            }
+        }
+        None
     }
 
     /// The index behind `new class(1) extends Row { .. }` at `at`.
@@ -1541,12 +1636,262 @@ impl Words<'_> {
 
     /// The path of a list and the index behind it, also in `array_reverse($rows)`.
     fn list(&self, start: usize) -> Option<(String, usize)> {
+        // `[...$rows]`
+        if self.at(start) == "[" && (1..4).all(|dot| self.at(start + dot) == ".") {
+            let (path, end) = self.path(start + 4)?;
+            let behind = self.behind(start)?;
+            return (end + 1 == behind).then_some((path, behind));
+        }
         if SAME_ITEMS.contains(&self.at(start)) && self.at(start + 1) == "(" {
             let (path, end) = self.path(start + 2)?;
             let behind = self.behind(start + 1)?;
             return matches!(self.at(end), ")" | ",").then_some((path, behind));
         }
         self.path(start)
+    }
+
+    /// Lists that the code fills with new objects: `$rows = [new Row()]`, `$rows[] = new Row()`.
+    /// Two classes in one list say nothing.
+    fn filled(&self, scopes: &Scopes<'_>, facts: &Facts, elements: &mut Elements) {
+        let mut found = Elements::default();
+        for at in 0..self.tokens.len() {
+            if self.at(at) != "$" || !self.is_word(at + 1) {
+                continue;
+            }
+            let scope = scopes.at(self.tokens[at].start as usize);
+            // `Row ...$rows`
+            if at > 3 && (1..4).all(|dot| self.at(at - dot) == ".") {
+                let first = (at.saturating_sub(24)..at - 3)
+                    .rev()
+                    .take_while(|&part| self.is_word(part) || matches!(self.at(part), "\\" | "?"))
+                    .last();
+                if let Some((class, _)) = first.and_then(|first| self.written_type(first)) {
+                    let key = (scope, format!("${}", self.at(at + 1)));
+                    found.insert(key, Some(class));
+                }
+                continue;
+            }
+            // `$this->rows[] = new Row();`
+            let own = self.at(at + 1) == "this";
+            if own && !(self.at(at + 2) == "-" && self.at(at + 3) == ">" && self.is_word(at + 4)) {
+                continue;
+            }
+            let mut next = if own { at + 5 } else { at + 2 };
+            let keyed = self.at(next) == "[";
+            if keyed {
+                match self.behind(next) {
+                    Some(behind) => next = behind,
+                    None => continue,
+                }
+            }
+            if self.at(next) != "=" || matches!(self.at(next + 1), "=" | ">") {
+                continue;
+            }
+            let value = next + 1;
+            let mut hold = |made: Option<String>| {
+                let key = if own {
+                    let class = scope
+                        .and_then(|scope| facts.symbols.get(scope as usize))
+                        .and_then(|method| method.parent);
+                    (class, self.at(at + 4).to_owned())
+                } else {
+                    (scope, format!("${}", self.at(at + 1)))
+                };
+                let known = found.entry(key).or_insert_with(|| made.clone());
+                if *known != made {
+                    *known = None;
+                }
+            };
+            if keyed {
+                hold(self.made(value));
+            } else if self.at(value) == "[" && self.at(value + 1) != "]" {
+                let Some(close) = self.behind(value) else {
+                    continue;
+                };
+                let mut item = value + 1;
+                while item + 1 < close {
+                    let mut end = item;
+                    let mut start = item;
+                    while end + 1 < close && self.at(end) != "," {
+                        // `'a' => new Row()`
+                        if self.at(end) == "=" && self.at(end + 1) == ">" {
+                            start = end + 2;
+                        }
+                        end = match self.at(end) {
+                            "(" | "[" | "{" => self.behind(end).unwrap_or(close),
+                            _ => end + 1,
+                        };
+                    }
+                    hold(self.made(start));
+                    item = end + 1;
+                }
+            }
+        }
+        for (key, element) in found {
+            elements.entry(key).or_insert(element);
+        }
+    }
+
+    /// `Row` of `new Row(..)` as a whole value.
+    fn made(&self, at: usize) -> Option<String> {
+        if self.at(at) != "new" {
+            return None;
+        }
+        let (class, end) = self.path(at)?;
+        (!class.contains(['.', '(']) && matches!(self.at(end), "," | ";" | "]" | ")"))
+            .then_some(class)
+    }
+
+    /// `function make() { return new Row(); }`: the result where nothing declares one and every
+    /// `return` gives a new object of one class.
+    fn given_back(&self, scopes: &Scopes<'_>, facts: &mut Facts, elements: &mut Elements) {
+        let declared: FastSet<Option<u32>> = facts
+            .bindings
+            .iter()
+            .filter(|binding| binding.name.is_empty())
+            .map(|binding| binding.scope)
+            .collect();
+        let functions = self.functions(scopes, facts);
+        let mut results: FastMap<u32, Option<String>> = FastMap::default();
+        for at in 0..self.tokens.len() {
+            if !matches!(self.at(at), "return" | "yield")
+                || matches!(
+                    at.checked_sub(1).map_or("", |at| self.at(at)),
+                    "$" | ">" | ":" | "::"
+                )
+            {
+                continue;
+            }
+            let byte = self.tokens[at].start;
+            let mut owner = functions
+                .partition_point(|function| function.bytes.start <= byte)
+                .checked_sub(1);
+            while let Some(index) = owner
+                && functions[index].bytes.end <= byte
+            {
+                owner = functions[index].around;
+            }
+            let Some(function) = owner.map(|index| &functions[index]) else {
+                continue;
+            };
+            let Some(scope) = function.scope.filter(|_| function.named) else {
+                continue;
+            };
+            if self.at(at) == "yield" {
+                // `yield 'a' => new Row();`
+                let keyed = (at + 1..at + 8)
+                    .take_while(|&key| self.at(key) != ";")
+                    .find(|&key| self.at(key) == "=" && self.at(key + 1) == ">");
+                let element = self.made(keyed.map_or(at + 1, |key| key + 2));
+                let symbol = &facts.symbols[scope as usize];
+                let keys = match symbol.parent {
+                    None => vec![
+                        (Some(scope), "()".to_owned()),
+                        (None, format!("{}()", symbol.name)),
+                    ],
+                    parent => vec![(parent, format!("{}()", symbol.name))],
+                };
+                for key in keys {
+                    let known = elements.entry(key).or_insert_with(|| element.clone());
+                    if *known != element {
+                        *known = None;
+                    }
+                }
+                results.insert(scope, None);
+                continue;
+            }
+            let made = self.made(at + 1);
+            let known = results.entry(scope).or_insert_with(|| made.clone());
+            if *known != made {
+                *known = None;
+            }
+        }
+        let mut results: Vec<_> = results.into_iter().collect();
+        results.sort_unstable();
+        for (scope, made) in results {
+            if let Some(made) = made
+                && !declared.contains(&Some(scope))
+            {
+                facts.bindings.push(Binding {
+                    scope: Some(scope),
+                    name: String::new().into(),
+                    type_name: made.into(),
+                    line: facts.symbols[scope as usize].line,
+                    visibility: None,
+                    value_byte: NO_BYTE,
+                    declared: true,
+                });
+            }
+        }
+    }
+
+    /// The argument with the list and the parameters of the function that get its items.
+    fn takes_list(&self, at: usize) -> Option<(usize, usize, Range<usize>)> {
+        Some(match self.at(at) {
+            "array_map" => (1, 0, 0..1),
+            "array_filter" | "array_walk" | "array_find" | "array_any" | "array_all" => {
+                (0, 1, 0..1)
+            }
+            "usort" | "uasort" => (0, 1, 0..2),
+            "array_reduce" => (0, 1, 1..2),
+            _ => return None,
+        })
+    }
+
+    /// The parameters of `array_map(fn ($row) => $row->go(), $rows)`.
+    fn handed(
+        &self,
+        at: usize,
+        scopes: &Scopes<'_>,
+        facts: &Facts,
+        elements: &Elements,
+    ) -> Vec<Binding> {
+        let mut found = Vec::new();
+        let (Some((list, function, places)), Some(close)) =
+            (self.takes_list(at), self.behind(at + 1))
+        else {
+            return found;
+        };
+        // Where each argument starts.
+        let mut arguments = vec![at + 2];
+        let mut next = at + 2;
+        while next + 1 < close {
+            next = match self.at(next) {
+                "(" | "[" | "{" => self.behind(next).unwrap_or(close),
+                "," => {
+                    arguments.push(next + 1);
+                    next + 1
+                }
+                _ => next + 1,
+            };
+        }
+        let (Some(&list), Some(&function)) = (arguments.get(list), arguments.get(function)) else {
+            return found;
+        };
+        let mut head = function + usize::from(self.at(function) == "static");
+        if !matches!(self.at(head), "fn" | "function") {
+            return found;
+        }
+        head += 1;
+        head += usize::from(self.at(head) == "&");
+        let Some(end) = self.behind(head).filter(|_| self.at(head) == "(") else {
+            return found;
+        };
+        let Some((path, _)) = self.list(list) else {
+            return found;
+        };
+        let scope = scopes.at(self.tokens[at].start as usize);
+        let Some(element) = item_of(&path, scope, facts, elements) else {
+            return found;
+        };
+        let names = (head + 1..end)
+            .filter(|&at| self.at(at) == "$" && matches!(self.at(at - 1), "(" | "," | "&"));
+        for (place, name) in names.enumerate() {
+            if places.contains(&place) {
+                found.push(self.named(scopes, name, element.clone(), false));
+            }
+        }
+        found
     }
 
     /// `$row = $this->rows[$id];` and `$row = end($rows);`
@@ -1571,7 +1916,8 @@ impl Words<'_> {
                 .then(|| self.behind(end))?
                 .map(|behind| (path, behind))?
         };
-        if self.at(end) != ";" {
+        // `while ($row = array_pop($rows)) {`
+        if !matches!(self.at(end), ";" | ")") {
             return None;
         }
         let scope = scopes.at(self.tokens[at].start as usize);
@@ -1587,7 +1933,13 @@ impl Words<'_> {
         facts: &Facts,
         elements: &Elements,
     ) -> Option<Binding> {
-        let (path, end) = self.list(start)?;
+        // `foreach ([new Row()] as $row)`
+        let literal = self.at(start) == "[";
+        let made = literal.then(|| self.made(start + 1)).flatten();
+        let (path, end) = match made {
+            Some(class) => (class, self.behind(start)?),
+            None => self.list(start)?,
+        };
         if self.at(end) != "as" {
             return None;
         }
@@ -1600,7 +1952,11 @@ impl Words<'_> {
             return None;
         }
         let scope = scopes.at(self.tokens[start].start as usize);
-        let element = item_of(&path, scope, facts, elements)?;
+        let element = if literal {
+            path
+        } else {
+            item_of(&path, scope, facts, elements)?
+        };
         Some(self.named(scopes, name, element, false))
     }
 
@@ -1974,14 +2330,24 @@ impl Words<'_> {
 
     /// The index behind the expression at `from`.
     fn expression_end(&self, from: usize) -> usize {
-        let mut at = from;
-        loop {
-            match self.at(at) {
-                "" | ";" | "," | ")" | "]" | "}" => return at,
-                "(" | "[" | "{" => at = self.behind(at).unwrap_or(self.tokens.len()),
-                _ => at += 1,
-            }
+        self.ends.get(from).map_or(from, |&end| end as usize)
+    }
+
+    /// The end of the expression at each token, read once from behind.
+    fn expression_ends(&self) -> Vec<u32> {
+        let count = self.tokens.len();
+        let mut ends = vec![count as u32; count + 1];
+        for at in (0..count).rev() {
+            ends[at] = match self.at(at) {
+                ";" | "," | ")" | "]" | "}" => at as u32,
+                "(" | "[" | "{" => {
+                    let behind = self.behind(at).unwrap_or(count);
+                    ends[behind.min(count)]
+                }
+                _ => ends[at + 1],
+            };
         }
+        ends
     }
 
     fn start(&self, index: usize) -> u32 {
@@ -2153,16 +2519,24 @@ impl Words<'_> {
 
     /// The `:` of the `? :` whose first branch starts at `from`.
     fn other_branch(&self, from: usize) -> Option<usize> {
-        let mut at = from;
-        loop {
-            match self.at(at) {
-                "" | ";" | ")" | "]" | "}" | "," => return None,
-                "(" | "[" | "{" => at = self.behind(at)?,
-                ":" if self.at(at + 1) == ":" => at += 2,
-                ":" => return Some(at),
-                _ => at += 1,
-            }
+        let colon = *self.colons.get(from)?;
+        (colon != NO_COLON).then_some(colon as usize)
+    }
+
+    /// The next single `:` of the expression at each token, read once from behind.
+    fn next_colons(&self) -> Vec<u32> {
+        let count = self.tokens.len();
+        let mut colons = vec![NO_COLON; count + 2];
+        for at in (0..count).rev() {
+            colons[at] = match self.at(at) {
+                ";" | ")" | "]" | "}" | "," => NO_COLON,
+                "(" | "[" | "{" => self.behind(at).map_or(NO_COLON, |behind| colons[behind]),
+                ":" if self.at(at + 1) == ":" => colons[at + 2],
+                ":" => at as u32,
+                _ => colons[at + 1],
+            };
         }
+        colons
     }
 
     /// The index behind the statement at `from`; nothing for `if (..):`.
@@ -2249,7 +2623,7 @@ impl Words<'_> {
                 continue;
             }
             let scope = scopes.at(from);
-            let Some(element) = element(&path, scope, facts, elements) else {
+            let Some(element) = item_of(&path, scope, facts, elements) else {
                 continue;
             };
             let name = format!("${}_element", path.replace(['$', '.', '(', ')', ':'], "_"));
@@ -2259,7 +2633,7 @@ impl Words<'_> {
                 type_name: element.into(),
                 line: reference.line,
                 visibility: None,
-                value_byte: NO_BYTE,
+                value_byte: reference.byte,
                 declared: false,
             });
             renamed.push((index, name));
@@ -2434,7 +2808,10 @@ fn share_items(facts: &mut Facts, elements: &Elements) {
     let mut lines: Vec<String> = elements
         .iter()
         .filter_map(|((class, name), element)| {
-            let class = (*class).filter(|&class| facts.symbols[class as usize].kind().is_type())?;
+            let class = (*class).filter(|&class| {
+                let kind = facts.symbols[class as usize].kind();
+                kind.is_type() || name == "()"
+            })?;
             Some(format!("{class}\t{name}\t{}\n", element.as_deref()?))
         })
         .collect();
@@ -2460,8 +2837,9 @@ fn share_items(facts: &mut Facts, elements: &Elements) {
 /// `$this.collector.rows().#item`.
 fn item_of(path: &str, scope: Option<u32>, facts: &Facts, elements: &Elements) -> Option<String> {
     element(path, scope, facts, elements).or_else(|| {
-        let (_, last) = path.rsplit_once('.')?;
-        let known = !last.is_empty() && path.starts_with('$');
+        // `$rows` is what it was given, `rows()` states it where it is declared.
+        let last = path.rsplit_once('.').map_or(path, |(_, last)| last);
+        let known = !last.is_empty() && path != "$this";
         known.then(|| {
             let (prefix, item) = (facts::TYPEOF_PREFIX, facts::STEP_ITEM);
             format!("{prefix}{path}.{item}")
@@ -2476,6 +2854,7 @@ fn element(path: &str, scope: Option<u32>, facts: &Facts, elements: &Elements) -
             (class, member.to_owned())
         }
         Some(_) => return None,
+        None if path.ends_with("()") && !path.contains('.') => (None, path.to_owned()),
         None if !path.contains('.') => (scope, path.to_owned()),
         None => return None,
     };
@@ -2543,7 +2922,7 @@ mod tests {
             ("$a = static::$one ?? new Row();", &["$a typeof:static.one"]),
             ("$a = clone $b;", &["$a typeof:$b"]),
             ("$a = $b + 1;", &[]),
-            ("$a = $b[0];", &[]),
+            ("$a = $b[0];", &["$a typeof:$b.#item"]),
             ("$a = 5;", &[]),
             ("catch (\\Err $a) {}", &["$a \\Err"]),
             ("catch (Err | Other $a) {}", &[]),
@@ -2591,10 +2970,23 @@ mod tests {
     #[test]
     fn open_brackets_are_read_once() {
         let start = std::time::Instant::now();
-        for part in ["[", "function f(", "$a = [", "f($a instanceof B && ("] {
+        for part in [
+            "[",
+            "function f(",
+            "$a = [",
+            "f($a instanceof B && (",
+            "$a = $b ? ",
+            "$a = [new B(), ",
+            "$a[] = new B(); ",
+            "array_map(fn($a) => ",
+            "function f() { return new A(); ",
+            "function f() { yield new A(); } ",
+            "$a = [...",
+            "A ...$a, ",
+        ] {
             read(&format!("<?php\n{}", part.repeat(40_000)));
         }
-        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+        assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
     }
 
     #[test]
