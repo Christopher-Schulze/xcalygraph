@@ -6,8 +6,8 @@
 use super::fast::lexer::{Tok, Token};
 use super::function_pointers::code_tokens;
 use crate::domain::facts::{
-    CPP_INITIALIZER, CPP_NAMED, CPP_PLAIN, CPP_USED_NAME, CPP_USED_SPACE, Facts, NO_ARITY, Ref,
-    RefKind, SourceIdentity, SourceIdentityKind,
+    CPP_ARROW, CPP_INITIALIZER, CPP_NAMED, CPP_PLAIN, CPP_USED_NAME, CPP_USED_SPACE, Facts,
+    NO_ARITY, Ref, RefKind, SourceIdentity, SourceIdentityKind,
 };
 
 const UNPAIRED: usize = usize::MAX;
@@ -53,6 +53,7 @@ pub fn add(source: &[u8], facts: &mut Facts) {
     }
     reader.read();
     reader.indexed();
+    reader.arrows();
     reader.report_calls(facts);
     let arguments = reader.arguments(facts);
     for (path, lines) in &reader.named {
@@ -164,6 +165,16 @@ impl<'s> Reader<'s> {
             {
                 names.insert(self.text(at));
             }
+            // `(*row).open()`, `*row;`, `for (auto& row : rows)` over an array
+            let taken = self.is_word(at)
+                && at > 1
+                && (self.text(at - 1) == "*"
+                    && matches!(self.text(at - 2), "(" | "=" | "return" | ",")
+                    || self.text(at - 1) == ":" && self.text(at - 2) != ":")
+                && matches!(self.text(at + 1), ")" | ";");
+            if taken {
+                names.insert(self.text(at));
+            }
         }
         if names.is_empty() {
             return;
@@ -210,6 +221,118 @@ impl<'s> Reader<'s> {
             );
             self.declare(at, &written);
         }
+    }
+
+    /// `row->open()` where the last declaration of the name is `Row row` and no `Row* row`: the
+    /// class has an operator for it. So has the `Row` behind `(*rows)->open()`.
+    fn arrows(&mut self) {
+        let mut plain: std::collections::BTreeMap<&str, bool> = std::collections::BTreeMap::new();
+        let mut found = Vec::new();
+        for at in 1..self.tokens.len() {
+            let arrow = self.text(at + 1) == "-"
+                && self.text(at + 2) == ">"
+                && self.is_word(at + 3)
+                && self.text(at + 4) == "(";
+            if arrow {
+                let first = self.pairs[at];
+                let taken = self.text(at) == ")"
+                    && first + 3 == at
+                    && self.text(first + 1) == "*"
+                    && self.is_word(first + 2);
+                if taken || self.is_word(at) && plain.get(self.text(at)) == Some(&true) {
+                    found.push(self.tokens[at + 3].start);
+                }
+                continue;
+            }
+            if !self.is_word(at) || !matches!(self.text(at + 1), "," | ")" | ";" | "=" | "{" | "(")
+            {
+                continue;
+            }
+            let mut last = at - 1;
+            while last > 0 && self.text(last) == "&" {
+                last -= 1;
+            }
+            let word = self.text(last);
+            if self.is_word(last) && word.starts_with(|ch: char| ch.is_ascii_uppercase()) {
+                plain.insert(self.text(at), true);
+            } else if matches!(word, "*" | ">" | "auto") {
+                plain.insert(self.text(at), false);
+            }
+        }
+        let line = |byte: &u32| format!("{CPP_ARROW}\t{byte}\t{byte}\t");
+        self.locals.extend(found.iter().map(line));
+    }
+
+    /// `[](auto& a, auto& b)` in `std::sort(rows.begin(), rows.end(), ..)` takes the items.
+    fn lambda_parameter(&mut self, auto: usize, name: usize) {
+        const OF_BOTH: [&str; 9] = [
+            "sort",
+            "stable_sort",
+            "max_element",
+            "min_element",
+            "is_sorted",
+            "unique",
+            "nth_element",
+            "partial_sort",
+            "adjacent_find",
+        ];
+        const OF_ONE: [&str; 18] = [
+            "for_each",
+            "find_if",
+            "find_if_not",
+            "count_if",
+            "any_of",
+            "all_of",
+            "none_of",
+            "remove_if",
+            "erase_if",
+            "copy_if",
+            "partition",
+            "stable_partition",
+            "transform",
+            "generate",
+            "replace_if",
+            "partition_point",
+            "partition_copy",
+            "remove_copy_if",
+        ];
+        let list = self.outer[auto];
+        if list == UNPAIRED || self.text(list) != "(" || !self.before_is(list, "]") {
+            return;
+        }
+        let call = self.outer[self.pairs[list - 1]];
+        if call == UNPAIRED || self.text(call) != "(" || call < 4 || !self.is_word(call - 1) {
+            return;
+        }
+        let place = (list + 1..auto).filter(|&at| self.text(at) == ",").count();
+        let function = self.text(call - 1);
+        let fits =
+            OF_BOTH.contains(&function) && place < 2 || OF_ONE.contains(&function) && place == 0;
+        let ranges = self.text(call - 4) == "ranges";
+        let standard = self.before_is(call - 1, ":") && (ranges || self.text(call - 4) == "std");
+        if !fits || !standard {
+            return;
+        }
+        let first = call + 1;
+        let mut end = first;
+        while !matches!(self.text(end), "" | "," | ")") {
+            end = if self.pairs[end] != UNPAIRED {
+                self.pairs[end]
+            } else {
+                end
+            } + 1;
+        }
+        if end == first {
+            return;
+        }
+        let value = self.span(first, end - 1);
+        // The whole container, or the place that an iterator stands at.
+        let written = if ranges || function == "erase_if" {
+            format!("*{value}")
+        } else {
+            format!("=*{value}")
+        };
+        self.declare(name, &written);
     }
 
     /// The end of the path of names that starts at `at`: `net::Row`.
@@ -337,8 +460,20 @@ impl<'s> Reader<'s> {
         else {
             return;
         };
-        let name = close + 2;
-        if !matches!(self.text(close + 1), "class" | "struct") || !self.is_word(name) {
+        let class = matches!(self.text(close + 1), "class" | "struct");
+        let name = if class {
+            close + 2
+        } else {
+            // `template <class T> T* Store::make(T row)`
+            let limit = (close + 48).min(self.tokens.len());
+            let open = (close + 1..limit)
+                .find(|&at| matches!(self.text(at), "(" | ";" | "{" | "=" | "using" | "template"));
+            match open {
+                Some(open) if self.text(open) == "(" => open - 1,
+                _ => return,
+            }
+        };
+        if !self.is_word(name) {
             return;
         }
         let mut names = Vec::new();
@@ -360,7 +495,9 @@ impl<'s> Reader<'s> {
         }
         names.push(last);
         let name = self.text(name);
-        self.fields.push(format!("{name}\t<\t{}", names.join(",")));
+        let kind = if class { "<" } else { "<()" };
+        self.fields
+            .push(format!("{name}\t{kind}\t{}", names.join(",")));
     }
 
     /// `Repairer repairer(name, options);`, which the queries take for a function.
@@ -632,6 +769,11 @@ impl<'s> Reader<'s> {
             at = close;
         } else if self.is_word(at) {
             names.push((at, String::new()));
+        }
+        if let [(name, _)] = names.as_slice()
+            && matches!(self.text(at + 1), "," | ")")
+        {
+            return self.lambda_parameter(auto, *name);
         }
         let kind = match self.text(at + 1) {
             "=" if self.text(at + 2) != "=" => "=",

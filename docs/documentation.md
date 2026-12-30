@@ -172,7 +172,7 @@ Every language drops unqualified references to its builtins and prelude names, u
 
 Function pointers of C, C++ and Objective-C (`src/extract/function_pointers.rs`, one token reader for both extraction paths): a function stored by an initializer (`.open = disk_open`, `{ net_open, net_close }`, also in arrays and unnamed structs), an assignment (`hook = f`, `ops->open = f`) or an argument (`each(f)`) is used there, and a call through the pointer (`ops->open(p)`, `(*hook)(v)`, `handlers[i](v)`, `fn(3)` on a parameter) reaches every function the project stores in it. A parameter that is stored or passed on stands for what the callers pass, over up to eight functions. Such calls are always inferred; a named variable (`disk_ops.open(p)`) gives its own functions only, and a pointer with more than 24 functions gives none.
 
-C++ receivers are followed as they are written (`src/extract/cpp_types.rs` reads the full types of members, variables, `auto` and loops, `src/resolve/cpp_values.rs` follows them): smart pointers and `optional`, the standard containers with their element access, iterators and pairs, structured bindings, casts, `make_unique`, `std::move`, aliases, declared results and fields of the project, and class templates with their arguments. `p->open()` on a `unique_ptr<Store>` calls `Store::open`, `p.reset()` calls nothing of the project. Initializer lists call the constructors of bases and members, `key(3)` the call operator of a variable. A call whose steps are all declared is exact. Implicit conversions, copies and assignments without a visible call are not reported.
+C++ receivers are followed as they are written (`src/extract/cpp_types.rs` reads the full types of members, variables, `auto` and loops, `src/resolve/cpp_values.rs` follows them): smart pointers and `optional`, the standard containers with their element access, iterators and pairs, structured bindings, casts, `make_unique`, `std::move`, aliases, declared results and fields of the project, and class templates with their arguments; also `wide ? row : other`, operators of the project (`row + other`, `*row`, `row(1)`), `Row{}`, `std::get`, `std::make_pair` and the like, the results of `std::find_if` and other algorithms and the `auto` parameters of the lambdas that they take, `std::function`, loops over classes with `begin()`, and function templates whose parameter an argument or `<Row>` tells. `held->open()` of a class with `operator->` means what the operator gives. `p->open()` on a `unique_ptr<Store>` calls `Store::open`, `p.reset()` calls nothing of the project. Initializer lists call the constructors of bases and members, `key(3)` the call operator of a variable. A call whose steps are all declared is exact. Implicit conversions, copies and assignments without a visible call are not reported.
 
 C heads that macros make unreadable are rewritten with the same byte length before the fast path or the grammar reads the file (`src/extract/c_specifiers.rs`). A declaration has one type word and one name, so every further plain word is a macro (`MEM_STATIC int f(void)`, `int WINAPI f(void)`). `PHP_FUNCTION(sum) {`, `SYSCALL_DEFINE1(close, unsigned int, fd) {` and `int PRIV(add)(int a) {` define `sum`, `close` and `add`, `STACK_OF(T) *list` has the type `STACK_OF(T)`. The macros stay references, and signatures show the written text. Where the grammar reports a parse error but the fast path reads the whole file, the file counts as complete.
 
@@ -1086,7 +1086,7 @@ The retained timing artifacts and exact source identities are required when comp
 
 ### Relation accuracy
 
-Measured 2026-12-30 with extraction 396 and resolution 334. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
+Measured 2026-12-30 with extraction 397 and resolution 335. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
 
 Recall counts distinct reference pairs found. Exact and inferred count right/wrong claims, including compiler-confirmed targets whose caller remains unproven in the compiler index comparison. Unjudged counts explicit unknown verdicts outside precision. Files counts extracted files of all roles across the project. Oracle scope differs by language. SQL lacks a pinned run. Bash, Groovy, Kotlin and Scala lack comparable totals.
 
@@ -1097,7 +1097,7 @@ Recall counts distinct reference pairs found. Exact and inferred count right/wro
 | blade | laravel.io | 668/668 | 520/0 | 152/0 | 91 | 563 |
 | c | lua | 1587/1587 | 3331/0 | 40/0 | 9757 | 109 |
 | cobol | cobol-programming-course | 1036/1036 | 984/0 | 2/0 | 0 | 362 |
-| cpp | leveldb | 1140/1157 | 1969/0 | 774/2 | 4927 | 147 |
+| cpp | leveldb | 1140/1157 | 1971/0 | 773/2 | 4927 | 147 |
 | csharp | eshoponweb | 285/286 | 373/0 | 49/0 | 71 | 426 |
 | csharp | mediatr | 414/416 | 614/0 | 87/2 | 457 | 192 |
 | csharp | serilog † | 3311/3338 | 6013/0 | 1117/18 | 968 | 1052 |

@@ -751,6 +751,9 @@ pub const CPP_NAMED: &str = ":n";
 /// In front of the type of a variable that only `rows[0]` needs.
 #[cfg(feature = "lang-cpp")]
 pub const CPP_PLAIN: char = '!';
+/// In place of a name: a call behind `->` on a variable that is declared without a star.
+#[cfg(feature = "lang-cpp")]
+pub const CPP_ARROW: &str = "->";
 #[cfg(feature = "lang-cpp")]
 pub const CPP_USED_SPACE: &str = ":u";
 #[cfg(feature = "lang-cpp")]
