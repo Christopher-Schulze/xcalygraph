@@ -196,6 +196,73 @@ fn messages_follow_an_edit_of_either_end() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// What a call hands over types the parameter in another file, also after an edit of the call.
+#[test]
+fn ruby_parameters_follow_an_edit_of_their_calls() -> Result<(), Box<dyn Error>> {
+    let root = support::exclusive_dir("ruby-handed")?;
+    fs::write(
+        root.join("kinds.rb"),
+        "class Row\n  def sell; end\nend\nclass Page\n  def sell; end\nend\n",
+    )?;
+    fs::write(
+        root.join("shop.rb"),
+        "class Shop\n  def run(item)\n    item.sell\n  end\nend\n",
+    )?;
+    let main = root.join("main.rb");
+    fs::write(&main, "def start\n  Shop.new.run(Row.new)\nend\n")?;
+    let callers = |name: &str| -> Result<bool, Box<dyn Error>> {
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &root)
+            .args(["show", name, "-C"])
+            .arg(&root)
+            .output()?;
+        Ok(String::from_utf8(output.stdout)?.contains("< Shop.run"))
+    };
+    assert_eq!((callers("Row.sell")?, callers("Page.sell")?), (true, false));
+    fs::write(&main, "def start\n  Shop.new.run(Page.new)\nend\n")?;
+    assert_eq!((callers("Row.sell")?, callers("Page.sell")?), (false, true));
+    fs::write(&main, "def start\n  Shop.new.run(1)\nend\n")?;
+    assert_eq!(
+        (callers("Row.sell")?, callers("Page.sell")?),
+        (false, false)
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// The same in Python, where a list hands over its items and a check knows more than the calls.
+#[test]
+fn python_parameters_follow_an_edit_of_their_calls() -> Result<(), Box<dyn Error>> {
+    let root = support::exclusive_dir("python-handed")?;
+    fs::write(
+        root.join("kinds.py"),
+        "class Row:\n    def sell(self): pass\n\nclass Page:\n    def sell(self): pass\n",
+    )?;
+    fs::write(
+        root.join("shop.py"),
+        "def run(items):\n    for item in items:\n        item.sell()\n",
+    )?;
+    let main = root.join("main.py");
+    let start = "from kinds import Page, Row\nfrom shop import run\n\ndef start():\n    run(";
+    fs::write(&main, format!("{start}[Row()])\n"))?;
+    let callers = |name: &str| -> Result<bool, Box<dyn Error>> {
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &root)
+            .args(["show", name, "-C"])
+            .arg(&root)
+            .output()?;
+        Ok(String::from_utf8(output.stdout)?.contains("< run"))
+    };
+    assert_eq!((callers("Row.sell")?, callers("Page.sell")?), (true, false));
+    fs::write(&main, format!("{start}[Page()])\n"))?;
+    assert_eq!((callers("Row.sell")?, callers("Page.sell")?), (false, true));
+    fs::write(&main, format!("{start}[1])\n"))?;
+    assert_eq!(
+        (callers("Row.sell")?, callers("Page.sell")?),
+        (false, false)
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 fn copy(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {

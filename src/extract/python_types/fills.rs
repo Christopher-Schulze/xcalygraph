@@ -1,6 +1,6 @@
 //! What a list or dictionary that starts empty gets later: `rows.append(row)`, `by[key] = row`.
 
-use super::{Block, FastSet, Locals, Origin, Pending, Places, Reader, UNKNOWN, grouped};
+use super::{Block, FastSet, Names, Origin, Pending, Places, Reader, UNKNOWN, grouped};
 use crate::domain::python_values::Statement;
 use std::ops::Range;
 
@@ -232,7 +232,7 @@ impl Reader<'_, '_> {
     }
 
     /// Hands the items of fields and variables on, once every empty one is known.
-    pub(super) fn fill(&mut self, locals: &Locals) -> String {
+    pub(super) fn fill(&mut self, locals: &Names) -> String {
         let fills = std::mem::take(&mut self.fills);
         for (class, field, value) in fills.fields {
             let key = (class, field);
@@ -242,7 +242,7 @@ impl Reader<'_, '_> {
         }
         let mut statements = String::new();
         for (name, value) in fills.variables {
-            let own = locals.at(value.scope, &name, value.at).is_some();
+            let own = locals.locals.at(value.scope, &name, value.at).is_some();
             if !own && fills.empty.contains(&(None, name.clone())) {
                 let value = self.closed(locals, &value, None, 0);
                 Statement::Variable(&name, &value, false).write(&mut statements);

@@ -2,7 +2,9 @@
 //! variable, an `attr_reader` and an RSpec `let` hold: `res = MockRequest.new(app).get("/")`.
 
 mod checks;
+mod handed;
 mod lists;
+mod made_classes;
 
 use super::constant_reads::{Scopes, line_symbol, value};
 use super::engine::Spans;
@@ -27,6 +29,8 @@ struct Words<'t> {
     mixins: FastMap<u32, Vec<usize>>,
     /// Where the file declares each constant first.
     constants: FastMap<&'t str, usize>,
+    /// The first method of a block in no class.
+    methods: FastMap<u32, u32>,
 }
 
 /// The methods of a class by its place and their name.
@@ -134,6 +138,8 @@ enum Open {
 #[derive(Default, PartialEq, Eq, PartialOrd, Ord)]
 struct Held {
     types: Vec<String>,
+    /// Values that start with a parameter of a method.
+    handed: Vec<String>,
     /// Some value has a type that the file does not tell.
     unsure: bool,
 }
@@ -256,9 +262,13 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
         ends: Ends::default(),
         mixins: FastMap::default(),
         constants: FastMap::default(),
+        methods: FastMap::default(),
     };
     words.ends = words.find_ends();
     (words.blocks, words.inside, words.branches) = words.open_blocks();
+    let scopes = Scopes::new(spans);
+    let made = words.made_classes(&scopes, facts);
+    words.methods = words.first_methods(&scopes, facts);
     words.mixins = words.block_mixins();
     for at in 0..words.tokens.len() {
         let name = words.at(at);
@@ -303,7 +313,6 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
             symbol.signature = head.into();
         }
     }
-    let scopes = Scopes::new(spans);
     words.hidden(&scopes, facts);
     words.calls(facts);
     words.name_lists(&scopes, facts);
@@ -320,11 +329,13 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     words.results(spans, facts);
     words.assignments(&scopes, facts);
     words.list_items(&scopes, facts);
+    words.handed(&scopes, &made, facts);
 }
 
+/// Whether a path names a class; `#7` is the class without a name that the method 7 stands in.
 fn is_constant(path: &str) -> bool {
     path.split("::")
-        .all(|name| name.starts_with(|ch: char| ch.is_ascii_uppercase()))
+        .all(|name| name.starts_with(|ch: char| ch.is_ascii_uppercase() || ch == '#'))
 }
 
 /// `Row` of `Row.new()`; the call or the value for anything else.
@@ -473,7 +484,11 @@ impl<'t> Words<'t> {
             match name {
                 "nil" | "true" | "false" | "not" | "if" | "unless" | "case" | "begin" | "while"
                 | "lambda" | "proc" | "yield" | "super" | "return" | "raise" | "def" | "class"
-                | "end" => return None,
+                | "end"
+                    if name != "class" || path.is_empty() =>
+                {
+                    return None;
+                }
                 "described_class" if path.is_empty() => path.push_str(self.described(index)?),
                 _ => path.push_str(name),
             }
@@ -586,11 +601,28 @@ impl<'t> Words<'t> {
                 end = self.behind(end)?;
             }
         }
-        let class = above.map_or(mixed, |(path, _)| path);
+        let class = match above {
+            // Its own methods come before those of the class above.
+            Some((path, _)) if mixed.starts_with('#') => {
+                let own = mixed.split('&').next().unwrap_or_default();
+                format!("{own}&{path}")
+            }
+            Some((path, _)) => path,
+            None => mixed,
+        };
         (!class.is_empty()).then_some((class, end))
     }
 
     /// What the class or the module of a block mixes in: `Dsl&Rows`.
+    fn mixed_in(&self, index: usize) -> String {
+        let mixed = self.mixed(index);
+        match mixed.strip_prefix('#') {
+            Some(rest) => rest.split_once('&').map_or("", |(_, rest)| rest).to_owned(),
+            None => mixed,
+        }
+    }
+
+    /// The same with the own methods of the block in front: `#7&Dsl&Rows`.
     fn mixed(&self, index: usize) -> String {
         let statements = u32::try_from(index)
             .ok()
@@ -602,7 +634,11 @@ impl<'t> Words<'t> {
             .map(|(path, _)| path)
             .filter(|path| is_constant(path))
             .collect();
-        paths.join("&")
+        let own = u32::try_from(index)
+            .ok()
+            .and_then(|index| self.methods.get(&index));
+        let own = own.map(|method| format!("#{method}"));
+        own.into_iter().chain(paths).collect::<Vec<_>>().join("&")
     }
 
     /// The constant of `describe Shop::Row do`.
@@ -2049,6 +2085,7 @@ impl<'t> Words<'t> {
         // Parameters without a type, and the block of those that a block takes.
         let mut untyped: Vec<(usize, Option<usize>)> = Vec::new();
         let mut parameters: FastSet<(Option<u32>, &str)> = FastSet::default();
+        let (_, handed_over) = self.parameters(scopes);
         let mut read = 0;
         for at in 0..self.tokens.len() {
             let word = self.at(at);
@@ -2135,17 +2172,37 @@ impl<'t> Words<'t> {
             let written = self.value(value);
             if own || word.starts_with('@') {
                 if let Some(class) = self.class_at(scopes, start, facts) {
-                    // A path that begins with a local of the method means nothing outside of it.
+                    let bare = word.trim_start_matches('@');
+                    // `@state = @state.with(rows: 1)` changes no type.
+                    let same = written.as_deref().is_some_and(|written| {
+                        let path = written
+                            .strip_prefix(facts::TYPEOF_PREFIX)
+                            .unwrap_or(written);
+                        path.strip_prefix('@')
+                            .and_then(|path| path.strip_prefix(bare))
+                            == Some(".with()")
+                    });
+                    if same {
+                        continue;
+                    }
+                    let known = held.entry((class, bare)).or_default();
+                    // A path that begins with a local of the method means nothing outside of it,
+                    // but the calls of the method tell what a parameter is.
+                    let handed = written.as_deref().and_then(|written| {
+                        handed::from_parameter(written, scopes.at(start), &handed_over)
+                    });
                     let written = written
                         .filter(|written| written.starts_with(|ch: char| ch.is_ascii_uppercase()));
-                    let bare = word.trim_start_matches('@');
-                    let known = held.entry((class, bare)).or_default();
-                    known.unsure |= written.is_none();
-                    if let Some(written) = written
-                        && known.types.len() < 2
-                        && !known.types.contains(&written)
+                    known.unsure |= written.is_none() && handed.is_none();
+                    let types = match handed {
+                        Some(_) => &mut known.handed,
+                        None => &mut known.types,
+                    };
+                    if let Some(written) = handed.or(written)
+                        && types.len() < 2
+                        && !types.contains(&written)
                     {
-                        known.types.push(written);
+                        types.push(written);
                     }
                     continue;
                 }
@@ -2307,6 +2364,13 @@ impl<'t> Words<'t> {
         });
         facts.bindings.extend(found);
         let mut held: Vec<_> = held.into_iter().collect();
+        for (_, written) in &mut held {
+            if written.types.is_empty() {
+                written.types = std::mem::take(&mut written.handed);
+            } else {
+                written.unsure |= !written.handed.is_empty();
+            }
+        }
         held.sort_unstable();
         let read: FastSet<(u32, &str)> = held
             .iter()
@@ -2334,7 +2398,8 @@ impl<'t> Words<'t> {
                 value_byte: NO_BYTE,
                 declared: false,
             });
-            if is_constant(written) && !unsure && readers.contains(&(class, name)) {
+            let known = is_constant(written) || written.starts_with(facts::HANDED_PREFIX);
+            if known && !unsure && readers.contains(&(class, name)) {
                 add_field(facts, class, name, written.clone());
             }
         }
@@ -2599,6 +2664,10 @@ impl<'t> Words<'t> {
             return Object::Same;
         };
         let (word, dotted) = (self.at(name), name > start);
+        // The body of `Pair = Struct.new(:left) do` is one of a class.
+        if self.names_class(start) {
+            return Object::Same;
+        }
         let hands = self.at(block.open + 1) == "|";
         if word == "new" && dotted {
             let (from, to) = (self.tokens[start].start, self.tokens[name - 1].start);
@@ -2608,9 +2677,9 @@ impl<'t> Words<'t> {
                     let first = name + 1 + usize::from(self.at(name + 1) == "(");
                     let above = (first < block.open).then(|| self.path(first)).flatten();
                     let above = above.map(|(path, _)| path).filter(|path| is_constant(path));
-                    Object::Class(above.unwrap_or_else(|| self.mixed(index)))
+                    Object::Class(above.unwrap_or_else(|| self.mixed_in(index)))
                 }
-                "Module" => Object::Class(self.mixed(index)),
+                "Module" => Object::Class(self.mixed_in(index)),
                 "Struct" | "Proc" | "Thread" => Object::Same,
                 _ if hands => Object::Same,
                 _ if is_constant(class) => Object::Made(class.to_owned()),
@@ -3182,6 +3251,14 @@ mod tests {
             "case a; in A => b; ",
             "a, b = A.new, ",
             "def a(b = A.new, ",
+            "def a(b, c:) b.d; super; end; ",
+            "a(b, c: A.new).d(",
+            "a = b.c; d(a); ",
+            "A = Struct.new(:b, ",
+            "A = Data.define(:b) do def c; end; ",
+            "a = Class.new do def b; end; end; ",
+            "@a = @a.with(b: ",
+            "a.new self.class.new(b), ",
         ] {
             read(&text.repeat(20_000));
         }
@@ -3190,7 +3267,7 @@ mod tests {
 
     #[test]
     fn cut_code_ends() {
-        let code = "class A\n  attr_reader :b\n  def c(d) = E.new(d)\n  def f(*g, &h)\n    @b ||= E::F.new g, h do |i|\n      return self if i&.j\n    end\n    x = %w[a b].k(\"#{l}\")\n    n = [E.new]\n    n.first.p if n.is_a?(E)\n    o = q ? E.new : nil\n    m\n      .n { o }\n  end\nend\n";
+        let code = "class A\n  attr_reader :b\n  def c(d) = E.new(d)\n  def f(*g, &h)\n    @b ||= E::F.new g, h do |i|\n      return self if i&.j\n    end\n    x = %w[a b].k(\"#{l}\")\n    n = [E.new]\n    n.first.p if n.is_a?(E)\n    r(self, s: n.first) { @t = d.u }\n    V = Struct.new(:w, :y) do\n      def z; w.p; super; end\n    end\n    o = q ? E.new : nil\n    m\n      .n { o }\n  end\nend\n";
         for end in 0..code.len() {
             read(&code[..end]);
             read(&code[end..]);

@@ -3,13 +3,14 @@
 
 use super::engine::Spans;
 use super::fast::lexer::{Lexer, Tok};
+use super::handed::Handed;
 use crate::domain::facts::{
     Facts, Import, NO_ARITY, PYTEST_FIXTURE, Ref, RefKind, SourceIdentity, SourceIdentityKind,
     SymKind, Symbol,
 };
 use crate::domain::hash::{FastMap, FastSet};
 use crate::domain::name::Name;
-use crate::domain::python_values::{LONGEST, Local, Locals, Origin, Statement};
+use crate::domain::python_values::{LONGEST, Local, Locals, Origin, Statement, is_open};
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
@@ -44,6 +45,7 @@ const TYPE_FORMS: [&str; 20] = [
 
 mod checks;
 mod fills;
+mod handed;
 mod lambdas;
 
 const UNKNOWN: &str = "?";
@@ -118,6 +120,30 @@ struct Function {
     yielded: Vec<Pending>,
 }
 
+/// The names of the functions of a file, found by their place.
+struct Names<'l> {
+    locals: &'l Locals<'l>,
+    runs: FastMap<(Option<u32>, &'l str), Range<usize>>,
+    /// The closed values by the address and the byte of the text, the scope, the function around,
+    /// and the depth if its limit cut something off.
+    closed: RefCell<FastMap<(ValueKey, Option<usize>), String>>,
+    /// How often the limit of the depth ended a value.
+    cut: Cell<u32>,
+}
+
+type ValueKey = (usize, u32, Option<u32>, Option<u32>);
+
+impl<'l> Names<'l> {
+    fn new(locals: &'l Locals<'l>) -> Self {
+        Self {
+            locals,
+            runs: locals.runs(),
+            closed: RefCell::default(),
+            cut: Cell::default(),
+        }
+    }
+}
+
 /// Block that is being read.
 #[derive(Clone)]
 struct Block {
@@ -165,6 +191,7 @@ struct Reader<'s, 'f> {
     /// Bytes of the blocks below `if TYPE_CHECKING:` with the tokens of their condition.
     checked: Vec<(Range<usize>, Range<u32>)>,
     fills: fills::Fills,
+    handed: Handed,
 }
 
 /// Adds the values of a Python file to its facts.
@@ -188,7 +215,8 @@ pub(super) fn add(source: &[u8], spans: &Spans, facts: &mut Facts) {
     reader.type_only_imports(&mut facts.imports);
     let names = reader.names(&facts.imports, &facts.refs);
     let requested = reader.requested();
-    let (types, locals) = reader.finish();
+    let (types, locals, handed) = reader.finish(&facts.refs, &facts.imports);
+    handed.finish(facts);
     facts.refs.extend(names);
     facts.refs.extend(requested);
     let mut identities = facts
@@ -418,6 +446,7 @@ impl<'s, 'f> Reader<'s, 'f> {
             globals: FastSet::default(),
             checked: Vec::new(),
             fills: fills::Fills::default(),
+            handed: Handed::default(),
         })
     }
 
@@ -1976,12 +2005,15 @@ impl<'s, 'f> Reader<'s, 'f> {
             .map(|(decorator, _)| decorator.clone());
         let injected = fixture.is_some() || self.word(name).starts_with("test");
         let mut stars = 0;
+        // The places behind `*` take keywords alone.
+        let (mut place, mut keywords) = (0, false);
         for (index, part) in self.parts(open + 1..close, ",").into_iter().enumerate() {
             let mut at = part.start;
             while self.word(at) == "*" {
                 at += 1;
             }
             stars = stars.max(at - part.start);
+            keywords |= at > part.start || self.word(at) == "*";
             if !self.is_name(at) {
                 continue;
             }
@@ -1991,6 +2023,7 @@ impl<'s, 'f> Reader<'s, 'f> {
                 self.annotations.borrow_mut().push(at + 2..end);
                 self.annotated(at + 2..end)
             });
+            let untyped = annotated.is_none();
             self.binding.push(at);
             let from = self.start(at);
             let path = self.word(at).to_owned();
@@ -2020,6 +2053,14 @@ impl<'s, 'f> Reader<'s, 'f> {
                     _ => UNKNOWN.to_owned(),
                 },
             };
+            let own = at == part.start && untyped && value == UNKNOWN;
+            if own {
+                if !keywords {
+                    self.handed.takes(symbol, &place.to_string(), &path);
+                }
+                self.handed.takes(symbol, &format!("{path}:"), &path);
+            }
+            place += 1;
             if stars == 0 {
                 Statement::Parameter(symbol, &value).write(&mut self.statements);
             }
@@ -2027,6 +2068,12 @@ impl<'s, 'f> Reader<'s, 'f> {
                 Origin::Declared
             } else {
                 Origin::Assigned
+            };
+            // What the calls of the function hand over.
+            let value = if own {
+                format!("${symbol}_{path}")
+            } else {
+                value
             };
             self.write(&inner, path, from, from, origin, value);
         }
@@ -2373,7 +2420,7 @@ impl<'s, 'f> Reader<'s, 'f> {
     // ------------------------------------------------------------------ result
 
     /// The statements of the file and the values of its functions.
-    fn finish(mut self) -> (String, String) {
+    fn finish(mut self, refs: &[Ref], imports: &[Import]) -> (String, String, Handed) {
         let written = std::mem::take(&mut self.written);
         let locals = Locals::new(
             written
@@ -2388,7 +2435,8 @@ impl<'s, 'f> Reader<'s, 'f> {
                 })
                 .collect(),
         );
-        let filled = self.fill(&locals);
+        let locals = &Names::new(&locals);
+        let filled = self.fill(locals);
         let mut statements = std::mem::take(&mut self.statements);
         statements.push_str(&filled);
         for function in &self.functions {
@@ -2409,7 +2457,7 @@ impl<'s, 'f> Reader<'s, 'f> {
                 alternatives(
                     values
                         .iter()
-                        .map(|value| self.closed(&locals, value, Some(function.symbol), 0)),
+                        .map(|value| self.closed(locals, value, Some(function.symbol), 0)),
                 )
             };
             if value == UNKNOWN {
@@ -2424,6 +2472,7 @@ impl<'s, 'f> Reader<'s, 'f> {
         }
         // `Disk.load = other` in the module puts another function in the place of a method.
         for local in locals
+            .locals
             .entries()
             .iter()
             .take_while(|local| local.scope.is_none())
@@ -2443,100 +2492,124 @@ impl<'s, 'f> Reader<'s, 'f> {
         }
         let mut seen: Vec<(u32, &str, String)> = Vec::new();
         for (class, name, value, declared) in &self.fields {
-            let value = self.closed(&locals, value, None, 0);
+            let value = self.closed(locals, value, None, 0);
             let field = (*class, name.as_str(), value);
             if !seen.contains(&field) {
                 Statement::Field(*class, name, &field.2, *declared).write(&mut statements);
                 seen.push(field);
             }
         }
+        let mut handed = std::mem::take(&mut self.handed);
+        self.hand_over(refs, imports, locals, &mut handed);
         let mut text = String::new();
-        for local in locals.entries() {
+        for local in locals.locals.entries() {
             local.write(&mut text);
         }
-        (statements, text)
+        (statements, text, handed)
     }
 
     /// `value` in names of the module, the class and the receiver only, and of what the function
     /// `around` defines.
-    fn closed(
-        &self,
-        locals: &Locals,
-        value: &Pending,
-        around: Option<u32>,
-        depth: usize,
-    ) -> String {
+    fn closed(&self, locals: &Names, value: &Pending, around: Option<u32>, depth: usize) -> String {
         if depth > INLINE_DEPTH {
+            locals.cut.set(locals.cut.get() + 1);
             return UNKNOWN.to_owned();
         }
         let closed = replaced(&value.value, &mut |name| {
-            let mut scope = value.scope;
-            let mut own = true;
-            while let Some(index) = scope {
-                let symbol = self.symbols.get(index as usize)?;
-                if own || symbol.kind() != SymKind::Class {
-                    let seen = if own {
-                        locals.at(scope, name, value.at)
-                    } else {
-                        locals.captured(scope, name)
-                    };
-                    if let Some(seen) = seen {
-                        let mut values: Vec<String> = Vec::new();
-                        for &(at, text) in &seen.values {
-                            if text == name {
-                                continue;
-                            }
-                            values.push(self.closed(
-                                locals,
-                                &Pending {
-                                    scope,
-                                    at,
-                                    value: text.to_owned(),
-                                },
-                                around,
-                                depth + 1,
-                            ));
-                        }
-                        if let Some((at, text)) = seen.declared
-                            && (values.is_empty() || values.iter().any(|value| value == UNKNOWN))
-                        {
-                            values = vec![self.closed(
-                                locals,
-                                &Pending {
-                                    scope,
-                                    at,
-                                    value: text.to_owned(),
-                                },
-                                around,
-                                depth + 1,
-                            )];
-                        }
-                        return Some(alternatives(values));
-                    }
-                    // A function or class defined inside this one.
-                    let hidden = self
-                        .symbols
-                        .iter()
-                        .skip(index as usize + 1)
-                        .take_while(|inner| inner.line <= symbol.end_line)
-                        .any(|inner| inner.parent == Some(index) && *inner.name == *name);
-                    if hidden && around == scope {
-                        return None;
-                    }
-                    if hidden && symbol.kind() != SymKind::Class {
-                        return Some(UNKNOWN.to_owned());
-                    }
-                }
-                own = false;
-                scope = symbol.parent;
-            }
-            None
+            self.closed_name(locals, name, value, around, depth)
         });
         if closed.len() > LONGEST {
             UNKNOWN.to_owned()
         } else {
             closed
         }
+    }
+
+    /// One of the values of a name, read once: in a chain of names each would be read again for
+    /// every use of the last one.
+    fn closed_value(
+        &self,
+        locals: &Names,
+        (scope, at): (Option<u32>, u32),
+        text: &str,
+        around: Option<u32>,
+        depth: usize,
+    ) -> String {
+        let value = (text.as_ptr() as usize, at, scope, around);
+        for depth in [None, Some(depth)] {
+            if let Some(text) = locals.closed.borrow().get(&(value, depth)) {
+                return text.clone();
+            }
+        }
+        let cut = locals.cut.get();
+        let pending = Pending {
+            scope,
+            at,
+            value: text.to_owned(),
+        };
+        let closed = self.closed(locals, &pending, around, depth + 1);
+        // What met the limit of the depth holds at this depth alone.
+        let depth = (locals.cut.get() != cut).then_some(depth);
+        locals
+            .closed
+            .borrow_mut()
+            .insert((value, depth), closed.clone());
+        closed
+    }
+
+    /// What a name of the function stands for; none for one of the module or the class.
+    fn closed_name(
+        &self,
+        locals: &Names,
+        name: &str,
+        value: &Pending,
+        around: Option<u32>,
+        depth: usize,
+    ) -> Option<String> {
+        let mut scope = value.scope;
+        let mut own = true;
+        while let Some(index) = scope {
+            let symbol = self.symbols.get(index as usize)?;
+            if own || symbol.kind() != SymKind::Class {
+                let named = locals.runs.get(&(scope, name)).cloned();
+                let seen = match named {
+                    None => None,
+                    Some(named) if own => Locals::among(&locals.locals.entries()[named], value.at),
+                    Some(_) => locals.locals.captured(scope, name),
+                };
+                if let Some(seen) = seen {
+                    let mut values: Vec<String> = Vec::new();
+                    for &(at, text) in &seen.values {
+                        if text == name {
+                            continue;
+                        }
+                        values.push(self.closed_value(locals, (scope, at), text, around, depth));
+                    }
+                    if let Some((at, text)) = seen.declared
+                        && (values.is_empty() || values.iter().any(|value| is_open(value)))
+                    {
+                        values = vec![self.closed_value(locals, (scope, at), text, around, depth)];
+                    }
+                    return Some(alternatives(values));
+                }
+                // A function or class defined inside this one.
+                let hidden = self
+                    .symbols
+                    .iter()
+                    .skip(index as usize + 1)
+                    .take_while(|inner| inner.line <= symbol.end_line)
+                    .any(|inner| inner.parent == Some(index) && *inner.name == *name);
+                if hidden && around == scope {
+                    return None;
+                }
+                if hidden && symbol.kind() != SymKind::Class {
+                    return Some(UNKNOWN.to_owned());
+                }
+            }
+            own = false;
+            scope = symbol.parent;
+        }
+        None
     }
 }
 

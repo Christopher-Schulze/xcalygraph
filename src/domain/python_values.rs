@@ -10,7 +10,10 @@
 //! first field for a pattern, `!__add__` what `e + other` gives. `!+<T>` is the value that a check
 //! found to be a `T`, `!-<T>` what is left when it is none, `!c0_1` what the second parameter of a
 //! function takes that is the first argument of `e`, `!kkey_0` the same for the argument `key`.
+//! `$7_row` is what the calls of the function 7 of the file hand over as its parameter `row`.
 
+#[cfg(feature = "lang-python")]
+use crate::domain::hash::FastMap;
 use smallvec::SmallVec;
 
 /// Longest recorded expression; a longer one is unknown.
@@ -102,7 +105,7 @@ impl<'a> Local<'a> {
         self.places.first().map_or(self.at, |place| place.0)
     }
 
-    fn holds_at(&self, byte: u32) -> bool {
+    pub fn holds_at(&self, byte: u32) -> bool {
         self.places
             .iter()
             .any(|&(start, end)| start <= byte && byte < end)
@@ -114,6 +117,11 @@ impl<'a> Local<'a> {
             .first()
             .is_some_and(|&(start, end)| start <= byte && byte < end)
     }
+}
+
+/// Whether a value says nothing on its own: unknown, or a parameter that only calls tell.
+pub fn is_open(value: &str) -> bool {
+    value == "?" || value.starts_with('$')
 }
 
 /// Values of one name that are followed at one place.
@@ -162,7 +170,26 @@ impl<'a> Locals<'a> {
 
     /// The values of `path` at `byte` of its own scope.
     pub fn at(&self, scope: Option<u32>, path: &str, byte: u32) -> Option<Seen<'a>> {
-        let named = self.named(scope, path);
+        Self::among(self.named(scope, path), byte)
+    }
+
+    /// Which entries each name has: for a file that asks for nearly all of them.
+    #[cfg(feature = "lang-python")]
+    pub fn runs(&self) -> FastMap<(Option<u32>, &'a str), std::ops::Range<usize>> {
+        let mut runs = FastMap::default();
+        let mut from = 0;
+        for run in self
+            .entries
+            .chunk_by(|one, next| (one.scope, one.path) == (next.scope, next.path))
+        {
+            runs.insert((run[0].scope, run[0].path), from..from + run.len());
+            from += run.len();
+        }
+        runs
+    }
+
+    /// The values at `byte` among all of one name.
+    pub fn among(named: &[Local<'a>], byte: u32) -> Option<Seen<'a>> {
         let mut seen = Seen {
             open: true,
             ..Seen::default()
@@ -210,7 +237,7 @@ impl<'a> Locals<'a> {
             .iter()
             .filter(|local| matches!(local.origin, Origin::Assigned | Origin::Own));
         assigned.next().is_some_and(|first| {
-            first.value == "?" || first.origin == Origin::Own || assigned.next().is_some()
+            is_open(first.value) || first.origin == Origin::Own || assigned.next().is_some()
         })
     }
 

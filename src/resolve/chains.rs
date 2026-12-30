@@ -417,6 +417,9 @@ impl Index<'_> {
                 .owner_type(file, scope)
                 .map(|types| (types, Confidence::Inferred));
         }
+        if self.returns_any_argument(file, scope?, result) {
+            return None;
+        }
         let binding = Binding {
             scope,
             name: String::new().into(),
@@ -536,7 +539,37 @@ impl Index<'_> {
             .map(ChainState::Types)
     }
 
+    /// A class of Ruby; one without a name is known by its first method.
+    fn is_ruby_class(&self, class: u32) -> bool {
+        let class = &self.symbols[class as usize];
+        (class.kind.is_type() || class.parent == NONE && class.kind.is_callable())
+            && self.file_type(class.file) == Some(FileType::Ruby)
+    }
+
+    /// Whether `new` of this class makes one of its objects: `project.new(Target)` with
+    /// `def new(type)` in the class of `project` does not.
+    pub(super) fn makes_objects(&self, class: u32) -> bool {
+        self.is_ruby_class(class)
+            && self.members(class, "new").iter().all(|&method| {
+                let method = &self.symbols[method as usize];
+                // `extend Frozen` with `def new(..) super.freeze end` in the module still does.
+                super::ruby::is_class_method(&method.signature)
+                    || method.parent != NONE
+                        && self.symbols[method.parent as usize].kind != SymKind::Class
+            })
+    }
+
     pub(super) fn advance_chain(&self, types: &Ids, step: Step<'_>) -> Result<Ids, ChainFailure> {
+        // Ruby `self.class`: a class and its objects are one type here. `with` copies an object of
+        // `Data.define`.
+        if matches!(step.name, "class" | "with")
+            && types.iter().all(|&each| self.is_ruby_class(each))
+            && types
+                .iter()
+                .all(|&each| self.members(each, step.name).is_empty())
+        {
+            return Ok(types.clone());
+        }
         // `Kind::from('a')` and `Kind::A` of PHP are values of the enum.
         if self.is_php_enum(types)
             && (step.call && matches!(step.name, "from" | "tryFrom")
@@ -565,12 +598,8 @@ impl Index<'_> {
             .or_else(|| self.member_result(types, step.name))
             .or_else(|| {
                 // Ruby `Row.new` is a row.
-                (step.name == "new"
-                    && types.iter().all(|&part| {
-                        let part = &self.symbols[part as usize];
-                        part.kind.is_type() && self.file_type(part.file) == Some(FileType::Ruby)
-                    }))
-                .then(|| types.clone())
+                (step.name == "new" && types.iter().all(|&part| self.makes_objects(part)))
+                    .then(|| types.clone())
             })
             .or_else(|| {
                 step.call
@@ -748,6 +777,8 @@ impl Index<'_> {
         };
         #[cfg(feature = "lang-typescript")]
         let types = arms.as_deref().unwrap_or(types);
+        let nearest = self.ruby_nearest(types, name);
+        let types = nearest.as_deref().unwrap_or(types);
         let mut targets: Targets = types
             .iter()
             .flat_map(|&owner| self.members(owner, name))

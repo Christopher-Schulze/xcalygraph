@@ -520,6 +520,8 @@ pub const JS_PART_SYMBOL_IDENTITY: &str = "js:part:";
 /// A binding takes the type of an expression (Objective-C `__typeof__`, Go field selection,
 /// name taken out of a JavaScript object).
 pub const TYPEOF_PREFIX: &str = "typeof:";
+/// `handed:12:row.page()`: what starts with the parameter `row` of the function 12 of the file.
+pub const HANDED_PREFIX: &str = "handed:";
 /// What a Ruby method hands to the block of its call: `yield:store.open()`.
 pub const YIELD_PREFIX: &str = "yield:";
 /// Qualifier of a name alone in a Ruby block that runs on another object: `do:120:Shop::Row` has
@@ -988,6 +990,9 @@ pub enum SourceIdentityKind {
     /// Lines `from, to` of the implicit conversions that a class of C# declares
     /// (`src/extract/call_arguments.rs`), by the index of its symbol.
     Conversions,
+    /// File-level lines of the parameters without a type (`<, function, key, name`) and of what
+    /// calls hand over (`>, scope, receiver, name, key=value ..`), `src/extract/handed.rs`.
+    HandedArguments,
 }
 
 impl SourceIdentityKind {
@@ -1077,6 +1082,7 @@ impl SourceIdentityKind {
             value if value == Self::WrittenLocals as u8 => Some(Self::WrittenLocals),
             value if value == Self::Parameters as u8 => Some(Self::Parameters),
             value if value == Self::Conversions as u8 => Some(Self::Conversions),
+            value if value == Self::HandedArguments as u8 => Some(Self::HandedArguments),
             value if value == Self::PowerShellDeclarations as u8 => {
                 Some(Self::PowerShellDeclarations)
             }

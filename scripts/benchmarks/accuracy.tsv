@@ -49,8 +49,8 @@ razor	eshoponweb	556	551	697	0	68	0	0	426
 razor	razor-pages	338	335	574	0	37	3	0	351
 robot	robotdemo	23	23	23	0	0	0	0	13
 robot	webdemo	21	21	21	0	0	0	0	19
-ruby	grape	2568	2282	1274	0	1401	14	1038	472
-ruby	rack	955	824	734	0	310	4	217	177
+ruby	grape	2568	2321	1274	0	1453	13	1037	472
+ruby	rack	955	836	734	0	330	4	215	177
 rust	ripgrep	3332	3309	7479	0	2392	2	463	204
 solidity	solidity-erc721	149	149	237	0	0	0	18	76
 solidity	solmate	92	92	149	0	0	0	1644	67

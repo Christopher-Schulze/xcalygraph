@@ -644,6 +644,7 @@ pub fn decode(decoder: &mut Decoder) -> DecodeResult<Facts> {
             | SourceIdentityKind::LuaTables
             | SourceIdentityKind::WrittenFields
             | SourceIdentityKind::WrittenLocals
+            | SourceIdentityKind::HandedArguments
             | SourceIdentityKind::PowerShellDeclarations
             | SourceIdentityKind::CommonJsExport => 1,
             SourceIdentityKind::CommonJsRequire

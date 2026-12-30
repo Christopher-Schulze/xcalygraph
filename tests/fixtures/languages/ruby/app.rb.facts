@@ -1,7 +1,7 @@
 sym 3-14 class App parent=- owner= pub flags=0 sig="class App" doc=""
 sym 4-9 method run parent=App owner=App pub flags=0 sig="def run" doc=""
 sym 11-13 method report parent=App owner=App pub flags=0 sig="def report(row, url)" doc=""
-sym 16-16 const Row parent=- owner= pub flags=0 sig="Row = Struct.new(:id)" doc=""
+sym 16-16 class Row parent=- owner= pub flags=0 sig="Row = Struct.new(:id)" doc=""
 import 1 "store/repository" names= alias=- reexport=false
 ref 5 Type Store qualifier=- scope=run
 ref 5 Call MemoryRepository qualifier=Store scope=run args=0
@@ -16,4 +16,5 @@ bind 5 "repository": Store::MemoryRepository declared scope=run
 bind 7 "url": ENV.fetch() inferred scope=run
 bind 11 "": puts() declared scope=report
 bind 11 "url": hides: inferred scope=report
+fields Row id:handed:3:id
 env 7 APP_URL access=read scope=run

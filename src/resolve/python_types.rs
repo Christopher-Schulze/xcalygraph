@@ -2,6 +2,7 @@
 //! annotations with arguments, containers, assignments, results and attributes. Everything found
 //! here is inferred.
 
+use super::handed::Call;
 use super::*;
 use crate::domain::python_values::{Locals, Seen, Statement, split};
 use std::sync::OnceLock;
@@ -14,6 +15,8 @@ const CHECK_STEPS: u32 = 32;
 const MEMBER_STEPS: u32 = 128;
 /// Values that one receiver may read in total.
 const MAX_STEPS: u32 = 600;
+/// The same for who is called and what a call hands over: these are short ways, asked often.
+const LINK_STEPS: u32 = 40;
 /// Alternatives that still name a receiver.
 const MAX_ALTERNATIVES: usize = 8;
 /// Classes above one class; a base named by several of them counts each time.
@@ -116,7 +119,7 @@ impl<'a> PythonFile<'a> {
 
 /// Standard types whose values lead on to other types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Standard {
+pub(super) enum Standard {
     /// A sequence, set, iterator or generator of its first argument.
     Items,
     Mapping,
@@ -130,7 +133,7 @@ enum Standard {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum Atom {
+pub(super) enum Atom {
     Instance(u32, Vec<Type>),
     Class(u32, Vec<Type>),
     /// A function with the receiver it is bound to.
@@ -152,7 +155,7 @@ enum Atom {
 
 /// Standard functions and methods that the evaluation follows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Known {
+pub(super) enum Known {
     Awaited,
     Cast,
     Entries,
@@ -181,7 +184,11 @@ enum Known {
     Started,
 }
 
-type Type = Vec<Atom>;
+pub(super) type Type = Vec<Atom>;
+/// What the calls hand over as parameters without an annotation, by function and name.
+pub(super) type PythonHanded<'a> = HashMap<(u32, &'a str), Type>;
+/// What one call hands over, and the parameters that this depends on by [`parameter_key`].
+pub(super) type PythonHands<'a> = (Vec<((u32, &'a str), Type)>, Vec<u64>);
 /// Classes with their arguments in the order of lookup.
 type Order = smallvec::SmallVec<[(u32, Vec<Type>); 4]>;
 
@@ -268,6 +275,8 @@ struct Place<'p> {
     receiver: Option<&'p Atom>,
     /// Type parameters with their values.
     types: &'p [(String, Type)],
+    /// The function whose result is read, and the arguments of the call.
+    called: Option<(u32, &'p [Type])>,
     depth: u32,
 }
 
@@ -280,6 +289,7 @@ impl Place<'_> {
             byte: None,
             receiver: None,
             types: &[],
+            called: None,
             depth,
         }
     }
@@ -291,11 +301,22 @@ type Asked = (u32, Option<u32>, Option<u32>, usize, Option<(u32, bool)>);
 thread_local! {
     /// Values that hold without type arguments, for the file in work.
     static VALUES: std::cell::RefCell<known::Known<Asked, Type>> = std::cell::RefCell::default();
+    /// Those that depend on what calls hand over.
+    static HANDED_VALUES: std::cell::RefCell<HashMap<Asked, Vec<u64>>> =
+        std::cell::RefCell::default();
+}
+
+/// A parameter of a function as one number; two that share it are only read once more.
+pub(super) fn parameter_key(function: u32, name: &str) -> u64 {
+    use std::hash::{BuildHasher, BuildHasherDefault};
+    let hasher = BuildHasherDefault::<crate::domain::hash::FxHasher>::default();
+    hasher.hash_one((function, name))
 }
 
 /// Forgets what the file asked.
 pub(super) fn forget() {
     known::clear(&VALUES);
+    HANDED_VALUES.with_borrow_mut(HashMap::clear);
 }
 
 /// Reads one expression.
@@ -364,6 +385,8 @@ fn keep_last<T, A: smallvec::Array<Item = T>>(
 struct Evaluator<'i, 'a> {
     index: &'i Index<'a>,
     steps: std::cell::Cell<u32>,
+    /// The parameters that the value depends on, by [`parameter_key`].
+    asked: std::cell::RefCell<Vec<u64>>,
 }
 
 impl<'a> Index<'a> {
@@ -463,6 +486,82 @@ impl<'a> Index<'a> {
             .or_else(of_directory)
     }
 
+    /// The parameters that a call hands a value, and whether that depends on other calls.
+    pub(super) fn python_hands(&self, call: &Call<'a>) -> PythonHands<'a> {
+        let evaluator = Evaluator {
+            index: self,
+            steps: std::cell::Cell::new(LINK_STEPS),
+            asked: std::cell::RefCell::default(),
+        };
+        let place = Place {
+            file: call.file,
+            scope: call.scope,
+            byte: None,
+            receiver: None,
+            types: &[],
+            called: None,
+            depth: 0,
+        };
+        let callee = evaluator.value(call.receiver, &place);
+        let mut found = Vec::new();
+        for atom in &callee {
+            let function = match atom {
+                Atom::Function(id, receiver) => {
+                    let parent = self.symbols[*id as usize].parent;
+                    let method = parent != NONE && self.symbols[parent as usize].kind.is_type();
+                    // `Shop.sell(shop, row)`: the first argument is the object.
+                    (!method || receiver.is_some()).then_some(*id)
+                }
+                Atom::Class(..) => match evaluator.member(atom, "__init__", &place, 0).as_deref() {
+                    Some([Atom::Function(id, _)]) => Some(*id),
+                    _ => None,
+                },
+                Atom::Instance(..) => {
+                    match evaluator.member(atom, "__call__", &place, 0).as_deref() {
+                        Some([Atom::Function(id, _)]) => Some(*id),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            let Some((function, parameters)) =
+                function.and_then(|function| Some((function, self.takes.get(&function)?)))
+            else {
+                continue;
+            };
+            let role = |id: u32| self.input.files[self.symbols[id as usize].file as usize].role;
+            for (key, name) in parameters {
+                let given = call.arguments.iter().find(|(given, _)| given == key);
+                let Some((_, value)) = given else { continue };
+                evaluator.steps.set(LINK_STEPS);
+                let mut value = evaluator.value(value, &place);
+                value.retain(|atom| match atom {
+                    Atom::Unknown | Atom::External | Atom::None => false,
+                    // The program does not know what only its tests declare.
+                    Atom::Instance(class, _) | Atom::Class(class, _) => {
+                        role(function) == Role::Test || role(*class) != Role::Test
+                    }
+                    _ => true,
+                });
+                if !value.is_empty() {
+                    found.push(((function, *name), value));
+                }
+            }
+        }
+        (found, evaluator.asked.take())
+    }
+
+    /// Joins what all calls hand over.
+    pub(super) fn python_joined(given: &[Vec<PythonHands<'a>>]) -> PythonHanded<'a> {
+        let mut found: PythonHanded<'a> = HashMap::default();
+        for (parameter, value) in given.iter().flatten().flat_map(|(given, _)| given) {
+            add(found.entry(*parameter).or_default(), value.clone());
+        }
+        // An object of any class: naming all of them helps nobody.
+        found.retain(|_, value| value.len() <= MAX_ALTERNATIVES);
+        found
+    }
+
     /// Whether an `isinstance` check decides what the receiver of `reference` is.
     pub(super) fn python_narrowed(&self, file: u32, reference: &Ref) -> bool {
         reference.qualifier.as_deref().is_some_and(|path| {
@@ -498,6 +597,7 @@ impl<'a> Index<'a> {
         let evaluator = Evaluator {
             index: self,
             steps: std::cell::Cell::new(MAX_STEPS),
+            asked: std::cell::RefCell::default(),
         };
         let place = Place {
             file,
@@ -505,6 +605,7 @@ impl<'a> Index<'a> {
             byte: Some(reference.byte),
             receiver: None,
             types: &[],
+            called: None,
             depth: 0,
         };
         let value = evaluator.name(name, &place);
@@ -542,6 +643,7 @@ impl<'a> Index<'a> {
         let evaluator = Evaluator {
             index: self,
             steps: std::cell::Cell::new(MAX_STEPS),
+            asked: std::cell::RefCell::default(),
         };
         let place = Place {
             file,
@@ -549,6 +651,7 @@ impl<'a> Index<'a> {
             byte: Some(reference.byte),
             receiver: None,
             types: &[],
+            called: None,
             depth: 0,
         };
         let name = reference.name.as_str();
@@ -605,7 +708,9 @@ impl<'a> Index<'a> {
                     Atom::External | Atom::Standard(..) | Atom::StandardClass(..) | Atom::None
                 )
             });
-        outside.then_some(Outcome::External)
+        // The calls that are known say what a parameter can be, never what it cannot be.
+        let whole = evaluator.asked.borrow().is_empty();
+        (outside && whole).then_some(Outcome::External)
     }
 }
 
@@ -732,7 +837,7 @@ impl<'a> Evaluator<'_, 'a> {
             Some(Atom::Class(class, known)) if known.is_empty() => Some((*class, true)),
             Some(_) => return self.value(text, place),
         };
-        if !place.types.is_empty() || !RESOLVING.get() {
+        if !place.types.is_empty() || place.called.is_some() || !RESOLVING.get() {
             return self.value(text, place);
         }
         let asked = (
@@ -742,7 +847,23 @@ impl<'a> Evaluator<'_, 'a> {
             text.as_ptr() as usize,
             receiver,
         );
-        known::remembered(&VALUES, asked, unknown, || self.value(text, place))
+        let follow = || self.value(text, place);
+        // The parameters that a remembered value depends on are remembered with it.
+        let before = self.asked.take();
+        let value = known::remembered(&VALUES, asked, unknown, follow);
+        let mut parameters = self.asked.take();
+        HANDED_VALUES.with_borrow_mut(|handed| {
+            if !parameters.is_empty() {
+                handed.insert(asked, parameters.clone());
+            } else if let Some(known) = handed.get(&asked) {
+                parameters.clone_from(known);
+            }
+        });
+        parameters.extend(before);
+        parameters.sort_unstable();
+        parameters.dedup();
+        self.asked.replace(parameters);
+        value
     }
 
     fn alternatives(&self, cursor: &mut Cursor, place: &Place) -> Type {
@@ -771,6 +892,10 @@ impl<'a> Evaluator<'_, 'a> {
                 cursor.at += 1;
                 let instance = cursor.word() == "self";
                 self.receiver(place, instance)
+            }
+            b'$' => {
+                cursor.at += 1;
+                self.handed(cursor.word(), place)
             }
             b'%' => {
                 cursor.at += 1;
@@ -910,8 +1035,15 @@ impl<'a> Evaluator<'_, 'a> {
                                 .is_some_and(|path| path.contains('.'));
                             let is_class =
                                 |atom: &Atom| matches!(atom, Atom::Instance(..) | Atom::Class(..));
-                            if field && classes.iter().all(is_class) {
+                            let partial = !self.asked.borrow().is_empty();
+                            let stated = classes.iter().all(is_class);
+                            if field && stated {
                                 classes
+                            } else if partial && stated {
+                                // The known calls hand over some of the objects of the class.
+                                let mut all = self.checked(value, classes.clone(), place);
+                                add(&mut all, classes);
+                                all
                             } else {
                                 self.checked(value, classes, place)
                             }
@@ -942,6 +1074,34 @@ impl<'a> Evaluator<'_, 'a> {
     }
 
     // ------------------------------------------------------------------ names
+
+    /// What the parameter `7_row` gets: from the call whose result is read, else from all calls.
+    fn handed(&self, parameter: &str, place: &Place) -> Type {
+        let Some((function, name)) = parameter.split_once('_') else {
+            return unknown();
+        };
+        let Ok(function) = function.parse::<u32>() else {
+            return unknown();
+        };
+        let function = self.index.base[place.file as usize] + function;
+        self.asked.borrow_mut().push(parameter_key(function, name));
+        let all = self.index.python_handed.get(&(function, name));
+        if let Some((called, arguments)) = place.called
+            && called == function
+        {
+            let takes = self.index.takes.get(&function).into_iter().flatten();
+            let given = takes
+                .filter(|(_, taken)| *taken == name)
+                .find_map(|(key, _)| arguments.get(key.parse::<usize>().ok()?));
+            return match (given, all) {
+                (Some(given), _) if is_known(given) => given.clone(),
+                // One of several calls: which of their classes comes back is open.
+                (_, Some(all)) if all.len() == 1 => all.clone(),
+                _ => unknown(),
+            };
+        }
+        all.cloned().unwrap_or_else(unknown)
+    }
 
     fn receiver(&self, place: &Place, instance: bool) -> Type {
         let own;
@@ -1245,6 +1405,7 @@ impl<'a> Evaluator<'_, 'a> {
             byte: None,
             receiver: None,
             types: &[],
+            called: None,
             depth: place.depth,
         };
         for text in decorators {
@@ -1444,6 +1605,7 @@ impl<'a> Evaluator<'_, 'a> {
             byte: None,
             receiver: None,
             types: &types,
+            called: None,
             depth: place.depth,
         };
         for base in bases {
@@ -1797,6 +1959,7 @@ impl<'a> Evaluator<'_, 'a> {
                 byte: None,
                 receiver,
                 types: &types,
+                called: None,
                 depth: place.depth,
             },
         ))
@@ -1848,6 +2011,7 @@ impl<'a> Evaluator<'_, 'a> {
                 byte: None,
                 receiver: Some(receiver),
                 types: &types,
+                called: None,
                 depth: place.depth,
             };
             let value = self.described(self.held(held, &here), receiver, instance, place);
@@ -2078,6 +2242,7 @@ impl<'a> Evaluator<'_, 'a> {
                 byte: None,
                 receiver,
                 types: &types,
+                called: Some((id, arguments)),
                 depth: place.depth,
             },
         )

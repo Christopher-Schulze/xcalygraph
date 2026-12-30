@@ -47,6 +47,7 @@ mod fortran;
 mod function_pointers;
 mod go;
 mod go_values;
+mod handed;
 mod imports;
 #[cfg(any(
     feature = "lang-java",
@@ -159,7 +160,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 336;
+pub const RESOLVE_VERSION: u32 = 337;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -225,6 +226,10 @@ struct Index<'a> {
     dotnet_projects: dotnet_projects::DotnetProjects,
     #[cfg(any(feature = "lang-c", feature = "lang-cpp", feature = "lang-objc"))]
     function_pointers: function_pointers::FunctionPointers,
+    /// What the calls hand over as parameters without a type.
+    handed: handed::Handed<'a>,
+    python_handed: python_types::PythonHanded<'a>,
+    takes: handed::Takes<'a>,
     /// Root-relative path -> file index.
     path_index: HashMap<&'a str, u32>,
     /// Folders with a manifest, with a trailing `/`.
@@ -683,6 +688,7 @@ fn resolve(
     {
         index.function_pointers = index.function_pointers();
     }
+    index.link_handed();
     crate::infra::alloc_stats::stage("resolve-link");
     let mut resolved: Vec<Resolved> = (0..input.files.len())
         .into_par_iter()
@@ -1018,6 +1024,9 @@ impl<'a> Index<'a> {
             dotnet_projects: dotnet_projects::DotnetProjects::new(input),
             #[cfg(any(feature = "lang-c", feature = "lang-cpp", feature = "lang-objc"))]
             function_pointers: function_pointers::FunctionPointers::default(),
+            handed: handed::Handed::default(),
+            python_handed: python_types::PythonHanded::default(),
+            takes: handed::Takes::default(),
             python_import_sources,
             python_files: Self::python_files(input.files.len()),
             js_reached: std::iter::repeat_with(std::sync::OnceLock::new)
@@ -2465,6 +2474,11 @@ impl<'a> Index<'a> {
         scope: Option<u32>,
         name: &str,
     ) -> Option<(Ids, Confidence)> {
+        if name.starts_with(facts::HANDED_PREFIX) {
+            return self
+                .handed_value(file, scope, name)
+                .map(|types| (types, Confidence::Inferred));
+        }
         if let Some(documented) = name.strip_prefix(facts::JSDOC_TYPE_PREFIX) {
             return self.documented_type(file, imports, scope, documented);
         }
@@ -8697,6 +8711,7 @@ impl<'a> Index<'a> {
                     .unwrap_or(Outcome::External);
             }
             if let Receiver::Known(types, confidence) = receiver {
+                let types = self.ruby_nearest(&types, name).unwrap_or(types);
                 let confidence =
                     self.php_confidence(file, imports, reference, &chain, &types, confidence);
                 let mut targets = Vec::new();
@@ -9262,7 +9277,28 @@ impl<'a> Index<'a> {
                     reference.byte,
                 )
                 .is_none()
+            && self
+                .handed_name(file, reference.scope, chain[0], None)
+                .is_none()
         {
+            // `setting.open` in `class State < Data.define(:setting)`
+            if let Some(owner) = self.owner_type(file, reference.scope)
+                && owner
+                    .iter()
+                    .flat_map(|&class| self.declaring_types(class))
+                    .any(|class| self.field_types.contains_key(&(class, chain[0])))
+                && let Ok(types) = chain.iter().try_fold(owner, |types, name| {
+                    let step = chains::Step {
+                        name,
+                        call: false,
+                        tries: 0,
+                        callback: "",
+                    };
+                    self.advance_chain(&types, step)
+                })
+            {
+                return Receiver::Known(types, Confidence::Inferred);
+            }
             let steps: smallvec::SmallVec<[chains::Step<'_>; 4]> = chain
                 .iter()
                 .enumerate()
@@ -9394,6 +9430,11 @@ impl<'a> Index<'a> {
                 return Receiver::External;
             }
             Some((supers, Confidence::Exact))
+        } else if !self.handed.is_empty()
+            && let bound = self.binding(file, scope, head, reference.line, reference.byte)
+            && let Some(types) = self.handed_name(file, scope, head, bound)
+        {
+            Some((types, Confidence::Inferred))
         } else if let Some(binding) = self
             .binding(file, scope, head, reference.line, reference.byte)
             .or_else(|| self.member_binding(file, scope, head))
@@ -9434,6 +9475,10 @@ impl<'a> Index<'a> {
                     || binding.name == facts::HIDING_BINDING =>
                 {
                     None
+                }
+                // No call tells what the parameter is.
+                None if binding.type_name.starts_with(facts::HANDED_PREFIX) => {
+                    return Receiver::Unknown;
                 }
                 None if chain.len() > 1
                     && let Some((callee, _)) = chains::call_binding(&binding.type_name)
@@ -9889,6 +9934,11 @@ impl<'a> Index<'a> {
             && let Some((types, _)) = self.resolve_type(file, Some(imports), scope, path)
         {
             return Some((types, confidence));
+        }
+        if binding.type_name.starts_with(facts::HANDED_PREFIX) {
+            return self
+                .handed_value(file, scope, &binding.type_name)
+                .map(|types| (types, Confidence::Inferred));
         }
         if self.file_type(file) == Some(FileType::Php) {
             // A new value that nobody states.

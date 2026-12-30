@@ -149,7 +149,7 @@ const CORE: [&str; 44] = [
 ];
 
 /// `def self.open`
-fn is_class_method(signature: &str) -> bool {
+pub(super) fn is_class_method(signature: &str) -> bool {
     signature
         .strip_prefix("def ")
         .and_then(|head| head.split(['(', ' ']).next())
@@ -319,7 +319,7 @@ impl<'a> Index<'a> {
     pub(super) fn ruby_members(&self, class: u32, name: &str) -> Ids {
         let classes = self.ruby_classes();
         let Some(&first) = classes.first.get(&class) else {
-            return Ids::new();
+            return self.ruby_beside(class, name);
         };
         let mut level: Ids = smallvec::smallvec![first];
         let mut visited = level.clone();
@@ -355,6 +355,11 @@ impl<'a> Index<'a> {
     /// `Rack::Utils` as Ruby finds it: from the innermost module around the reference outwards.
     /// Every part of a class that several files open counts.
     pub(super) fn ruby_constant(&self, file: u32, scope: Option<u32>, path: &str) -> Option<Ids> {
+        // `#7`, the class without a name around the method 7 of the file.
+        if let Some(method) = path.strip_prefix('#').filter(|path| !path.contains('&')) {
+            let method = self.base[file as usize] + method.parse::<u32>().ok()?;
+            return Some(smallvec::smallvec![method]);
+        }
         // A class without a name that includes several modules.
         if path.contains('&') {
             let parts = path.split('&');
@@ -582,12 +587,13 @@ impl<'a> Index<'a> {
     }
 
     /// The members of types, of a class that many files open once.
-    fn ruby_type_members(&self, types: &[u32], name: &str) -> Ids {
+    pub(super) fn ruby_type_members(&self, types: &[u32], name: &str) -> Ids {
         let classes = self.ruby_classes();
         let (mut found, mut last) = (Ids::new(), None);
-        for class in types {
+        let nearest = self.ruby_nearest(types, name);
+        for class in nearest.as_deref().unwrap_or(types) {
             let first = classes.first.get(class);
-            if first != last {
+            if first.is_none() || first != last {
                 found.extend(self.ruby_members(*class, name));
                 last = first;
             }
@@ -788,6 +794,30 @@ impl<'a> Index<'a> {
         (!found.is_empty()).then(|| pick(&found, Confidence::Inferred))
     }
 
+    /// The number of classes among parts of classes.
+    pub(super) fn ruby_kinds(&self, types: &[u32]) -> usize {
+        let classes = self.ruby_classes();
+        let first = |class: &u32| classes.first.get(class).copied().unwrap_or(*class);
+        let kinds: HashSet<u32> = types.iter().map(first).collect();
+        kinds.len()
+    }
+
+    /// The classes that include one of these modules, if they are few.
+    pub(super) fn ruby_including(&self, modules: &[u32]) -> Ids {
+        let mut found = Ids::new();
+        for &module in modules {
+            if self.symbols[module as usize].kind != SymKind::Trait
+                || self.file_type(self.symbols[module as usize].file) != Some(FileType::Ruby)
+            {
+                continue;
+            }
+            let first = self.ruby_classes().first.get(&module);
+            let below = first.and_then(|first| self.ruby_below().classes.get(first));
+            found.extend(below.into_iter().flatten().take(MAX_DISPATCH).copied());
+        }
+        found
+    }
+
     fn ruby_below(&self) -> &RubyBelow {
         self.ruby_below.get_or_init(|| {
             let classes = self.ruby_classes();
@@ -940,6 +970,50 @@ impl<'a> Index<'a> {
             return Ids::new();
         }
         found
+    }
+
+    /// The methods `name` in the block of a method that stands in no class: both belong to the
+    /// class without a name that the block makes.
+    fn ruby_beside(&self, method: u32, name: &str) -> Ids {
+        let symbol = &self.symbols[method as usize];
+        let file = symbol.file;
+        let own = method - self.base[file as usize];
+        let block = |local: u32| self.ruby_def(file, local).map(|(block, _)| block);
+        let (Some(facts), Some(around), true) =
+            (self.facts(file), block(own), symbol.kind.is_callable())
+        else {
+            return Ids::new();
+        };
+        let mut found = self.ruby_alone(file, facts, name);
+        found.retain(|local| block(*local).as_ref() == Some(&around));
+        found
+            .iter()
+            .map(|local| self.base[file as usize] + local)
+            .collect()
+    }
+
+    /// The types that a call of `name` reaches: the own methods of a class without a name come
+    /// before those of what it includes.
+    pub(super) fn ruby_nearest(&self, types: &[u32], name: &str) -> Option<Ids> {
+        let &first = types.first().filter(|_| types.len() > 1)?;
+        let own = &self.symbols[first as usize];
+        (own.kind.is_callable()
+            && self.file_type(own.file) == Some(FileType::Ruby)
+            && !self.ruby_beside(first, name).is_empty())
+        .then(|| smallvec::smallvec![first])
+    }
+
+    /// The one method of this name in a file that stands in no class.
+    pub(super) fn ruby_only(&self, file: u32, name: &str) -> Ids {
+        let found = match self.facts(file) {
+            Some(facts) => self.ruby_alone(file, facts, name),
+            None => return Ids::new(),
+        };
+        let first = self.base[file as usize];
+        match found.as_slice() {
+            &[local] => smallvec::smallvec![first + local],
+            _ => Ids::new(),
+        }
     }
 
     /// The block that a method without a class stands in, and the bytes around that block where
