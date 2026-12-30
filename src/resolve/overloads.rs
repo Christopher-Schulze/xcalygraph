@@ -134,6 +134,16 @@ const STRUCTS: [&str; 24] = [
     "nuint",
 ];
 
+/// Those of [`STRUCTS`] that are written in a format and compared with each other.
+const DATES: [&str; 6] = [
+    "DateOnly",
+    "DateTime",
+    "DateTimeOffset",
+    "Guid",
+    "TimeOnly",
+    "TimeSpan",
+];
+
 /// The fit of one argument and the parameter it goes to.
 type Fit<'t> = (u8, &'t str);
 
@@ -291,8 +301,30 @@ const JAVA_TYPES: [(&str, &[&str]); 20] = [
     ),
 ];
 
+const TEXT_WRITER: &[&str] = &[
+    "TextWriter",
+    "IAsyncDisposable",
+    "IDisposable",
+    "MarshalByRefObject",
+    "Object",
+];
+const TEXT_READER: &[&str] = &["TextReader", "IDisposable", "MarshalByRefObject", "Object"];
+const STREAM: &[&str] = &[
+    "Stream",
+    "IAsyncDisposable",
+    "IDisposable",
+    "MarshalByRefObject",
+    "Object",
+];
+
 /// All types above some more types of C#.
-const CSHARP_TYPES: [(&str, &[&str]); 2] = [
+const CSHARP_TYPES: [(&str, &[&str]); 8] = [
+    ("StringWriter", TEXT_WRITER),
+    ("StreamWriter", TEXT_WRITER),
+    ("StringReader", TEXT_READER),
+    ("StreamReader", TEXT_READER),
+    ("MemoryStream", STREAM),
+    ("FileStream", STREAM),
     (
         "List",
         &[
@@ -374,6 +406,11 @@ impl Index<'_> {
         let told = |symbol: &u32| types > 0 || self.is_inferable(*symbol, &arguments, &names);
         if csharp && open.iter().any(told) {
             open.retain(told);
+        }
+        // `Read(text, out var row)` needs an `out` parameter there, and one needs the word.
+        let handed = |symbol: &u32| self.hands_over(reference, *symbol, &forms, &names);
+        if csharp && open.iter().any(handed) {
+            open.retain(handed);
         }
         // An implementation that takes another number of arguments is none of this call.
         if open
@@ -501,6 +538,10 @@ impl Index<'_> {
                 ),
             }
         }
+        // C# asks for an extension only where no method of the type takes the arguments.
+        let added = |target: &(u32, Confidence)| {
+            self.symbols[target.0 as usize].signature.contains("(this ")
+        };
         if kept.is_empty() {
             // `When("a", ..)` beside a method `When(Func<Row, bool>, ..)` of the class.
             if csharp
@@ -510,12 +551,17 @@ impl Index<'_> {
                     .matching_overloads(file, imports, reference, forms_text, &added, confidence);
                 return Some(chosen.unwrap_or(Outcome::Targets(added, Confidence::Inferred)));
             }
+            if csharp {
+                // `context.Debug("a")` is no `Debug(this Sink sink, Level level)`; what the class
+                // itself has is at best meant.
+                return Some(if refused.iter().all(added) {
+                    Outcome::Unresolved
+                } else {
+                    Outcome::Targets(refused, Confidence::Inferred)
+                });
+            }
             kept = refused;
         }
-        // C# asks for an extension only where no method of the type takes the arguments.
-        let added = |target: &(u32, Confidence)| {
-            self.symbols[target.0 as usize].signature.contains("(this ")
-        };
         let known = !arguments.contains(&Argument::Unknown);
         if csharp && known && reference.qualifier.is_some() && !kept.iter().all(added) {
             kept.retain(|target| !added(target));
@@ -556,7 +602,7 @@ impl Index<'_> {
         Some(Outcome::Targets(kept, confidence))
     }
 
-    /// The Kotlin extension that a call means where no method of the class takes that many arguments:
+    /// The extension of Kotlin or C# that a call means where no method of the class takes that many arguments:
     /// `inspector.data(name, null)` beside a method `data` with three parameters.
     pub(super) fn extension_beside(
         &self,
@@ -567,7 +613,9 @@ impl Index<'_> {
     ) -> Option<Outcome> {
         let method = |symbol: u32| {
             let symbol = &self.symbols[symbol as usize];
-            symbol.parent != NONE && extended(&symbol.signature, &reference.name).is_none()
+            symbol.parent != NONE
+                && !symbol.signature.contains("(this ")
+                && extended(&symbol.signature, &reference.name).is_none()
         };
         if reference.kind != facts::RefKind::Call
             || reference.arity == facts::NO_ARITY
@@ -576,6 +624,12 @@ impl Index<'_> {
                 .any(|&(symbol, _)| !method(symbol) || self.takes(symbol, reference.arity))
         {
             return None;
+        }
+        if self.file_type(file) == Some(FileType::CSharp) {
+            let added = self.extensions_beside(file, imports, reference, targets)?;
+            let taking = |&(symbol, _): &(u32, Confidence)| self.takes(symbol, reference.arity);
+            let taking: Targets = added.into_iter().filter(taking).collect();
+            return (!taking.is_empty()).then_some(Outcome::Targets(taking, Confidence::Inferred));
         }
         // The methods that implement the one of the class stand among the targets.
         let found = targets.iter().find_map(|&(symbol, _)| {
@@ -605,16 +659,21 @@ impl Index<'_> {
         if method.parent == NONE || method.signature.contains("(this ") {
             return None;
         }
-        let class = self.symbols[method.parent as usize].name.as_str();
-        let found = self.csharp_extension(file, imports, &reference.name, Some(class))?;
-        let Outcome::Targets(mut targets, _) = found else {
-            return None;
-        };
-        targets.retain(|target| {
-            let signature = &self.symbols[target.0 as usize].signature;
-            super::dotnet::extended_type(signature) == Some(class)
-        });
-        (!targets.is_empty()).then_some(targets)
+        // `log.With(level, "a")` of `With(this ILog log, Level level, ..)` for a class `Log : ILog`.
+        self.declaring_types(method.parent)
+            .into_iter()
+            .find_map(|class| {
+                let class = self.symbols[class as usize].name.as_str();
+                let found = self.csharp_extension(file, imports, &reference.name, Some(class))?;
+                let Outcome::Targets(mut targets, _) = found else {
+                    return None;
+                };
+                targets.retain(|target| {
+                    let signature = &self.symbols[target.0 as usize].signature;
+                    super::dotnet::extended_type(signature) == Some(class)
+                });
+                (!targets.is_empty()).then_some(targets)
+            })
     }
 
     /// Whether the arguments of a call tell every type parameter of a C# method. A lambda without
@@ -652,6 +711,35 @@ impl Index<'_> {
                 };
                 type_words(shown).any(|word| word == *variable)
             })
+        })
+    }
+
+    /// Whether `out` and `ref` stand at the same arguments of a C# call as at the parameters.
+    fn hands_over(
+        &self,
+        reference: &Ref,
+        method: u32,
+        forms: &[&str],
+        names: &[Option<&str>],
+    ) -> bool {
+        let candidate = &self.symbols[method as usize];
+        let Some(list) = parameter_list(self.header(method), &candidate.name, false) else {
+            return true;
+        };
+        let extension = candidate.signature.contains("(this ");
+        let shift = usize::from(extension && !self.names_class_of(reference, method));
+        forms.iter().enumerate().all(|(at, form)| {
+            let Some(parameter) = list.get(at + shift) else {
+                return true;
+            };
+            let states = |word: &str| {
+                let declared = parameter.split('=').next().unwrap_or(parameter);
+                declared.split_whitespace().any(|stated| stated == word)
+            };
+            names.get(at).copied().flatten().is_some()
+                || ["out", "ref"]
+                    .iter()
+                    .all(|word| (form.strip_prefix('?') == Some(word)) == states(word))
         })
     }
 
@@ -1081,6 +1169,14 @@ impl Index<'_> {
             });
             let sides: smallvec::SmallVec<[Argument<'_>; 4]> = sides.collect();
             let value = sides.iter().copied().reduce(either);
+            // `format ?? Rows.Format` of C# has the type of `format`, whatever the other side is.
+            if form.contains("??|")
+                && value == Some(Argument::Unknown)
+                && self.file_type(file) == Some(FileType::CSharp)
+                && let Some(left @ Argument::Type(..)) = sides.first()
+            {
+                return *left;
+            }
             return match value.unwrap_or(Argument::Unknown) {
                 Argument::Type(name, class) if sides.contains(&Argument::Null) => {
                     if self.file_type(file) == Some(FileType::CSharp) {
@@ -1332,6 +1428,13 @@ impl Index<'_> {
         let path = written
             .strip_prefix(facts::TYPEOF_PREFIX)
             .unwrap_or(written);
+        // `level + 1` is a level again, other sums stay unknown.
+        let shifted = path
+            .strip_suffix(facts::STEP_SHIFT)
+            .and_then(|path| path.strip_suffix('.'));
+        let path = shifted.unwrap_or(path);
+        let is_enum =
+            |class: u32| class != NONE && self.symbols[class as usize].kind == SymKind::Enum;
         let read = path
             .chars()
             .all(|ch| ch.is_alphanumeric() || "_.()".contains(ch));
@@ -1343,7 +1446,9 @@ impl Index<'_> {
             ..reference.clone()
         };
         match self.path_value(file, imports, &before, path, false) {
-            Argument::Type(name, class) => Some((name, class)),
+            Argument::Type(name, class) if shifted.is_none() || is_enum(class) => {
+                Some((name, class))
+            }
             _ => None,
         }
     }
@@ -1761,6 +1866,24 @@ impl Index<'_> {
         Some(taking(fits, types, spare))
     }
 
+    /// Whether a type of the project takes no `[first, second]` of C#: none of its parts and of
+    /// the types above it can be counted through or names a list.
+    fn holds_no_items(&self, file: u32, scope: u32, written: &str) -> bool {
+        self.resolve_type(file, None, Some(scope), written)
+            .is_some_and(|(types, _)| {
+                types.iter().all(|&class| {
+                    self.declaring_types(class).into_iter().all(|class| {
+                        let signature = self.symbols[class as usize].signature.as_str();
+                        let head = signature.split(['{', '(']).next().unwrap_or(signature);
+                        let listed = ["Enumerable", "Collection", "List", "Set", "Dictionary"]
+                            .iter()
+                            .any(|word| head.contains(word));
+                        !listed && self.members(class, "GetEnumerator").is_empty()
+                    })
+                })
+            })
+    }
+
     /// Whether an argument is what `where T : bound` asks of `T`; nothing where the project does not
     /// show it.
     fn meets(
@@ -1786,6 +1909,16 @@ impl Index<'_> {
             "new()" => value.filter(|value| *value),
             _ => {
                 let name = simple(bound.split('<').next().unwrap_or(bound));
+                if let Argument::Type(given, NONE) = argument
+                    && matches!(
+                        name,
+                        "IComparable" | "IEquatable" | "IFormattable" | "ISpanFormattable"
+                    )
+                    && (DATES.contains(given)
+                        || csharp_wider(given).is_some() && !matches!(*given, "char" | "boolean"))
+                {
+                    return Some(true);
+                }
                 let file = self.symbols[method as usize].file;
                 let scope = Some(method - self.base[file as usize]);
                 self.resolve_type(file, None, scope, name)?;
@@ -1882,9 +2015,10 @@ impl Index<'_> {
             Argument::Items => {
                 let single = open
                     || is_primitive(parameter)
-                    || matches!(parameter, "String" | "Object")
+                    || matches!(parameter, "String" | "Object" | "Type")
                     || delegate(parameter).is_some();
-                return (!single).then_some(POSSIBLE);
+                return (!single && !self.holds_no_items(target_file, target_scope, written))
+                    .then_some(POSSIBLE);
             }
             Argument::Function(count) => {
                 let takes = csharp
@@ -1936,6 +2070,14 @@ impl Index<'_> {
         }
         if csharp && given == "Span" && parameter == "ReadOnlySpan" {
             return Some(ABOVE);
+        }
+        // It is no `object` and implements nothing for others either.
+        if csharp
+            && matches!(given, "Span" | "ReadOnlySpan")
+            && given != parameter
+            && parameter != "?"
+        {
+            return None;
         }
         // No list of the platform but an array becomes a span.
         if csharp

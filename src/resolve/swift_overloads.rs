@@ -132,17 +132,36 @@ impl Index<'_> {
                 self.owner_name(symbol),
             )
         };
+        let favored = |symbol: u32| {
+            let signature = &self.symbols[symbol as usize].signature;
+            !signature.contains("@_disfavoredOverload")
+        };
         let mut kept = Targets::new();
         let mut open: Vec<u32> = targets.iter().map(|&(symbol, _)| symbol).collect();
+        // An initializer that calls `self.init` means another one.
+        if let Some(scope) = reference.scope.filter(|_| &*reference.name == "init") {
+            let own = scope + self.base[file as usize];
+            open.retain(|&symbol| symbol != own);
+        }
+        // Without `await` a call means the one that does not wait, with it the one that does.
+        let awaited = forms.starts_with("await,");
+        let waits =
+            |symbol: &u32| waits(self.header(*symbol), &self.symbols[*symbol as usize].name);
+        if open.iter().any(|symbol| waits(symbol) == awaited) {
+            open.retain(|symbol| waits(symbol) == awaited);
+        }
         while let Some(&first) = open.first() {
             let (group, rest): (Vec<u32>, Vec<u32>) = open
                 .iter()
                 .partition(|&&symbol| owner(symbol) == owner(first));
             open = rest;
-            let fitting: Vec<Fitting<'_>> = group
+            let mut fitting: Vec<Fitting<'_>> = group
                 .iter()
                 .filter_map(|&symbol| self.swift_fitting(&arguments, &values, symbol))
                 .collect();
+            if fitting.iter().any(|one| favored(one.symbol)) {
+                fitting.retain(|one| favored(one.symbol));
+            }
             let best = fitting.iter().find(|one| {
                 fitting
                     .iter()
@@ -154,6 +173,10 @@ impl Index<'_> {
                 None => fitting.iter().map(|one| one.symbol).collect(),
             };
             kept.extend(left.iter().map(|&symbol| (symbol, Confidence::Inferred)));
+        }
+        // An extension of the type is a group of its own here.
+        if kept.iter().any(|target| favored(target.0)) {
+            kept.retain(|target| favored(target.0));
         }
         (kept.len() < targets.len()).then_some(Outcome::Targets(kept, Confidence::Inferred))
     }
@@ -426,6 +449,15 @@ fn beats(values: &[Value<'_>], one: &Fitting<'_>, other: &Fitting<'_>) -> bool {
         better |= ours.1 > theirs.1;
     }
     better
+}
+
+/// Whether a function is declared `async`.
+fn waits(signature: &str, name: &str) -> bool {
+    let behind = opening(signature, name)
+        .and_then(|open| super::chains::closing(signature.as_bytes(), open, b'(', b')'))
+        .map_or("", |close| &signature[close + 1..]);
+    let effects = behind.split("->").next().unwrap_or(behind);
+    effects.split_whitespace().any(|word| word == "async")
 }
 
 /// The parameter of each argument in the order of the labels, and how many parameters keep their

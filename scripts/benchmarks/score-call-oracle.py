@@ -3,10 +3,10 @@ Usage: score-call-oracle.py WORK CORPUS SUFFIX...
   Reads CORPUS.calls.tsv, CORPUS.methods.tsv and CORPUS.edges.tsv in WORK; SUFFIX names the source
   files that count. A target that CORPUS.compiled.tsv, if there is one, does not name belongs to
   another variant of the build and stays unknown, as does a call of the form `skipped`, which has no
-  target. A recursive call and one that makes the type around it are no relations of the graph on
-  purpose: CORPUS.bodies.tsv, if there is one, names the first line, the last line and the kind of
-  every function and type. Writes CORPUS.incorrect.tsv and
-  CORPUS.missed.tsv, the summary to stdout.
+  target. The form `also` names a second right target of a call: the constructor beside its class.
+  A recursive call and one that makes the type around it are no relations of the graph on purpose:
+  CORPUS.bodies.tsv, if there is one, names the first line, the last line and the kind of every
+  function and type. Writes CORPUS.incorrect.tsv and CORPUS.missed.tsv, the summary to stdout.
 Used by measure-accuracy.sh and the measure-*-oracle.sh of single languages."""
 
 import collections
@@ -25,6 +25,7 @@ def rows(kind):
 # (file, line, name) of a call -> targets (file, first line, last line).
 calls = collections.defaultdict(set)
 skipped = set()
+also = collections.defaultdict(set)
 for form, source, line, target, first, last, name in rows("calls"):
     # `this(...)` and `super(...)` are the relation of a class to itself and its parent.
     if form == "chain":
@@ -32,7 +33,8 @@ for form, source, line, target, first, last, name in rows("calls"):
     if form == "skipped":
         skipped.add((source, int(line), name))
         continue
-    calls[(source, int(line), name)].add((target, int(first), int(last)))
+    named = also if form == "also" else calls
+    named[(source, int(line), name)].add((target, int(first), int(last)))
 overridden = collections.defaultdict(set)
 for target, first, last, name, over in rows("methods"):
     for place in filter(None, over.split(";")):
@@ -63,6 +65,10 @@ for edge in rows("edges"):
         counts[label, "unknown"] += 1
     elif any(names(place, target, target_line) for place in stated):
         counts[label, "correct"] += 1
+    elif any(names(place, target, target_line) for place in also.get((source, line, name), ())):
+        counts[label, "correct"] += 1
+        # What the call means is found with it.
+        reached[(source, name)].update((path, first) for path, first, _ in stated)
     elif (source, line, name) in skipped:
         counts[label, "unknown"] += 1
     else:

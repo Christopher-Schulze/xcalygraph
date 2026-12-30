@@ -723,6 +723,17 @@ pub const TYPESCRIPT_INTERSECTION_FIELD_TYPE_PREFIX: &str = "typescript_intersec
 /// names are those of a base or a member.
 #[cfg(feature = "lang-cpp")]
 pub const CPP_INITIALIZER: &str = "::initializer";
+/// Kinds of the lines of [`SourceIdentityKind::CppFields`] that say no field: `kind, path, lines` for
+/// a type written with its namespace, `kind, path, first line,last line` for `using`.
+#[cfg(feature = "lang-cpp")]
+pub const CPP_NAMED: &str = ":n";
+/// In front of the type of a variable that only `rows[0]` needs.
+#[cfg(feature = "lang-cpp")]
+pub const CPP_PLAIN: char = '!';
+#[cfg(feature = "lang-cpp")]
+pub const CPP_USED_SPACE: &str = ":u";
+#[cfg(feature = "lang-cpp")]
+pub const CPP_USED_NAME: &str = ":d";
 
 /// Qualifier of a path that names a route (`/api/posts/*`), followed by its purpose: a method,
 /// `page` or nothing, with `?` where only a convention tells it.

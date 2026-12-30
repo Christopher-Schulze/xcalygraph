@@ -5,11 +5,15 @@
 
 use std::sync::OnceLock;
 
+use super::cpp_spaces::{Spaces, Used};
 use super::{
     Binding, Confidence, DepthGuard, HashMap, Ids, Imports, Index, NONE, Outcome, Ref,
     pick_members, receiver_call,
 };
-use crate::domain::facts::{CPP_INITIALIZER, NO_ARITY, SourceIdentityKind, SymKind};
+use crate::domain::facts::{
+    CPP_INITIALIZER, CPP_NAMED, CPP_PLAIN, CPP_USED_NAME, CPP_USED_SPACE, NO_ARITY,
+    SourceIdentityKind, SymKind,
+};
 use crate::domain::filetype::FileType;
 
 /// Types of the members of the classes in one file, and of the variables in its functions.
@@ -19,6 +23,7 @@ pub struct CppFile<'a> {
     locals: HashMap<&'a str, Vec<Local<'a>>>,
     /// The arguments of calls by the byte of the name, with tabs between them.
     calls: HashMap<u32, &'a str>,
+    spaces: Spaces<'a>,
 }
 
 struct Local<'a> {
@@ -102,8 +107,26 @@ impl<'a> CppFile<'a> {
                 .lines()
         };
         for line in lines(SourceIdentityKind::CppFields) {
-            if let [owner, name, written] = line.split('\t').collect::<Vec<_>>().as_slice() {
-                read.fields.insert((owner, name), written);
+            let [owner, name, written] = line.split('\t').collect::<Vec<_>>()[..] else {
+                continue;
+            };
+            let numbers = || written.split(',').filter_map(|number| number.parse().ok());
+            match owner {
+                CPP_NAMED => read.spaces.named.push((name, numbers().collect())),
+                CPP_USED_SPACE | CPP_USED_NAME => {
+                    let mut lines = numbers();
+                    if let (Some(first), Some(last)) = (lines.next(), lines.next()) {
+                        read.spaces.used.push(Used {
+                            path: name,
+                            whole: owner == CPP_USED_SPACE,
+                            first,
+                            last,
+                        });
+                    }
+                }
+                _ => {
+                    read.fields.insert((owner, name), written);
+                }
             }
         }
         for line in lines(SourceIdentityKind::CppLocals) {
@@ -138,6 +161,10 @@ impl<'a> Index<'a> {
         self.cpp_files[file as usize].get_or_init(|| CppFile::read(self, file))
     }
 
+    pub(super) fn cpp_spaces(&self, file: u32) -> &Spaces<'a> {
+        &self.cpp_file(file).spaces
+    }
+
     /// Whether the receiver is or starts with a variable whose full type is recorded.
     pub(super) fn cpp_known_local(&self, file: u32, reference: &Ref) -> bool {
         let Some(qualifier) = reference.qualifier.as_deref() else {
@@ -149,7 +176,9 @@ impl<'a> Index<'a> {
             && self
                 .cpp_file(file)
                 .local(&head[..path_end(head)], reference.byte)
-                .is_some()
+                .is_some_and(|local| {
+                    !local.written.starts_with(CPP_PLAIN) || qualifier.contains('[')
+                })
     }
 
     /// The members a call reaches through the written type of its receiver.
@@ -196,7 +225,15 @@ impl<'a> Index<'a> {
             });
         }
         let types = self.cpp_objects(&object)?;
-        self.cpp_members(&types, name, reference.arity)
+        self.cpp_members(&types, name, reference.arity).or_else(|| {
+            // `held->open()` of a class with `operator->`, which has no `open` itself.
+            let inner = self.cpp_member(&object, "operator->", true)?;
+            let inner = self.cpp_alias(Written {
+                text: inner.text.trim_end_matches('*').trim_end().to_owned(),
+                ..inner
+            });
+            self.cpp_members(&self.cpp_objects(&inner)?, name, reference.arity)
+        })
     }
 
     /// The overload whose parameters are the very classes of the arguments, where each other one
@@ -522,7 +559,7 @@ impl Evaluator<'_, '_> {
             let (range, value) = match local.written.as_bytes().first() {
                 Some(b'=') => (false, &local.written[1..]),
                 Some(b'*') => (true, &local.written[1..]),
-                _ => return Some(self.here(local.written)),
+                _ => return Some(self.here(local.written.trim_start_matches(CPP_PLAIN))),
             };
             let (part, value) = match value.strip_prefix('[').and_then(|it| it.split_once(']')) {
                 Some((part, value)) if part.bytes().all(|byte| byte.is_ascii_digit()) => {

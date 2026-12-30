@@ -6,7 +6,8 @@
 use super::fast::lexer::{Tok, Token};
 use super::function_pointers::code_tokens;
 use crate::domain::facts::{
-    CPP_INITIALIZER, Facts, NO_ARITY, Ref, RefKind, SourceIdentity, SourceIdentityKind,
+    CPP_INITIALIZER, CPP_NAMED, CPP_PLAIN, CPP_USED_NAME, CPP_USED_SPACE, Facts, NO_ARITY, Ref,
+    RefKind, SourceIdentity, SourceIdentityKind,
 };
 
 const UNPAIRED: usize = usize::MAX;
@@ -25,6 +26,8 @@ struct Reader<'s> {
     calls: Vec<(usize, usize)>,
     /// Name tokens of the bases and members that a constructor initializes.
     initialized: Vec<usize>,
+    /// The lines on which a type of a namespace is written: `net::Row`.
+    named: std::collections::BTreeMap<String, Vec<u32>>,
 }
 
 pub fn add(source: &[u8], facts: &mut Facts) {
@@ -40,6 +43,7 @@ pub fn add(source: &[u8], facts: &mut Facts) {
         locals: Vec::new(),
         calls: Vec::new(),
         initialized: Vec::new(),
+        named: std::collections::BTreeMap::new(),
     };
     if !reader.pair() {
         reader.tokens = code_tokens(source, true);
@@ -48,8 +52,14 @@ pub fn add(source: &[u8], facts: &mut Facts) {
         }
     }
     reader.read();
+    reader.indexed();
     reader.report_calls(facts);
     let arguments = reader.arguments(facts);
+    for (path, lines) in &reader.named {
+        let lines: Vec<String> = lines.iter().map(u32::to_string).collect();
+        let line = format!("{CPP_NAMED}\t{path}\t{}", lines.join(","));
+        reader.fields.push(line);
+    }
     let mut all = facts
         .source_identities
         .take()
@@ -123,6 +133,9 @@ impl<'s> Reader<'s> {
 
     fn read(&mut self) {
         for at in 0..self.tokens.len() {
+            if self.is_word(at) && self.text(at + 1) == ":" && self.text(at + 2) == ":" {
+                self.name(at);
+            }
             match self.text(at) {
                 "<" => self.templated(at),
                 "auto" if self.is_word(at) => self.deduced(at),
@@ -133,8 +146,121 @@ impl<'s> Reader<'s> {
                 }
                 "*" | "&" => self.pointer_member(at),
                 ":" => self.initializers(at),
+                "using" if self.is_word(at) => self.using(at),
                 _ => {}
             }
+        }
+    }
+
+    /// Variables of a plain type that code reads with `[..]`: `Row rows` has the operator of its
+    /// class, `Row* rows` and `Row rows[3]` give a row. Marked, as other calls on them need nothing.
+    fn indexed(&mut self) {
+        let mut names: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for at in 0..self.tokens.len() {
+            if self.is_word(at)
+                && self.text(at + 1) == "["
+                && self.pairs[at + 1] != UNPAIRED
+                && matches!(self.text(self.pairs[at + 1] + 1), "." | "-" | "[")
+            {
+                names.insert(self.text(at));
+            }
+        }
+        if names.is_empty() {
+            return;
+        }
+        for at in 2..self.tokens.len() {
+            if !self.is_word(at)
+                || !names.contains(self.text(at))
+                || !matches!(
+                    self.text(at + 1),
+                    "," | ")" | ";" | "=" | "(" | "{" | "[" | ":"
+                )
+            {
+                continue;
+            }
+            let mut last = at - 1;
+            while last > 0 && matches!(self.text(last), "*" | "&") {
+                last -= 1;
+            }
+            let signs = last + 1..at;
+            let mut first = last;
+            while first > 2 && self.text(first - 1) == ":" && self.is_word(first - 3) {
+                first -= 3;
+            }
+            let class = self
+                .text(last)
+                .starts_with(|ch: char| ch.is_ascii_uppercase());
+            let opens = first == 0
+                || matches!(
+                    self.text(first - 1),
+                    "(" | "," | ";" | "{" | "}" | ")" | "const"
+                );
+            let in_class = self.outer[at] != UNPAIRED
+                && self.text(self.outer[at]) == "{"
+                && self.class_of(self.outer[at]).is_some();
+            if !self.is_word(last) || !class || !opens || in_class {
+                continue;
+            }
+            let pointers = signs.filter(|&sign| self.text(sign) == "*").count()
+                + usize::from(self.text(at + 1) == "[");
+            let written = format!(
+                "{CPP_PLAIN}{}{}",
+                self.span(first, last),
+                "*".repeat(pointers)
+            );
+            self.declare(at, &written);
+        }
+    }
+
+    /// The end of the path of names that starts at `at`: `net::Row`.
+    fn path_end(&self, at: usize) -> usize {
+        let mut last = at;
+        while self.text(last + 1) == ":" && self.text(last + 2) == ":" && self.is_word(last + 3) {
+            last += 3;
+        }
+        last
+    }
+
+    /// `net::Row` as a type; a call names its namespace itself.
+    fn name(&mut self, at: usize) {
+        if at > 0 && self.text(at - 1) == ":" && at > 2 && self.is_word(at - 3) {
+            return;
+        }
+        let last = self.path_end(at);
+        let called = self.text(last + 1) == "("
+            && self
+                .text(last)
+                .starts_with(|ch: char| ch.is_ascii_lowercase());
+        if last == at || self.text(at) == "std" || called {
+            return;
+        }
+        let path = self.span(at, last);
+        let line = self.tokens[last].line;
+        if path.len() <= LONGEST {
+            let lines = self.named.entry(path).or_default();
+            if lines.last() != Some(&line) {
+                lines.push(line);
+            }
+        }
+    }
+
+    /// `using namespace net;` and `using net::Row;`, up to the end of the block around it.
+    fn using(&mut self, at: usize) {
+        let whole = self.text(at + 1) == "namespace";
+        let first = at + 1 + usize::from(whole);
+        let last = self.path_end(first);
+        if !self.is_word(first) || self.text(last + 1) != ";" || !whole && last == first {
+            return;
+        }
+        let path = self.span(first, last);
+        let end = match self.outer[at] {
+            UNPAIRED => u32::MAX,
+            open => self.tokens[self.pairs[open]].line,
+        };
+        if path.len() <= LONGEST && self.text(first) != "std" {
+            let kind = if whole { CPP_USED_SPACE } else { CPP_USED_NAME };
+            let line = self.tokens[at].line;
+            self.fields.push(format!("{kind}\t{path}\t{line},{end}"));
         }
     }
 

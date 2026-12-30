@@ -1058,6 +1058,7 @@ impl<'t> Arrays<'t> {
                 format!("={}{}", array.element, "[]".repeat(array.brackets))
             }
             Some(_) if read == 0 && matches!(behind, "length" | "Length") => "=int".to_owned(),
+            Some(_) if read == 0 && behind == "AsSpan()" => "=Span".to_owned(),
             _ => "?".to_owned(),
         }
     }
@@ -1545,7 +1546,12 @@ fn operation(text: &str, reader: Reader) -> Option<String> {
         if left.starts_with('@') && !left.contains('|') {
             left.push_str("??");
         }
-        return Some(either(left, reader.part(&text[at + 2..])));
+        let right = reader.part(&text[at + 2..]);
+        // `row.Trace?.ToString() ?? ""`: only a text can be a text instead.
+        if left == "?" && right == "=String" {
+            return Some(right);
+        }
+        return Some(either(left, right));
     }
     let decides = |sign: &str| {
         matches!(
@@ -1914,7 +1920,11 @@ fn csharp_form(argument: &str, reader: Reader) -> String {
             format!("{first}:{value}")
         };
     }
-    if matches!(first, "out" | "ref" | "in" | "await" | "from") {
+    // Only a parameter with the same word takes these.
+    if matches!(first, "out" | "ref") {
+        return format!("?{first}");
+    }
+    if matches!(first, "in" | "await" | "from") {
         return "?".to_owned();
     }
     if first == "delegate" {
@@ -2112,12 +2122,26 @@ fn primary(text: &str, reader: Reader) -> String {
             _ => unknown(),
         };
     }
-    if let Some(name) = text.strip_suffix(".class") {
+    // `(Class) Row.class` states another type.
+    if let Some(name) = text.strip_suffix(".class")
+        && !text.starts_with('(')
+    {
         return if is_path(name.trim_end_matches("[]")) {
             known(&format!("Class<{name}>"))
         } else {
             unknown()
         };
+    }
+    // `rows.toArray(new Row[0])` gives what it is handed.
+    if reader.file_type == FileType::Java
+        && let Some((_, made)) = text.rsplit_once(".toArray(new ")
+        && let Some((name, size)) = made.split_once('[')
+        && is_path(name)
+        && size
+            .strip_suffix("])")
+            .is_some_and(|size| !size.contains(['[', '{']))
+    {
+        return known(&format!("{}[]", name.rsplit('.').next().unwrap_or(name)));
     }
     if let Some(rest) = text.strip_prefix("new ") {
         let mut rest = rest.trim_start();
@@ -2264,7 +2288,10 @@ mod tests {
                 "f(new Row { Name = 1 }, new Row<A>(1), new(), new[] { 1 })",
                 "=Row,=Row,?,=int[]",
             ),
-            ("f(name: 1, out var a, ref b, await c)", "name:=#1,?,?,?"),
+            (
+                "f(name: 1, out var a, ref b, await c)",
+                "name:=#1,?out,?ref,?",
+            ),
             (
                 "f(a as b.Row<C>, a ?? b, !a, a.b)",
                 "=Row,@a??|@b,=boolean,@a.b",

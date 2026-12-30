@@ -2,7 +2,7 @@ Shop.Log.At -uses-> Shop.Level @9
 Shop.Log.At -uses-> Shop.Row @10
 Shop.Log.Each -uses-> Shop.Row @12
 Shop.Log.Each -uses-> Shop.Row @13
-Shop.Push.Add -calls?-> Shop.Push.Add @35
+Shop.Push.Add -calls-> Shop.Push.Add @35
 Shop.Push.Add -uses-> Shop.Row @36
 Shop.Push.Of -calls-> Shop.Push.Name @39
 Shop.Use.Lambda -calls-> Shop.Log.Each @23

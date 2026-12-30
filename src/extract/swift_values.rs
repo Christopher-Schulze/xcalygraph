@@ -727,20 +727,26 @@ impl<'t> Words<'t> {
     /// `=Range` for a known type, `@row.name()` for a path of names and calls, `nil`, `->` for a
     /// closure, `"` and `1` for literals, `.name` and `.name()` for a member without its type,
     /// `[form]` for a list by its first element, `[:]` for a dictionary, `?` for anything else.
+    /// `await` in front of them for a call that waits.
     /// The resolver tells overloads apart by them (`crate::resolve::swift_overloads`).
     fn arguments(&self, facts: &mut Facts) {
         let mut lines = String::new();
         for reference in &facts.refs {
-            if reference.kind != RefKind::Call || !(1..=ARGUMENTS).contains(&reference.arity) {
+            if reference.kind != RefKind::Call || reference.arity > ARGUMENTS {
                 continue;
             }
             let name = self
                 .tokens
                 .binary_search_by_key(&reference.byte, |token| token.start);
-            if let Some(forms) = name
-                .ok()
-                .and_then(|name| self.forms(name, usize::from(reference.arity)))
-            {
+            let Ok(name) = name else { continue };
+            let forms = (reference.arity > 0)
+                .then(|| self.forms(name, usize::from(reference.arity)))
+                .flatten();
+            let forms = match (self.is_awaited(name), forms) {
+                (true, forms) => Some(format!("await,{}", forms.unwrap_or_default())),
+                (false, forms) => forms,
+            };
+            if let Some(forms) = forms {
                 lines.push_str(&format!("{}\t{forms}\n", reference.byte));
             }
         }
@@ -752,6 +758,24 @@ impl<'t> Words<'t> {
             };
             super::push_identity(facts, identity);
         }
+    }
+
+    /// Whether `await` stands in front of the call, or `async let row =`.
+    fn is_awaited(&self, name: usize) -> bool {
+        const LONGEST: usize = 128;
+        for at in (name.saturating_sub(LONGEST)..name).rev() {
+            match self.at(at) {
+                "await" => return true,
+                "{" | "}" | ";" => return false,
+                "=" => return at > 2 && self.at(at - 2) == "let" && self.at(at - 3) == "async",
+                _ => {}
+            }
+            // A chain goes on behind the end of a line.
+            if self.ends_line(at) && self.at(at + 1) != "." && !matches!(self.at(at), "(" | ",") {
+                return false;
+            }
+        }
+        false
     }
 
     /// The forms of the arguments of the call whose name is the token at `name`.

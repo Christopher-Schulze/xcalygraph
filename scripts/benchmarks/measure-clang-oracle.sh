@@ -411,7 +411,9 @@ for source in units:
             if not cursor_is_null(referenced):
                 target = referenced
                 target_kind = kind(target)
+                constructor = ""
                 if is_constructor_kind(target_kind):
+                    constructor = text(cursor_usr(target))
                     parent = cursor_semantic_parent(target)
                     if is_function_kind(kind(parent)) or cursor_is_null(parent):
                         parent = cursor_semantic_parent(parent)
@@ -426,7 +428,7 @@ for source in units:
                         pass
                     else:
                         raw_calls.append((rel, line, target_kind, usr, spelling(target),
-                                          fallback_rel, target_line))
+                                          fallback_rel, target_line, constructor))
         for child in children(cursor):
             stack.append(child)
     dispose_tu(tu)
@@ -448,7 +450,10 @@ def line_text(path, line):
 accessors = 0  # messages to the accessors of an `@property`
 references = collections.defaultdict(set)  # (source_rel, line) -> set(target_key)
 pairs = set()  # (source_rel, target_key)
-for source_rel, line, target_kind, usr, name, fallback_rel, fallback_line in raw_calls:
+# (source_rel, line) -> written constructors that run there: a call means its class, a relation to
+# the very constructor is right as well.
+constructed = collections.defaultdict(set)
+for source_rel, line, target_kind, usr, name, fallback_rel, fallback_line, constructor in raw_calls:
     if name.startswith("__builtin"):
         continue
     resolved = definitions.get(usr, set())
@@ -473,6 +478,9 @@ for source_rel, line, target_kind, usr, name, fallback_rel, fallback_line in raw
     target_key = (target_rel, target_line, target_name)
     references[(source_rel, line)].add(target_key)
     pairs.add((source_rel, target_key))
+    written = definitions.get(constructor, set())
+    if len(written) == 1:
+        constructed[(source_rel, line)].add((*next(iter(written)), target_key))
 
 def same_target(left, right):
     # Template definitions: SilphScope records the declaration start (template line excluded),
@@ -487,6 +495,7 @@ def is_macro_target(target_path, target_line):
 # SilphScope edges (10 columns: kind confidence source line target target_line name
 # source_decl_line source_name source_node_kind).
 edge_pairs = []
+constructors = {(source_rel, made[:3], made[3]) for (source_rel, _), all_made in constructed.items() for made in all_made}
 verdict_rows = []
 incorrect_rows = []
 counts = collections.Counter()
@@ -507,6 +516,8 @@ for raw in open(edges_path, encoding="utf-8"):
     targets_on_line = references.get((source_rel, line), set())
     names_on_line = {item[2] for item in targets_on_line}
     if any(same_target(target_key, candidate) for candidate in targets_on_line):
+        verdict = "correct"
+    elif any(same_target(target_key, made[:3]) for made in constructed.get((source_rel, line), ())):
         verdict = "correct"
     elif any(overrides(target_key, candidate) for candidate in targets_on_line):
         # Clang names what the header declares, the implementation is what runs.
@@ -533,6 +544,9 @@ for raw in open(edges_path, encoding="utf-8"):
 edges_by_source = collections.defaultdict(list)
 for source_rel, target_key in edge_pairs:
     edges_by_source[source_rel].append(target_key)
+for source_rel, made, made_class in constructors:
+    if any(same_target(made, candidate) for candidate in edges_by_source[source_rel]):
+        edges_by_source[source_rel].append(made_class)
 missed_rows = []
 for source_rel, target_key in sorted(pairs):
     if not any(same_target(target_key, candidate) or overrides(candidate, target_key)
@@ -552,6 +566,9 @@ with open(work / f"{corpus}.calls.tsv", "w", encoding="utf-8") as out:
         running = {ours for ours in implementations if any(overrides(ours, target) for target in targets)}
         for target_rel, target_line, name in sorted(targets | running):
             out.write(f"call\t{source_rel}\t{line}\t{target_rel}\t{target_line - 1}\t{target_line + 1}\t{name}\n")
+    for (source_rel, line), all_made in sorted(constructed.items()):
+        for target_rel, target_line, name, _ in sorted(all_made):
+            out.write(f"also\t{source_rel}\t{line}\t{target_rel}\t{target_line - 1}\t{target_line + 1}\t{name}\n")
 with open(work / f"{corpus}.methods.tsv", "w", encoding="utf-8") as out:
     places = {usr: next(iter(definitions[usr])) if len(definitions.get(usr, ())) == 1 else place
               for usr, place in declared.items()}

@@ -9,6 +9,8 @@ mod cfamily;
 mod chains;
 mod cobol;
 #[cfg(feature = "lang-cpp")]
+mod cpp_spaces;
+#[cfg(feature = "lang-cpp")]
 mod cpp_values;
 #[cfg(any(
     feature = "lang-java",
@@ -134,7 +136,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 327;
+pub const RESOLVE_VERSION: u32 = 329;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -300,6 +302,8 @@ struct Index<'a> {
     julia: std::sync::OnceLock<julia_methods::JuliaModules<'a>>,
     #[cfg(feature = "lang-cpp")]
     cpp_files: Vec<std::sync::OnceLock<cpp_values::CppFile<'a>>>,
+    #[cfg(feature = "lang-cpp")]
+    cpp_names: std::sync::OnceLock<cpp_spaces::Twins<'a>>,
     /// Implementations of abstract types and supertypes of concrete ones.
     implementations: HashMap<u32, Ids>,
     supertypes: HashMap<u32, Ids>,
@@ -1000,6 +1004,8 @@ impl<'a> Index<'a> {
                 .collect(),
             #[cfg(feature = "lang-cpp")]
             cpp_files: Self::cpp_files(input.files.len()),
+            #[cfg(feature = "lang-cpp")]
+            cpp_names: std::sync::OnceLock::new(),
             python_exports: Mutex::default(),
             manifest_folders: input
                 .files
@@ -1280,6 +1286,10 @@ impl<'a> Index<'a> {
                 // The methods of `extension Row.Cell` are looked up by `Cell`.
                 let owner = owner.map(|owner| match record_type {
                     Some(FileType::Swift) => owner.rsplit('.').next().unwrap_or(owner),
+                    // `int net::Row::size()` is looked up by `Row`.
+                    Some(FileType::Cpp) if !owner.contains('<') => {
+                        owner.rsplit("::").next().unwrap_or(owner)
+                    }
                     _ => owner,
                 });
                 match owner {
@@ -2318,14 +2328,29 @@ impl<'a> Index<'a> {
             let wanted_owner = self.type_chain_name(type_symbol);
             // What a class in a function has stands in its body.
             let inside = self.is_local_class(type_symbol);
-            return methods
+            #[allow(unused_mut, reason = "narrowed for C++ alone")]
+            let mut owned: Ids = methods
                 .into_iter()
                 .filter(|&method| {
                     let class = self.symbols[method as usize].parent;
                     class == type_symbol || !inside && !self.is_local_class(class)
                 })
-                .filter(|&method| self.owner_name(method) == wanted_owner)
+                .filter(|&method| {
+                    #[cfg(feature = "lang-cpp")]
+                    if self.cpp_of_twin(type_symbol, method) {
+                        return false;
+                    }
+                    let owner = self.owner_name(method);
+                    #[cfg(feature = "lang-cpp")]
+                    if self.cpp_defines(type_symbol, method, &owner) {
+                        return true;
+                    }
+                    owner == wanted_owner
+                })
                 .collect();
+            #[cfg(feature = "lang-cpp")]
+            self.cpp_retain_space(type_symbol, &mut owned);
+            return owned;
         }
         if self.file_type(symbol.file) != Some(FileType::TypeScript) {
             return methods;
@@ -2463,6 +2488,8 @@ impl<'a> Index<'a> {
                 if types.iter().any(declared) && !types.iter().all(declared) {
                     types.retain(|s| !declared(s));
                 }
+                #[cfg(feature = "lang-cpp")]
+                self.cpp_retain_visible(file, scope, name, &mut types);
                 if types.len() > 1 && jvm::is_dotnet(self.file_type(file)) {
                     self.retain_seen(file, &mut types);
                     // The type arguments that a type is written with choose `Handler<A, B>`.
@@ -4083,6 +4110,12 @@ impl<'a> Index<'a> {
                 outcome = pointed;
             }
             #[cfg(feature = "lang-cpp")]
+            if reference.qualifier.is_none()
+                && let Outcome::Targets(targets, confidence) = &mut outcome
+            {
+                self.cpp_retain_made(file, reference, targets, *confidence);
+            }
+            #[cfg(feature = "lang-cpp")]
             if reference.kind == RefKind::Call {
                 // A variable with a templated or deduced type hides whatever else has its name.
                 let known = self.cpp_known_local(file, reference);
@@ -4393,7 +4426,7 @@ impl<'a> Index<'a> {
                 feature = "lang-scala",
                 feature = "lang-groovy"
             ))]
-            if file_type == Some(FileType::Kotlin)
+            if matches!(file_type, Some(FileType::Kotlin | FileType::CSharp))
                 && let Outcome::Targets(targets, _) = &outcome
                 && let Some(extension) = self.extension_beside(file, imports, reference, targets)
             {
@@ -4444,7 +4477,10 @@ impl<'a> Index<'a> {
             if file_type == Some(FileType::Swift)
                 && reference.kind == RefKind::Call
                 && let Outcome::Targets(targets, _) = &mut outcome
-                && let Some(forms) = call_arguments.get(&reference.byte)
+                && let Some(forms) = call_arguments
+                    .get(&reference.byte)
+                    .copied()
+                    .or_else(|| (reference.arity == 0).then_some(""))
             {
                 targets.retain(|&mut (target, _)| self.swift_takes_labels(target, forms));
                 if targets.is_empty() {
@@ -9698,6 +9734,12 @@ impl<'a> Index<'a> {
         if binding.type_name.starts_with(facts::NARROWED_PREFIX) {
             return self.narrowed(file, binding);
         }
+        #[cfg(feature = "lang-cpp")]
+        if let Some(path) = self.cpp_written(file, binding.line, &binding.type_name)
+            && let Some((types, _)) = self.resolve_type(file, Some(imports), scope, path)
+        {
+            return Some((types, confidence));
+        }
         if self.file_type(file) == Some(FileType::Php) {
             // A new value that nobody states.
             if binding.type_name == facts::HIDING_BINDING || binding.name == facts::HIDING_BINDING {
@@ -11942,9 +11984,25 @@ fn parameter_count_with_keyword_boundary(
     // `Row` of `public RowSet Row(int size)` is the second one.
     let whole =
         |position: usize| (position == 0 || !word(position - 1)) && !word(position + name.len());
-    let start = crate::domain::places::places(signature, name)
+    // `Row Row(int size)` and `Rows<Cell> Rows(int size)` name the result first.
+    let opens = |position: usize| {
+        let rest = signature[position + name.len()..].trim_start();
+        let close = rest
+            .starts_with('<')
+            .then(|| chains::closing(rest.as_bytes(), 0, b'<', b'>'))
+            .flatten();
+        let behind = close.map_or(rest, |close| rest[close + 1..].trim_start());
+        behind.starts_with('(')
+    };
+    let mut places = crate::domain::places::places(signature, name)
         .map(|(position, _)| position)
-        .find(|&position| whole(position))?;
+        .filter(|&position| whole(position));
+    let first = places.next()?;
+    let start = if opens(first) {
+        first
+    } else {
+        places.find(|&position| opens(position)).unwrap_or(first)
+    };
     let mut rest = signature[start + name.len()..].trim_start();
     if rest.starts_with('<') {
         let mut depth = 0;

@@ -375,6 +375,15 @@ impl Index<'_> {
         scope: Option<u32>,
         result: &str,
     ) -> Option<(Ids, Confidence)> {
+        #[cfg(feature = "lang-cpp")]
+        if let Some(scope) = scope
+            && let Some(method) = self
+                .symbols
+                .get((scope + self.base[file as usize]) as usize)
+            && let Some(path) = self.cpp_written(file, method.line, result)
+        {
+            return self.resolve_type(file, None, Some(scope), path);
+        }
         if let Some(value) = result.strip_prefix(facts::VALUE_PREFIX) {
             self.value_types(file, scope, value)
                 .map(|types| (types, Confidence::Inferred))
