@@ -636,7 +636,8 @@ pub const STEP_ITEM: &str = "#item";
     feature = "lang-java",
     feature = "lang-csharp",
     feature = "lang-dart",
-    feature = "lang-kotlin"
+    feature = "lang-kotlin",
+    feature = "lang-swift"
 ))]
 pub const STEP_SHIFT: &str = "#shift";
 /// Step of a path of C#: a part of a tuple, `#part1` for the second.
@@ -644,7 +645,8 @@ pub const STEP_SHIFT: &str = "#shift";
     feature = "lang-java",
     feature = "lang-csharp",
     feature = "lang-dart",
-    feature = "lang-kotlin"
+    feature = "lang-kotlin",
+    feature = "lang-swift"
 ))]
 pub const STEP_PART: &str = "#part";
 /// Name of what the lambda of a call gives back among the written locals, by the byte of the call.
@@ -652,7 +654,8 @@ pub const STEP_PART: &str = "#part";
     feature = "lang-java",
     feature = "lang-csharp",
     feature = "lang-dart",
-    feature = "lang-kotlin"
+    feature = "lang-kotlin",
+    feature = "lang-swift"
 ))]
 pub const LAMBDA_RESULT: &str = "=>";
 /// Step of a path of C# that waits: `await store.Load()` gives the row of a `Task<Row>`.
@@ -660,9 +663,19 @@ pub const LAMBDA_RESULT: &str = "=>";
     feature = "lang-java",
     feature = "lang-csharp",
     feature = "lang-dart",
-    feature = "lang-kotlin"
+    feature = "lang-kotlin",
+    feature = "lang-swift"
 ))]
 pub const STEP_AWAIT: &str = "#await";
+/// Step of a path of Swift that takes an enum apart: `#case:dog:0` for `.dog(let dog, _)`.
+#[cfg(any(
+    feature = "lang-java",
+    feature = "lang-csharp",
+    feature = "lang-dart",
+    feature = "lang-kotlin",
+    feature = "lang-swift"
+))]
+pub const STEP_CASE: &str = "#case:";
 pub const STEP_INDEX: &str = "#index";
 pub const STEP_INNER: &str = "#some";
 pub const STEP_CLOSURE_PARAMETER: &str = "#arg";

@@ -7,6 +7,7 @@
 use super::dart_flow;
 use super::kotlin_flow;
 use super::overloads::{before_name, simple, type_variables};
+use super::swift_flow;
 use super::{HashMap, Ids, Imports, Index, NONE, Outcome, Target};
 use crate::domain::facts::{self, Binding, Ref, SymKind};
 use crate::domain::filetype::FileType;
@@ -136,7 +137,8 @@ fn tuple_part(value: &str, part: usize) -> Option<String> {
         Some(pair) => pair.strip_suffix('>')?,
         None => value.strip_prefix('(')?.strip_suffix(')')?,
     };
-    known(list(inner).get(part)?)
+    let part = *list(inner).get(part)?;
+    known(part.split_once('=').map_or(part, |(_, value)| value))
 }
 
 /// Whether a type of the platform with one argument holds values of it in a row.
@@ -166,6 +168,7 @@ fn platform_member(value: &str, name: &str, call: bool) -> Option<String> {
     shared_member(value, name, call)
         .or_else(|| dart_flow::member(value, name))
         .or_else(|| kotlin_flow::member(value, name, None))
+        .or_else(|| swift_flow::member(value, name, None))
 }
 
 /// The members of Java and C#, most of which Dart has too.
@@ -456,6 +459,32 @@ pub(super) fn start() {
     FLOW.with_borrow_mut(|flow| *flow = Flow::default());
 }
 
+/// Notes where each name is called, for calls in the order of the source.
+fn note_calls<'r>(calls: impl Iterator<Item = &'r Ref>) {
+    let mut named: HashMap<&'static str, Vec<u32>> = HashMap::default();
+    for call in calls {
+        named.entry(call.name.as_str()).or_default().push(call.byte);
+    }
+    FLOW.with_borrow_mut(|flow| flow.named = named);
+}
+
+/// The numbers of the references of a file with its calls in the order of the source, as
+/// [`order_calls`] puts them.
+#[cfg(feature = "lang-swift")]
+pub(super) fn call_order(references: &[Ref]) -> Vec<usize> {
+    let is_call = |&at: &usize| references[at].kind == facts::RefKind::Call;
+    let mut calls: Vec<usize> = (0..references.len()).filter(is_call).collect();
+    calls.sort_by_key(|&at| references[at].byte);
+    note_calls(calls.iter().map(|&at| &references[at]));
+    let mut calls = calls.into_iter();
+    (0..references.len())
+        .map(|at| match is_call(&at) {
+            true => calls.next().unwrap_or(at),
+            false => at,
+        })
+        .collect()
+}
+
 /// Puts the calls of a file in the order of the source, notes where each name is called and leaves every other reference in its
 /// place: the types in the head of a method keep their order.
 pub(super) fn order_calls(references: &mut [Ref]) {
@@ -466,11 +495,7 @@ pub(super) fn order_calls(references: &mut [Ref]) {
         .cloned()
         .collect();
     calls.sort_by_key(|call| call.byte);
-    let mut named: HashMap<&'static str, Vec<u32>> = HashMap::default();
-    for call in &calls {
-        named.entry(call.name.as_str()).or_default().push(call.byte);
-    }
-    FLOW.with_borrow_mut(|flow| flow.named = named);
+    note_calls(calls.iter());
     let places = references.iter_mut().filter(|it| is_call(it));
     for (place, call) in places.zip(calls) {
         *place = call;
@@ -496,8 +521,18 @@ impl Index<'_> {
     pub(super) fn has_flow(&self, file: u32) -> bool {
         matches!(
             self.file_type(file),
-            Some(FileType::Java | FileType::CSharp | FileType::Dart | FileType::Kotlin)
+            Some(
+                FileType::Java
+                    | FileType::CSharp
+                    | FileType::Dart
+                    | FileType::Kotlin
+                    | FileType::Swift
+            )
         )
+    }
+
+    fn is_swift(&self, file: u32) -> bool {
+        self.file_type(file) == Some(FileType::Swift)
     }
 
     fn is_kotlin(&self, file: u32) -> bool {
@@ -506,7 +541,7 @@ impl Index<'_> {
 
     /// Whether the name of a parameter stands in front of its type: `row: Row`.
     fn names_first(&self, file: u32) -> bool {
-        self.is_kotlin(file)
+        self.is_kotlin(file) || self.is_swift(file)
     }
 
     /// The call `name` that a path at a reference means: the last one in front of a call, whose
@@ -688,6 +723,18 @@ impl Index<'_> {
         let _guard = super::DepthGuard::enter()?;
         let named = Self::called_near(reference, name)?;
         let line = self.written_at(file, named, facts::LAMBDA_RESULT)?;
+        // `rows.map(\.page)` of Swift
+        if let Some(keys) = line
+            .splitn(3, ':')
+            .nth(2)
+            .and_then(|path| path.strip_prefix('\\'))
+        {
+            let mut value = self.flow_lambda((file, imports, reference), named, "last", 0)?;
+            for key in keys.split('.') {
+                value = self.flow_field(&value, key)?;
+            }
+            return Some(value);
+        }
         self.flow_placed(file, imports, reference, &line)
     }
 
@@ -830,7 +877,7 @@ impl Index<'_> {
         if self.file_type(record.file) == Some(FileType::Dart) {
             return dart_flow::variables(header, &record.name);
         }
-        if self.is_kotlin(record.file) {
+        if self.is_kotlin(record.file) || self.is_swift(record.file) {
             return kotlin_flow::variables(header, &record.name);
         }
         super::overloads::csharp_variables(header, &record.name)
@@ -848,6 +895,12 @@ impl Index<'_> {
             return None;
         }
         let written = written.trim();
+        let shared = if self.is_swift(file) && !written.starts_with('#') {
+            Cow::Owned(swift_flow::plain(written)?)
+        } else {
+            Cow::Borrowed(written)
+        };
+        let written = shared.as_ref();
         // `? extends Row`, `? super Row`
         let written = match written.strip_prefix('?') {
             Some(bound) if !written.starts_with("?.") => {
@@ -883,6 +936,24 @@ impl Index<'_> {
         while let Some(plain) = written.strip_suffix("[]") {
             written = plain.trim_end().trim_end_matches('?');
             arrays.push_str("[]");
+        }
+        if self.is_swift(file)
+            && let Some(inner) = written.strip_prefix('(')
+        {
+            let parts: Vec<String> = list(inner.strip_suffix(')')?)
+                .into_iter()
+                .map(|part| {
+                    let (name, part) = part.split_once('=').unwrap_or(("", part));
+                    let value = self.flow_type((file, scope), part, variables, depth + 1);
+                    let value = value.unwrap_or_else(|| "?".to_owned());
+                    if name.is_empty() {
+                        value
+                    } else {
+                        format!("{name}={value}")
+                    }
+                })
+                .collect();
+            return Some(format!("({})", parts.join(",")));
         }
         if let Some(inner) = written.strip_prefix('(') {
             // `(Row row, int)`: the names of the parts are not kept.
@@ -971,8 +1042,8 @@ impl Index<'_> {
             let meant = meant.trim().trim_end_matches(';');
             return self.flow_type(place, meant, &variables, depth + 1);
         }
-        // `typealias Handler = (Row) -> Unit` of Kotlin
-        if kotlin
+        // `typealias Handler = (Row) -> Unit` of Kotlin and Swift
+        if (kotlin || self.is_swift(file))
             && let Some(alias) = class_of(&class)
             && let record = &self.symbols[alias as usize]
             && record.kind == SymKind::Alias
@@ -1068,6 +1139,11 @@ impl Index<'_> {
         }
         if name == "class" {
             return Some(format!("Class<{value}>"));
+        }
+        if value.starts_with('(')
+            && let Some(found) = swift_flow::tuple_part(value, name)
+        {
+            return Some(found);
         }
         if value.starts_with('(') {
             let part = name.strip_prefix("Item")?.parse::<usize>().ok()?;
@@ -1166,6 +1242,20 @@ impl Index<'_> {
             let home = (record.file, Some(method - self.base[record.file as usize]));
             return self.flow_type(home, written, &variables, 0);
         }
+        if self.is_swift(record.file) {
+            if *record.name == *"init" {
+                return (record.parent != NONE).then(|| format!("#{}", record.parent));
+            }
+            let written = super::swift_types::result_text(header, &record.name)?;
+            if written.trim_end_matches(['?', '!']) == "Self" {
+                return receiver
+                    .map(str::to_owned)
+                    .or_else(|| (record.parent != NONE).then(|| format!("#{}", record.parent)));
+            }
+            let variables = self.flow_called(place, method, receiver, forms);
+            let home = (record.file, Some(method - self.base[record.file as usize]));
+            return self.flow_type(home, written, &variables, 0);
+        }
         // `Row get first` of Dart
         let getter = header.strip_suffix(record.name.as_str());
         let getter = getter.and_then(|before| before.trim_end().strip_suffix(" get"));
@@ -1238,7 +1328,9 @@ impl Index<'_> {
         // `Get<Row>()`
         let stated: Vec<&str> = types.split(' ').skip(1).collect();
         let (file, imports, reference) = place;
-        if stated.len() == own.len() {
+        if self.is_swift(record.file) {
+            self.swift_called(place, method, forms, asked, &own, &mut found);
+        } else if stated.len() == own.len() {
             for (name, written) in own.iter().zip(&stated) {
                 let value = self.flow_type((file, reference.scope), written, &Vec::new(), 0);
                 found.push((name, value.unwrap_or_else(|| "?".to_owned())));
@@ -1275,6 +1367,58 @@ impl Index<'_> {
             variables.push((name, value));
         }
         variables
+    }
+
+    /// What the arguments of a call of Swift say about the type parameters of its function.
+    fn swift_called<'t>(
+        &self,
+        place: (u32, &Imports, &Ref),
+        method: u32,
+        forms: &str,
+        asked: bool,
+        own: &[&'t str],
+        found: &mut Variables<'t>,
+    ) {
+        let record = &self.symbols[method as usize];
+        let (file, imports, reference) = place;
+        let Some(parameters) =
+            super::swift_overloads::parameters(self.header(method), &record.name, false)
+        else {
+            return;
+        };
+        let forms = forms.split(',').filter_map(|form| form.split_once(':'));
+        let mut next = 0;
+        for (label, form) in forms {
+            let taken = match label {
+                "#" => parameters
+                    .iter()
+                    .rposition(|parameter| parameter.written.contains("->")),
+                _ => (next..parameters.len()).find(|&at| parameters[at].label == label),
+            };
+            let Some(at) = taken else { return };
+            next = at + 1;
+            let Some(written) = swift_flow::plain(parameters[at].written) else {
+                continue;
+            };
+            if !own.iter().any(|name| written.contains(name)) {
+                continue;
+            }
+            let value = if form == "->" {
+                let (_, types) = parts(&written);
+                let given = || self.lambda_given(file, imports, reference, &reference.name);
+                if let (false, Some(result)) = (asked, types.last())
+                    && let Some(value) = given()
+                {
+                    self.flow_unify(record.file, result, &value, own, found);
+                }
+                continue;
+            } else {
+                self.flow_form(file, imports, reference, form)
+            };
+            if let Some(value) = value {
+                self.flow_unify(record.file, &written, &value, own, found);
+            }
+        }
     }
 
     /// Finds what the type parameters `own` stand for where a parameter `written` takes `value`.
@@ -1367,7 +1511,7 @@ impl Index<'_> {
         // The arguments of a call in the path stand behind it.
         let follows = matches!(
             self.file_type(file),
-            Some(FileType::Java | FileType::CSharp)
+            Some(FileType::Java | FileType::CSharp | FileType::Swift)
         );
         // The call in front of the next one; nothing once one was not found.
         let chain = std::cell::Cell::new(Some(None));
@@ -1425,7 +1569,26 @@ impl Index<'_> {
             }
             return Some(value);
         }
-        let text = if self.is_kotlin(file) && path.contains('{') {
+        let swift = if self.is_swift(file) {
+            Some(swift_flow::path(path)?)
+        } else {
+            None
+        };
+        if let Some(swift_flow::Path::Cast(written, rest)) = &swift {
+            let mut value = self.flow_type((file, reference.scope), written, &Vec::new(), 0)?;
+            for name in rest.split('.').filter(|name| !name.is_empty()) {
+                value = match name.split_once('(') {
+                    Some((name, _)) => {
+                        self.flow_call((file, imports, reference), &value, name, "")?
+                    }
+                    None => self.flow_field(&value, name)?,
+                };
+            }
+            return Some(value);
+        }
+        let text = if let Some(swift_flow::Path::Steps(plain)) = swift {
+            Cow::Owned(plain.replace("[]", "[0]"))
+        } else if self.is_kotlin(file) && path.contains('{') {
             Cow::Owned(kotlin_flow::without_lambdas(path)?.replace("[]", "[0]"))
         } else if path.contains("[]") {
             Cow::Owned(path.replace("[]", "[0]"))
@@ -1435,7 +1598,7 @@ impl Index<'_> {
         let steps = super::chains::indexed_steps(&text)?;
         let (head, rest) = steps.split_first()?;
         let place = (file, imports, reference);
-        let mut value = if head.name == "this" {
+        let mut value = if head.name == "this" || head.name == "self" && self.is_swift(file) {
             self.flow_own(file, reference.scope)?
         } else if head.call {
             // `parse(input)` calls what a name of C# holds.
@@ -1510,6 +1673,11 @@ impl Index<'_> {
                     [_, item] if head.ends_with("Dictionary") || head.ends_with("Map") => {
                         known(item)?
                     }
+                    [one, ..] if self.is_swift(file) && class_of(&value).is_none() => known(one)?,
+                    // `store[1]` of a type with a `subscript`
+                    _ if self.is_swift(file) && class_of(&value).is_some() => {
+                        self.flow_call(place, &value, "subscript", "")?
+                    }
                     _ => element(&value)?,
                 }
             } else if step.call {
@@ -1521,6 +1689,10 @@ impl Index<'_> {
             } else {
                 // A getter of Dart is read like a field.
                 self.flow_field(&value, step.name).or_else(|| {
+                    // `cats.first` and `result.count` of Swift are written without brackets.
+                    if self.is_swift(file) {
+                        return self.flow_call(place, &value, step.name, "");
+                    }
                     let dart = self.file_type(file) == Some(FileType::Dart);
                     dart.then(|| self.flow_call(place, &value, step.name, ""))?
                 })?
@@ -1585,7 +1757,10 @@ impl Index<'_> {
         match imports.names.get(name) {
             Some(Target::Symbols(methods)) => self.flow_shared(place, methods, None, forms),
             // A function of the library or of an imported one.
-            _ if self.file_type(file) == Some(FileType::Dart) || self.is_kotlin(file) => {
+            _ if self.file_type(file) == Some(FileType::Dart)
+                || self.is_kotlin(file)
+                || self.is_swift(file) =>
+            {
                 let (line, byte) = (reference.line, reference.byte);
                 let call = super::receiver_call(name, reference.scope, line, byte);
                 let Outcome::Targets(targets, _) = self.resolve_ref(file, imports, &call) else {
@@ -1747,6 +1922,27 @@ impl Index<'_> {
                 return found;
             }
         }
+        if self.is_swift(file) {
+            // `decoder.decode(Row.self, from: data)`
+            if name == "decode"
+                && let Some(form) = forms.split(',').next()
+                && let Some(class) = form
+                    .strip_prefix("_:@")
+                    .and_then(|form| form.strip_suffix(".self"))
+            {
+                return self.flow_type((file, reference.scope), class, &Vec::new(), 0);
+            }
+            let given = swift_flow::follows_closure(name)
+                .then(|| self.lambda_given(file, imports, reference, name))
+                .flatten();
+            let found = self
+                .flow_above(value)
+                .iter()
+                .find_map(|above| swift_flow::member(above, name, given.as_deref()));
+            if found.is_some() {
+                return found;
+            }
+        }
         // `row.id()` of `record Row(int id)`
         if let Some(class) = class_of(value) {
             let record = &self.symbols[class as usize];
@@ -1797,6 +1993,21 @@ impl Index<'_> {
     /// The value of a local name.
     fn flow_binding(&self, place: (u32, &Imports, &Ref), binding: &Binding) -> Option<String> {
         let (file, imports, reference) = place;
+        // What the reader of a type by its name in the file cannot know: `@typeof:rows.#item`.
+        let followed = self
+            .is_swift(file)
+            .then(|| self.written_local(file, binding))
+            .flatten()
+            .and_then(|kept| kept.strip_prefix('@').map(str::to_owned));
+        let binding = &match followed {
+            Some(path) => Binding {
+                type_name: path.into(),
+                name: Name::default(),
+                declared: false,
+                ..binding.clone()
+            },
+            None => binding.clone(),
+        };
         let written = binding.type_name.as_str();
         if let Some(chain) = written.strip_prefix(facts::CHAIN_QUALIFIER_PREFIX) {
             // `s,Get(),Add,#arg0x1`: the second parameter of the lambda that `Add` takes first.
@@ -1877,6 +2088,13 @@ impl Index<'_> {
             return self.flow_steps(file, imports, reference, path, Place::Value);
         };
         let value = self.flow_item(place, whole)?;
+        // `case .dog(let dog, _)` of a pet
+        if let Some((name, part)) = step
+            .strip_prefix(facts::STEP_CASE)
+            .and_then(|case| case.split_once(':'))
+        {
+            return self.swift_payload(&value, name, part.parse().ok()?);
+        }
         if step == facts::STEP_AWAIT {
             return waited(value);
         }
@@ -1886,11 +2104,35 @@ impl Index<'_> {
         }
         match step.strip_prefix(facts::STEP_PART) {
             Some(part) => self.flow_part(&value, part.parse().ok()?),
+            None if self.is_swift(file) => self
+                .flow_above(&value)
+                .iter()
+                .find_map(|above| swift_flow::element(above)),
             None => self
                 .flow_above(&value)
                 .iter()
                 .find_map(|above| element(above)),
         }
+    }
+
+    /// What a case of an enum of Swift holds: `Dog` of `case dog(Dog, name: String)`.
+    fn swift_payload(&self, value: &str, name: &str, part: usize) -> Option<String> {
+        let (head, arguments) = parts(value);
+        match (head, arguments.as_slice(), name) {
+            ("Result", [one, ..], "success") => return known(one),
+            ("Result", [_, failure], "failure") => return known(failure),
+            (_, _, "some") => return known(value),
+            _ => {}
+        }
+        let class = class_of(value)?;
+        let case = *self.members_direct(class, name).first()?;
+        let record = &self.symbols[case as usize];
+        let written = swift_flow::payload(self.header(case), &record.name, part)?;
+        let home = (
+            record.file,
+            Some(class - self.base[self.symbols[class as usize].file as usize]),
+        );
+        self.flow_type(home, &written, &self.flow_bound(class, value), 0)
     }
 
     /// What `val (first, second) = value` takes out.
@@ -1936,6 +2178,12 @@ impl Index<'_> {
                     .iter()
                     .find_map(|above| kotlin_flow::lambda(above, name.as_str(), place));
             }
+            if self.is_swift(file) {
+                return self
+                    .flow_above(&receiver)
+                    .iter()
+                    .find_map(|above| swift_flow::closure(above, name.as_str(), place));
+            }
             return self
                 .flow_above(&receiver)
                 .iter()
@@ -1944,9 +2192,17 @@ impl Index<'_> {
         let record = &self.symbols[target as usize];
         let callables = if record.kind.is_type() {
             // `new Row(cell => cell.go())` runs a constructor.
-            let mut made = self.members_direct(target, &record.name);
+            let constructor = if self.is_swift(record.file) {
+                "init"
+            } else {
+                record.name.as_str()
+            };
+            let mut made = self.members_direct(target, constructor);
             // Dart has one constructor of a name, whose parameters can be named.
-            if self.file_type(record.file) != Some(FileType::Dart) {
+            if !matches!(
+                self.file_type(record.file),
+                Some(FileType::Dart | FileType::Swift)
+            ) {
                 made.retain(|&mut made| self.takes_count(made, call.reference.arity));
             }
             made
@@ -1958,7 +2214,21 @@ impl Index<'_> {
         let mut found = callables.iter().filter_map(|&callable| {
             let record = &self.symbols[callable as usize];
             let header = self.header(callable);
-            let written = if self.file_type(record.file) == Some(FileType::Dart) {
+            let swift = self
+                .is_swift(record.file)
+                .then(|| super::swift_overloads::parameters(header, &record.name, false))
+                .flatten();
+            let written = if let Some(list) = &swift {
+                let function = |at: &usize| list[*at].written.contains("->");
+                let taken = match argument {
+                    "last" | "*" => (0..list.len()).rev().find(function),
+                    _ => match argument.parse::<usize>() {
+                        Ok(at) => Some(at).filter(|at| *at < list.len()),
+                        Err(_) => (0..list.len()).find(|&at| list[at].label == argument),
+                    },
+                };
+                list[taken?].written
+            } else if self.file_type(record.file) == Some(FileType::Dart) {
                 let list = dart_flow::parameters(header, &record.name)?;
                 let taken = match argument.strip_prefix('@') {
                     Some(name) => list.into_iter().find(|it| it.named && it.name == name),

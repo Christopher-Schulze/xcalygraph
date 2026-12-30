@@ -1000,7 +1000,7 @@ fn protocols(text: &str) -> &'static [&'static str] {
 }
 
 /// `[Row]?` of `func load(_ from: Int) throws -> [Row]? where T: Row`.
-fn result_text<'t>(signature: &'t str, name: &str) -> Option<&'t str> {
+pub(super) fn result_text<'t>(signature: &'t str, name: &str) -> Option<&'t str> {
     let open = opening(signature, name)?;
     let close = super::chains::closing(signature.as_bytes(), open, b'(', b')')?;
     let (_, written) = signature[close + 1..].split_once("->")?;

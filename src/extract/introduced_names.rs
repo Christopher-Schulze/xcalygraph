@@ -12,6 +12,9 @@ use crate::domain::facts::{self, Binding, Facts};
 use crate::domain::filetype::FileType;
 use crate::domain::hash::FastSet;
 
+#[cfg(feature = "lang-swift")]
+mod swift_patterns;
+
 /// Words that a name can follow without being declared by them.
 const NO_TYPE: [&str; 36] = [
     "and",
@@ -362,6 +365,12 @@ impl<'t> Names<'t> {
     /// `typeof:builder(name).tag(1)` for `val row = builder(name).tag(1)`.
     fn value(&self, at: usize) -> Option<String> {
         const LONGEST: usize = 160;
+        #[cfg(feature = "lang-swift")]
+        if self.language == FileType::Swift
+            && let Some(value) = self.pattern_value(at)
+        {
+            return Some(value);
+        }
         if self.language == FileType::CSharp
             && let Some(value) = self.item(at)
         {
@@ -1036,12 +1045,12 @@ mod tests {
             (
                 Swift,
                 "{ switch o { case let .two(_, row): row.go()\n default: row.go() } }",
-                &["|_, row): row.go()"],
+                &["typeof:o.#case:two:1|_, row): row.go()"],
             ),
             (
                 Swift,
                 "{ for (_, row) in rows { row.go() }\n row.go() }",
-                &["|{ row.go()"],
+                &["typeof:rows.#item.#part1|{ row.go()"],
             ),
             (Swift, "{ rows.map { row in row.go() } }", &["|row.go()"]),
         ] {
@@ -1104,6 +1113,9 @@ mod tests {
             "(((",
             "val (row, ",
             "row.a = row; ",
+            "case .a(let row), ",
+            "let (row, b) = (A(), ",
+            "for (row, b) in a.",
         ] {
             let text = part.repeat(2_000);
             for language in [

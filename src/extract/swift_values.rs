@@ -13,6 +13,8 @@ use crate::domain::facts::{
 };
 use crate::domain::hash::{FastMap, FastSet};
 
+mod flow;
+
 /// Methods of a collection that give their closure one element.
 const EACH: &[&str] = &[
     "map",
@@ -42,6 +44,8 @@ struct Words<'t> {
     inner: TokenText<'t>,
     /// The bracket that belongs to each one, by token; `u32::MAX` for none and for other tokens.
     partners: Vec<u32>,
+    /// What [`Words::opens_body`] found.
+    bodies: std::cell::RefCell<FastMap<usize, bool>>,
 }
 
 impl<'t> std::ops::Deref for Words<'t> {
@@ -204,6 +208,10 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     // Names whose type is read here in full and by the readers in part.
     let mut whole: FastSet<(crate::domain::name::Name, u32, Option<u32>)> = FastSet::default();
     let mut open: Vec<Open> = Vec::new();
+    let mut lines = flow::Lines::default();
+    let seconds: Vec<usize> = (0..words.tokens.len())
+        .filter(|&at| words.at(at) == "$1")
+        .collect();
     let mut subject = None;
     let mut extends = None;
     let mut constraints = None;
@@ -233,8 +241,26 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
                         .map(|written| format!("type:{written}")),
                 };
                 function = function.filter(|&around| around != open.len());
+                let mut chained = Vec::new();
+                if !words.opens_body(at) {
+                    chained = words.closure_parameters(at, &scopes, &open);
+                    if let Some(first) = chained.first().filter(|first| *first.name == *"$0") {
+                        chained.extend(words.more_names(at, &first.clone(), &seconds));
+                    }
+                }
                 if let Some((from, element)) = words.closure_element(at, &elements) {
                     let body = words.closure(at);
+                    // The element of any list of that name; the value flow follows this one.
+                    let name = from.map_or("$0", |name| words.at(name));
+                    chained.retain(|chained| {
+                        let same = *chained.name == *name;
+                        if same {
+                            let value = format!("@{}", chained.type_name);
+                            lines.local(chained.value_byte, name, &value);
+                        }
+                        !same
+                    });
+                    bindings.append(&mut chained);
                     match from {
                         Some(name) => {
                             bindings.push(words.binding(&scopes, name, element, false, Some(body)));
@@ -244,8 +270,8 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
                             ..words.binding(&scopes, at, element, false, Some(body))
                         }),
                     }
-                } else if !words.opens_body(at) {
-                    bindings.extend(words.closure_parameters(at, &scopes, &open));
+                } else {
+                    bindings.append(&mut chained);
                 }
                 let constraints = constraints.take().filter(|_| extends.is_some());
                 if let Some(start) = constraints {
@@ -331,8 +357,10 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
                 if words.is_word(name)
                     && words.at(name + 1) == "in"
                     && let Some((path, end)) = words.path(name + 2)
-                    && words.at(end) == "{"
+                    && let Some(end) = words.loop_body(end)
                 {
+                    let item = format!("@{}{path}.{}", facts::TYPEOF_PREFIX, facts::STEP_ITEM);
+                    lines.local(words.tokens[name].start, words.at(name), &item);
                     let last = path.rsplit('.').next().unwrap_or(&path);
                     if let Some(element) = element_of(&path, &elements) {
                         bindings.push(words.binding(&scopes, name, element, false, None));
@@ -465,6 +493,10 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     members.retain(|member| !known.contains(&member.byte));
     facts.refs.extend(members);
     words.arguments(facts);
+    words.follow(&scopes, facts, &mut lines);
+    facts.bindings.append(&mut lines.bindings);
+    facts.bindings.sort_by_key(|binding| binding.line);
+    lines.store(facts);
 }
 
 impl<'t> Words<'t> {
@@ -483,7 +515,11 @@ impl<'t> Words<'t> {
                 _ => {}
             }
         }
-        Words { inner, partners }
+        Words {
+            inner,
+            partners,
+            bodies: std::cell::RefCell::default(),
+        }
     }
 
     fn partner(&self, bracket: usize) -> Option<usize> {
@@ -1800,11 +1836,33 @@ impl<'t> Words<'t> {
     /// Whether the `{` at `brace` begins the body of a statement or declaration: a word of one
     /// stands in front of it on its line.
     fn opens_body(&self, brace: usize) -> bool {
+        if let Some(&known) = self.bodies.borrow().get(&brace) {
+            return known;
+        }
+        let found = self.find_body(brace);
+        self.bodies.borrow_mut().insert(brace, found);
+        found
+    }
+
+    fn find_body(&self, brace: usize) -> bool {
+        /// Tokens and brackets of one line that are looked through.
+        const LONGEST: usize = 1024;
         let line = self.tokens[brace].line;
         let (mut depth, mut assigned) = (0_i32, false);
         let mut index = brace;
-        while index > 0 {
+        for _ in 0..LONGEST {
+            if index == 0 {
+                break;
+            }
             index -= 1;
+            // A closed bracket is passed at once.
+            if let Some(open) = self.before(index).filter(|&open| open < index) {
+                index = open;
+                if self.tokens[index].line < line {
+                    return false;
+                }
+                continue;
+            }
             match self.at(index) {
                 ")" | "]" | "}" => depth += 1,
                 "(" | "[" | "{" => {
@@ -1868,6 +1926,7 @@ impl<'t> Words<'t> {
             _ if self.is_word(before)
                 && before > 0
                 && (self.at(before - 1) == "."
+                    || self.is_called(before)
                     || !implicit
                         && self
                             .at(before)
@@ -1906,6 +1965,46 @@ impl<'t> Words<'t> {
             .collect()
     }
 
+    /// The `{` of a loop whose list ends at a token: `for row in rows where row.old {`.
+    fn loop_body(&self, end: usize) -> Option<usize> {
+        const LONGEST: usize = 64;
+        match self.at(end) {
+            "{" => Some(end),
+            "where" => (end..end + LONGEST).find(|&at| self.at(at) == "{"),
+            _ => None,
+        }
+    }
+
+    /// Whether a word in front of a closure is a function of its own: `each { row in`.
+    fn is_called(&self, name: usize) -> bool {
+        !matches!(
+            self.at(name),
+            "async"
+                | "await"
+                | "case"
+                | "catch"
+                | "default"
+                | "defer"
+                | "didSet"
+                | "do"
+                | "else"
+                | "get"
+                | "in"
+                | "is"
+                | "as"
+                | "nil"
+                | "repeat"
+                | "return"
+                | "self"
+                | "set"
+                | "super"
+                | "throws"
+                | "try"
+                | "where"
+                | "willSet"
+        ) && self.at(name).starts_with(char::is_lowercase)
+    }
+
     /// The names behind the `{` of a closure and the index behind them, where `in` follows if they
     /// are its parameters. `{ [weak self] row in` stays unread.
     fn closure_names(&self, brace: usize) -> (Vec<usize>, usize) {
@@ -1934,7 +2033,10 @@ impl<'t> Words<'t> {
     }
 
     /// `row.show` in front of the `(` at `open`; `.init` and the like have no callee.
+    /// Of a long chain the last names stand behind `?`: the call in front of each one is kept
+    /// on its own.
     fn callee(&self, open: usize) -> Option<String> {
+        const LONGEST: usize = 24;
         let mut parts: Vec<String> = Vec::new();
         let mut end = open;
         loop {
@@ -1947,6 +2049,11 @@ impl<'t> Words<'t> {
             if end != open && self.at(name) == "]" {
                 name = self.before(name)?.checked_sub(1)?;
                 index = "[]";
+            }
+            // `rows.map { $0.page }.filter {`
+            if end != open && self.at(name) == "}" {
+                name = self.before(name)?.checked_sub(1)?;
+                call = true;
             }
             if end != open && self.at(name) == ")" {
                 name = self.before(name)?.checked_sub(1)?;
@@ -1968,6 +2075,11 @@ impl<'t> Words<'t> {
                 self.at(name),
                 if call { "()" } else { "" }
             ));
+            if parts.len() == LONGEST {
+                parts.truncate(1);
+                parts.push("?".to_owned());
+                break;
+            }
             match name.checked_sub(1) {
                 Some(before) if self.at(before) == "func" => return None,
                 Some(before) if self.at(before) == "." => end = before,
@@ -2150,6 +2262,24 @@ mod tests {
                 "{piece}"
             );
         }
+        let started = std::time::Instant::now();
+        for piece in [
+            "a.map { b in ",
+            "a.map { $0.b }.",
+            "a.b { $0 + $1 }",
+            "a.map(\\.b).",
+            "let a = [B(), ",
+            "let a = (B(), ",
+            "a: [",
+            "a: (B) -> ",
+            "for a in b { ",
+            "for (a, b) in c { ",
+            "a { b in ",
+            "case .a(let b): ",
+        ] {
+            read(&piece.repeat(20_000));
+        }
+        assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
         let code = "func f(a: Name = .b) -> [Row] { switch try? a?.b(<c>) { case .d(let e), .f: rows.map({ (x) in .init(y: .z) }) } guard let g = h.i as? J<K> else { } }";
         for end in 0..code.len() {
             read(&code[..end]);

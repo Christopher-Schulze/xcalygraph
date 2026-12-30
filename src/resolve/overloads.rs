@@ -978,6 +978,10 @@ impl Index<'_> {
             (smallvec::smallvec![before], Confidence::Exact)
         } else {
             let result = *self.returns.get(&before)?;
+            // The receiver tells what `Self` of Swift is.
+            if result == "Self" && self.file_type(method.file) == Some(FileType::Swift) {
+                return None;
+            }
             if type_variables(&method.signature).contains(&result)
                 || colon_variables(&method.signature).contains(&result)
                 || is_variable(result)
@@ -1232,7 +1236,8 @@ impl Index<'_> {
             feature = "lang-java",
             feature = "lang-csharp",
             feature = "lang-dart",
-            feature = "lang-kotlin"
+            feature = "lang-kotlin",
+            feature = "lang-swift"
         ))]
         if value == Argument::Unknown
             && self.has_flow(file)
@@ -1244,7 +1249,8 @@ impl Index<'_> {
             feature = "lang-java",
             feature = "lang-csharp",
             feature = "lang-dart",
-            feature = "lang-kotlin"
+            feature = "lang-kotlin",
+            feature = "lang-swift"
         ))]
         if value == Argument::Unknown
             && csharp

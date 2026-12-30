@@ -123,7 +123,7 @@ swift.Parser.seen -uses-> swift.Row @9
 swift.bound -calls?-> swift.Parser.parse @22
 swift.bound -uses-> swift.Parser @21
 swift.empty -calls-> swift.Parser.all @26
-swift.empty -calls?-> swift.Row.good @26
+swift.empty -calls-> swift.Row.good @26
 swift.empty -uses-> swift.Parser @26
 swift.favored -calls?-> swift.Parser.seen @28
 swift.favored -calls?-> swift.Row.good @28

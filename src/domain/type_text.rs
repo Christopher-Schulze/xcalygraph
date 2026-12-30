@@ -22,7 +22,8 @@ pub fn parts(written: &str) -> (&str, Vec<&str>) {
     feature = "lang-java",
     feature = "lang-csharp",
     feature = "lang-dart",
-    feature = "lang-kotlin"
+    feature = "lang-kotlin",
+    feature = "lang-swift"
 ))]
 pub fn head(written: &str) -> &str {
     let written = written.trim();
@@ -78,7 +79,8 @@ fn closing(text: &str, open: usize) -> Option<usize> {
     feature = "lang-java",
     feature = "lang-csharp",
     feature = "lang-dart",
-    feature = "lang-kotlin"
+    feature = "lang-kotlin",
+    feature = "lang-swift"
 ))]
 pub fn last(text: &str) -> Option<&str> {
     let text = text.trim_end();

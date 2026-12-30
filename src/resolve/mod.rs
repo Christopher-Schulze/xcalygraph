@@ -16,7 +16,8 @@ mod cpp_values;
     feature = "lang-java",
     feature = "lang-csharp",
     feature = "lang-dart",
-    feature = "lang-kotlin"
+    feature = "lang-kotlin",
+    feature = "lang-swift"
 ))]
 mod dart_flow;
 mod dbt;
@@ -28,7 +29,8 @@ mod ejs;
     feature = "lang-java",
     feature = "lang-csharp",
     feature = "lang-dart",
-    feature = "lang-kotlin"
+    feature = "lang-kotlin",
+    feature = "lang-swift"
 ))]
 mod flow;
 #[cfg(feature = "lang-fortran")]
@@ -58,7 +60,8 @@ mod known;
     feature = "lang-java",
     feature = "lang-csharp",
     feature = "lang-dart",
-    feature = "lang-kotlin"
+    feature = "lang-kotlin",
+    feature = "lang-swift"
 ))]
 mod kotlin_flow;
 mod lisp;
@@ -94,6 +97,14 @@ mod salesforce;
 #[cfg(feature = "lang-solidity")]
 mod solidity;
 mod surface;
+#[cfg(any(
+    feature = "lang-java",
+    feature = "lang-csharp",
+    feature = "lang-dart",
+    feature = "lang-kotlin",
+    feature = "lang-swift"
+))]
+mod swift_flow;
 mod swift_overloads;
 mod swift_types;
 mod swift_values;
@@ -136,7 +147,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 330;
+pub const RESOLVE_VERSION: u32 = 331;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -279,7 +290,8 @@ struct Index<'a> {
         feature = "lang-java",
         feature = "lang-csharp",
         feature = "lang-dart",
-        feature = "lang-kotlin"
+        feature = "lang-kotlin",
+        feature = "lang-swift"
     ))]
     written_fields: std::sync::OnceLock<HashMap<(u32, &'a str), &'a str>>,
     by_cics: std::sync::OnceLock<HashMap<String, Ids>>,
@@ -1063,7 +1075,8 @@ impl<'a> Index<'a> {
                 feature = "lang-java",
                 feature = "lang-csharp",
                 feature = "lang-dart",
-                feature = "lang-kotlin"
+                feature = "lang-kotlin",
+                feature = "lang-swift"
             ))]
             written_fields: std::sync::OnceLock::new(),
             by_cics: std::sync::OnceLock::new(),
@@ -3646,14 +3659,16 @@ impl<'a> Index<'a> {
             feature = "lang-java",
             feature = "lang-csharp",
             feature = "lang-dart",
-            feature = "lang-kotlin"
+            feature = "lang-kotlin",
+            feature = "lang-swift"
         ))]
         flow::start();
         #[cfg(any(
             feature = "lang-java",
             feature = "lang-csharp",
             feature = "lang-dart",
-            feature = "lang-kotlin"
+            feature = "lang-kotlin",
+            feature = "lang-swift"
         ))]
         let has_flow = self.has_flow(file);
         if file_type == Some(FileType::Rust) {
@@ -3688,9 +3703,10 @@ impl<'a> Index<'a> {
             feature = "lang-java",
             feature = "lang-csharp",
             feature = "lang-dart",
-            feature = "lang-kotlin"
+            feature = "lang-kotlin",
+            feature = "lang-swift"
         ))]
-        if has_flow {
+        if has_flow && file_type != Some(FileType::Swift) {
             flow::order_calls(&mut references);
         }
         let linked_chains = (file_type == Some(FileType::Rust))
@@ -3732,6 +3748,11 @@ impl<'a> Index<'a> {
         if self.is_ecmascript(file) {
             order.extend(0..references.len());
             order.sort_by_key(|&index| (references[index].line, references[index].byte));
+        }
+        // The labels of a call of Swift stand by the number of its reference.
+        #[cfg(feature = "lang-swift")]
+        if file_type == Some(FileType::Swift) {
+            order = flow::call_order(&references);
         }
         for place in 0..references.len() {
             let reference_index = order.get(place).copied().unwrap_or(place);
@@ -4444,7 +4465,8 @@ impl<'a> Index<'a> {
                 feature = "lang-java",
                 feature = "lang-csharp",
                 feature = "lang-dart",
-                feature = "lang-kotlin"
+                feature = "lang-kotlin",
+                feature = "lang-swift"
             ))]
             if has_flow
                 && reference.kind == RefKind::Call
@@ -4541,7 +4563,8 @@ impl<'a> Index<'a> {
                 feature = "lang-java",
                 feature = "lang-csharp",
                 feature = "lang-dart",
-                feature = "lang-kotlin"
+                feature = "lang-kotlin",
+                feature = "lang-swift"
             ))]
             if has_flow && reference.kind == RefKind::Call && reference.byte != facts::NO_BYTE {
                 let before = call_chains.get(&reference.byte).copied();
@@ -10168,6 +10191,8 @@ impl<'a> Index<'a> {
         );
         // A Go local is visible behind its declaration: `x := x.Next()` reads the outer `x`.
         let go = self.file_type(file) == Some(FileType::Go);
+        // So is one of Swift: `let row = row.next`.
+        let swift = self.file_type(file) == Some(FileType::Swift);
         // Ruby `a = Row.new; a.sell; a = Other.new`: on one line the place decides.
         let ruby = self.file_type(file) == Some(FileType::Ruby);
         let active = |binding: &Binding| {
@@ -10180,6 +10205,11 @@ impl<'a> Index<'a> {
                     || binding.value_byte == facts::NO_BYTE
                     || binding.value_byte <= byte)
                 && (!go || byte == facts::NO_BYTE || binding.value_byte < byte)
+                && (!swift
+                    || byte == facts::NO_BYTE
+                    || binding.value_byte == facts::NO_BYTE
+                    || binding.value_byte < byte
+                    || binding.value_byte == byte && binding.declared)
                 && (!ordered_writes
                     || byte == facts::NO_BYTE
                     || binding.value_byte == facts::NO_BYTE
