@@ -1540,15 +1540,18 @@ impl<'t> Words<'t> {
         if end == open + 2 {
             return 0;
         }
-        let mut depth = 0_i32;
         let mut count = 1_u8;
-        for index in open + 1..end - 1 {
+        let mut index = open + 1;
+        while index < end - 1 {
             match self.at(index) {
-                "(" | "[" | "{" => depth += 1,
-                ")" | "]" | "}" => depth -= 1,
-                "," if depth == 0 => count = count.saturating_add(1),
+                "(" | "[" | "{" => {
+                    index = self.behind(index).unwrap_or(index + 1);
+                    continue;
+                }
+                "," => count = count.saturating_add(1),
                 _ => {}
             }
+            index += 1;
         }
         count
     }

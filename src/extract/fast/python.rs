@@ -5529,6 +5529,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_or_pattern(&mut self) -> Option<PatternNames> {
+        self.deeper(Self::parse_choices)
+    }
+
+    fn parse_choices(&mut self) -> Option<PatternNames> {
         let (mut names, mut attributes) = self.parse_pattern_atom()?;
         while self
             .peek()

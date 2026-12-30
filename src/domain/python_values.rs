@@ -4,9 +4,12 @@
 //! `open().disk` keeps the source form without arguments. `<list[Disk]>` is an instance of an
 //! annotated type, `[e]`, `{e}`, `{k:v}` and `(a,b)` are displays, `a|b` are alternatives, `?` is
 //! unknown, `@self` and `@cls` are the receiver, `%disk` is what the pytest fixture `disk` gives,
-//! `~e` is a generator of `e`, `&e` a coroutine and
+//! `~e` is a generator of `e`, `&e` a coroutine, `^e` a function and
 //! `*e` a context manager that gives `e`. Behind a value `!i` is an item, `!a` the awaited value,
-//! `!e` and `!E` the target of `with` and `async with`, `!0` a part of an unpacked value.
+//! `!e` and `!E` the target of `with` and `async with`, `!0` a part of an unpacked value, `!m0` the
+//! first field for a pattern, `!__add__` what `e + other` gives. `!+<T>` is the value that a check
+//! found to be a `T`, `!-<T>` what is left when it is none, `!c0_1` what the second parameter of a
+//! function takes that is the first argument of `e`, `!kkey_0` the same for the argument `key`.
 
 use smallvec::SmallVec;
 

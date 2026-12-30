@@ -206,7 +206,7 @@ A name that a function introduces hides the field and the outer variable of that
 
 No source ends a run or takes it over: nesting beyond the limit of a reader goes to the grammar, which has a stack of its own, the C reader gives up a file that it would go back over more than 16 times, and the resolver follows each question once per outermost question, also where it met the depth limit.
 
-Python values type receivers that no declaration names, always inferred (`src/extract/python_types.rs` records them, `src/resolve/python_types.rs` follows them). Recorded per function are the values of names and of paths such as `self.disk` with the places that can observe them, `isinstance` checks, results, parameters, bases, fields and module variables. Followed are containers and their items, loops, comprehensions, unpacking, `with`, `await`, `super()`, properties, `__get__`, `__call__`, `cast`, type parameters, overloads, protocols and decorators of the root that return another function. A name with several values keeps every alternative; an unknown one never makes a fact.
+Python values type receivers that no declaration names, always inferred (`src/extract/python_types.rs` records them, `src/resolve/python_types.rs` follows them). Recorded per function are the values of names and of paths such as `self.disk` with the places that can observe them, checks (`isinstance`, `type(x) is Row`, the patterns of a `match`; `python_types/checks.rs`), what a list or dictionary that starts empty gets later (`python_types/fills.rs`), what the parameters of a lambda take (`python_types/lambdas.rs`), results, parameters, bases, fields and module variables. Followed are containers and their items, loops, comprehensions, unpacking, `with`, `await`, `super()`, properties, `__get__`, `__call__`, `cast`, type parameters, overloads, protocols and decorators of the root that return another function. A check keeps the narrower type (`isinstance(leaf, Row)` of a `Leaf` stays one), and behind a check that failed the other alternatives are left. The items of `NamedTuple` and `TypedDict`, `asyncio.gather`, tasks, the bound of a `TypeVar`, type parameters that the arguments of a constructor tell and `a + b` are followed too. A name with several values keeps every alternative; an unknown one never makes a fact.
 
 A parameter of a test or fixture takes what the pytest fixture of its name returns or yields: one of the class, then of the file, then of the nearest `conftest.py`. The test calls that fixture (inferred), also through `@pytest.mark.usefixtures("name")`; a parameter that `parametrize` fills does not. An absolute Python import that names no module of the root starts at the nearest directory above the file that is no package, or at its `src`; modules of the standard library stay external. Names under `if TYPE_CHECKING:` are types only. A parameter or local hides the function, class or variable of its name in the same file, unless the function declares it `global` or `nonlocal`.
 
@@ -1084,7 +1084,7 @@ The retained timing artifacts and exact source identities are required when comp
 
 ### Relation accuracy
 
-Measured 2026-12-30 with extraction 394 and resolution 332. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
+Measured 2026-12-30 with extraction 395 and resolution 333. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
 
 Recall counts distinct reference pairs found. Exact and inferred count right/wrong claims, including compiler-confirmed targets whose caller remains unproven in the compiler index comparison. Unjudged counts explicit unknown verdicts outside precision. Files counts extracted files of all roles across the project. Oracle scope differs by language. SQL lacks a pinned run. Bash, Groovy, Kotlin and Scala lack comparable totals.
 
@@ -1133,7 +1133,7 @@ Recall counts distinct reference pairs found. Exact and inferred count right/wro
 | php | slim | 535/537 | 1239/0 | 311/0 | 116 | 139 |
 | powershell | posh-git † | 273/275 | 432/3 | 44/0 | 78 | 47 |
 | powershell | psslack | 128/128 | 121/0 | 7/0 | 16 | 68 |
-| python | httpx | 929/930 | 2672/0 | 442/0 | 122 | 121 |
+| python | httpx | 929/930 | 2672/0 | 442/0 | 120 | 121 |
 | r | forcats † | 159/159 | 219/0 | 0/0 | 11 | 123 |
 | r | glue | 47/47 | 59/0 | 0/0 | 21 | 77 |
 | razor | eshoponweb | 551/556 | 697/0 | 68/0 | 0 | 426 |

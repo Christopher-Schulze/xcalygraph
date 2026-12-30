@@ -42,6 +42,10 @@ const TYPE_FORMS: [&str; 20] = [
     "Union",
 ];
 
+mod checks;
+mod fills;
+mod lambdas;
+
 const UNKNOWN: &str = "?";
 /// Nested expressions and blocks; Python itself accepts 100 levels of indentation.
 const MAX_NESTING: usize = 100;
@@ -129,9 +133,6 @@ struct Block {
     behind: Places,
 }
 
-/// Paths with the types that a condition gives them.
-type Checks = Vec<(String, String)>;
-
 struct Reader<'s, 'f> {
     text: &'s str,
     tokens: Vec<Token>,
@@ -163,6 +164,7 @@ struct Reader<'s, 'f> {
     globals: FastSet<&'s str>,
     /// Bytes of the blocks below `if TYPE_CHECKING:` with the tokens of their condition.
     checked: Vec<(Range<usize>, Range<u32>)>,
+    fills: fills::Fills,
 }
 
 /// Adds the values of a Python file to its facts.
@@ -301,7 +303,7 @@ fn replaced(value: &str, with: &mut dyn FnMut(&str) -> Option<String>) -> String
             at += 1;
         }
         let name = &value[start..at];
-        let free = start == 0 || !matches!(bytes[start - 1], b'.' | b'!' | b'@');
+        let free = start == 0 || !matches!(bytes[start - 1], b'.' | b'!' | b'@' | b'"');
         match free.then(|| with(name)).flatten() {
             Some(value) => out.push_str(&grouped(&value)),
             None => out.push_str(name),
@@ -415,6 +417,7 @@ impl<'s, 'f> Reader<'s, 'f> {
             own_check: symbols.iter().any(|symbol| *symbol.name == *"isinstance"),
             globals: FastSet::default(),
             checked: Vec::new(),
+            fills: fills::Fills::default(),
         })
     }
 
@@ -650,7 +653,8 @@ impl<'s, 'f> Reader<'s, 'f> {
         match self.word(range.start) {
             _ if range.is_empty() => return UNKNOWN.to_owned(),
             "yield" => return self.sent(range.start).unwrap_or_else(|| UNKNOWN.to_owned()),
-            "lambda" | "*" => return UNKNOWN.to_owned(),
+            "lambda" => return self.function_value(range),
+            "*" => return UNKNOWN.to_owned(),
             "not" => return "<bool>".to_owned(),
             _ => {}
         }
@@ -704,7 +708,7 @@ impl<'s, 'f> Reader<'s, 'f> {
             }
             return match self.tokens[range.start].kind {
                 Tok::Str => "<str>".to_owned(),
-                _ => UNKNOWN.to_owned(),
+                _ => self.computed(range),
             };
         }
         let mut from = range.start;
@@ -716,6 +720,86 @@ impl<'s, 'f> Reader<'s, 'f> {
             value = format!("{}!a", grouped(&value));
         }
         value
+    }
+
+    /// `^row.page` for `lambda: row.page`; what it takes is unknown here.
+    fn function_value(&self, range: Range<usize>) -> String {
+        let Some(colon) = self.outer(range.clone()).find(|&at| self.word(at) == ":") else {
+            return UNKNOWN.to_owned();
+        };
+        let takes: Vec<&str> = (range.start + 1..colon)
+            .filter(|&at| self.is_name(at))
+            .map(|at| self.word(at))
+            .collect();
+        let gives = replaced(&self.value(colon + 1..range.end), &mut |name| {
+            takes.contains(&name).then(|| UNKNOWN.to_owned())
+        });
+        if gives.contains(UNKNOWN) {
+            UNKNOWN.to_owned()
+        } else {
+            format!("(^{})", grouped(&gives))
+        }
+    }
+
+    /// `row + other`: what the method for the sign gives.
+    fn computed(&self, range: Range<usize>) -> String {
+        const SIGNS: [(&str, &str); 7] = [
+            ("|", "__or__"),
+            ("&", "__and__"),
+            ("+", "__add__"),
+            ("-", "__sub__"),
+            ("*", "__mul__"),
+            ("/", "__truediv__"),
+            ("@", "__matmul__"),
+        ];
+        for (sign, method) in SIGNS {
+            // The last one is what the others are read before.
+            let Some(at) = self
+                .outer(range.clone())
+                .filter(|&at| at > range.start && self.word(at) == sign)
+                .last()
+            else {
+                continue;
+            };
+            let left = self.value(range.start..at);
+            return if left == UNKNOWN {
+                left
+            } else {
+                format!("{}!{method}", grouped(&left))
+            };
+        }
+        UNKNOWN.to_owned()
+    }
+
+    /// The text of a string that is a name: `"row"` as it stands in an index.
+    fn key(&self, range: Range<usize>) -> Option<String> {
+        let word = self.word(range.start);
+        let inner = word.trim_matches(['"', '\'']);
+        (range.len() == 1
+            && self.tokens[range.start].kind == Tok::Str
+            && word.len() == inner.len() + 2
+            && !inner.is_empty()
+            && inner
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'))
+        .then(|| format!("\"{inner}\""))
+    }
+
+    /// `[loaded, more]` awaited at once by `asyncio.gather`.
+    fn gathered(&self, range: Range<usize>) -> String {
+        let parts = self.parts(range, ",");
+        if let [only] = parts.as_slice()
+            && self.word(only.start) == "*"
+        {
+            let all = self.value(only.start + 1..only.end);
+            return format!("(&[{}!i!a])", grouped(&all));
+        }
+        let values: Vec<String> = parts
+            .into_iter()
+            .take_while(|part| !self.outer(part.clone()).any(|at| self.assigns(at)))
+            .map(|part| format!("{}!a", grouped(&self.value(part))))
+            .collect();
+        format!("(&({},))", values.join(","))
     }
 
     /// A name, display or call with the steps behind it.
@@ -755,11 +839,27 @@ impl<'s, 'f> Reader<'s, 'f> {
                 "(" => {
                     let close = self.mates[at];
                     let callee = value.rsplit('.').next().unwrap_or_default();
+                    if value == "asyncio.gather" {
+                        value = self.gathered(at + 1..close);
+                        at = close + 1;
+                        continue;
+                    }
+                    if value == "getattr"
+                        && let [object, name] = self.parts(at + 1..close, ",").as_slice()
+                        && let Some(name) = self.key(name.clone())
+                    {
+                        // `getattr(row, "page")`
+                        let object = self.value(object.clone());
+                        value = format!("{}.{}", grouped(&object), name.trim_matches('"'));
+                        at = close + 1;
+                        continue;
+                    }
                     let arguments = match callee {
                         _ if TRANSPARENT.contains(&callee) => {
                             self.arguments(at + 1..close, callee == "cast")
                         }
-                        "TypeVar" | "ParamSpec" | "TypeVarTuple" | "super" => String::new(),
+                        "TypeVar" => self.type_bound(at + 1..close),
+                        "ParamSpec" | "TypeVarTuple" | "super" => String::new(),
                         _ => self.passed(at + 1..close),
                     };
                     value = format!("{}({arguments})", grouped(&value));
@@ -770,7 +870,11 @@ impl<'s, 'f> Reader<'s, 'f> {
                     let index = self.word(at + 1);
                     // `Repo[Disk]`, `Union[Disk, Lamp]`: a type with arguments.
                     let named = value.rsplit('.').next().unwrap_or_default();
-                    if named.starts_with(char::is_uppercase)
+                    let standard = matches!(
+                        value.as_str(),
+                        "list" | "dict" | "set" | "tuple" | "frozenset" | "deque" | "defaultdict"
+                    );
+                    if (standard || named.starts_with(char::is_uppercase))
                         && named.contains(char::is_lowercase)
                         && self.path(range.start..at).is_some()
                         && let Some(written) = self.annotated(range.start..close + 1)
@@ -783,6 +887,8 @@ impl<'s, 'f> Reader<'s, 'f> {
                         "[:]".to_owned()
                     } else if close == at + 2 && index.bytes().all(|byte| byte.is_ascii_digit()) {
                         format!("[{index}]")
+                    } else if let Some(key) = self.key(at + 1..close) {
+                        format!("[{key}]")
                     } else {
                         "[]".to_owned()
                     };
@@ -793,6 +899,42 @@ impl<'s, 'f> Reader<'s, 'f> {
             }
         }
         value
+    }
+
+    /// `<Row>` of `TypeVar("T", bound=Row)`.
+    fn type_bound(&self, range: Range<usize>) -> String {
+        let bound = self
+            .parts(range, ",")
+            .into_iter()
+            .find(|part| self.word(part.start) == "bound" && self.word(part.start + 1) == "=");
+        bound
+            .and_then(|part| {
+                let text = self.annotated(part.start + 2..part.end)?;
+                (!text.contains(UNKNOWN)).then(|| format!("<{text}>"))
+            })
+            .unwrap_or_default()
+    }
+
+    /// Notes the type parameters of `def first[T: Row](..)` and `class Repo[T]`.
+    fn type_parameters(&mut self, open: usize) {
+        for part in self.parts(open + 1..self.mates[open], ",") {
+            let name = self.word(part.start);
+            if !self.is_name(part.start) || self.symbols.iter().any(|symbol| *symbol.name == *name)
+            {
+                continue;
+            }
+            let end = self
+                .outer(part.clone())
+                .find(|&at| self.assigns(at))
+                .unwrap_or(part.end);
+            let bound = (self.word(part.start + 1) == ":")
+                .then(|| self.annotated(part.start + 2..end))
+                .flatten()
+                .filter(|bound| !bound.contains(UNKNOWN) && !bound.contains('('));
+            let bound = bound.map_or_else(String::new, |bound| format!("<{bound}>"));
+            let value = format!("TypeVar({bound})");
+            Statement::Variable(name, &value, false).write(&mut self.statements);
+        }
     }
 
     /// The first positional arguments that can decide what a function of the root gives back:
@@ -1014,7 +1156,8 @@ impl<'s, 'f> Reader<'s, 'f> {
         let mut found = Vec::new();
         for (index, part) in targets.into_iter().enumerate() {
             if self.word(part.start) == "*" {
-                found.extend(self.unpacked(part.start + 1..part.end, "[?]", None));
+                let rest = format!("[{}!i]", grouped(value));
+                found.extend(self.unpacked(part.start + 1..part.end, &rest, None));
                 continue;
             }
             let inner = sources.as_ref().map(|sources| sources[index].clone());
@@ -1083,6 +1226,7 @@ impl<'s, 'f> Reader<'s, 'f> {
         if !path.contains('.') {
             self.binding.push(name);
         }
+        self.begins(block, &path, &value);
         let pending = |value: String| Pending {
             scope: block.scope,
             at,
@@ -1219,9 +1363,14 @@ impl<'s, 'f> Reader<'s, 'f> {
             clauses.push((at, at + 1..next));
             at = next;
         }
+        let mut subject = None;
         if kind == "match" {
             let (header, body) = clauses[0].clone();
-            self.nested(self.lines[header].tokens.clone(), block);
+            let head = self.lines[header].tokens.clone();
+            self.nested(head.clone(), block);
+            if let Some(colon) = self.header_end(head.clone()) {
+                subject = Some(self.subject(head.start + 1..colon));
+            }
             clauses.clear();
             let mut line = body.start;
             while line < body.end {
@@ -1238,7 +1387,7 @@ impl<'s, 'f> Reader<'s, 'f> {
                 .get(at)
                 .map_or(self.tokens.len(), |line| line.tokens.start),
         );
-        let mut excluded: Vec<(String, String)> = Vec::new();
+        let mut left: Vec<checks::Left> = Vec::new();
         for (header, body) in clauses {
             let tokens = self.lines[header].tokens.clone();
             let Some(colon) = self.header_end(tokens.clone()) else {
@@ -1283,29 +1432,23 @@ impl<'s, 'f> Reader<'s, 'f> {
                     {
                         self.checked.push((head.clone(), inside..end));
                     }
-                    for (path, value) in std::mem::take(&mut excluded) {
-                        self.narrow(&inner, path.clone(), inside, value.clone());
-                        excluded.push((path, value));
-                    }
+                    self.remains(&inner, &left, inside);
                     self.nested(head.clone(), block);
+                    let at = self.start(head.start);
                     let (holds, fails) = self.tests(head);
-                    for (path, value) in holds {
-                        self.narrow(&inner, path, inside, value);
+                    for check in &holds {
+                        self.apply(&inner, check, &left, at, (inside, inner.end));
                     }
-                    if leaves && word != "while" {
+                    if word != "while" {
+                        Self::leave(&mut left, fails, at);
                         // Behind `if not isinstance(x, Disk): return` it is one.
-                        for (path, value) in &fails {
-                            let mut after = block.clone();
-                            after.behind.clear();
-                            self.narrow(&after, path.clone(), behind, value.clone());
+                        if leaves && word == "if" {
+                            self.remains(block, &left, behind);
                         }
                     }
-                    excluded.extend(fails);
                 }
                 "else" if kind == "if" => {
-                    for (path, value) in std::mem::take(&mut excluded) {
-                        self.narrow(&inner, path, inside, value);
-                    }
+                    self.remains(&inner, &left, inside);
                 }
                 "for" => {
                     let start = self.lines[header].tokens.start;
@@ -1366,7 +1509,11 @@ impl<'s, 'f> Reader<'s, 'f> {
                         }
                     }
                 }
-                "case" => self.case(head, &inner, inside),
+                "case" => {
+                    if let Some(subject) = &mut subject {
+                        self.case(head, subject, &inner, inside);
+                    }
+                }
                 _ => {}
             }
             if body.is_empty() {
@@ -1380,115 +1527,24 @@ impl<'s, 'f> Reader<'s, 'f> {
         at
     }
 
-    fn narrow(&mut self, block: &Block, path: String, from: u32, value: String) {
-        let mut places = Places::new();
-        places.push((from, block.end));
-        self.write_at(block, path, from, places, Origin::Narrowed, value);
-    }
-
-    /// `case Disk() as disk:` and `case Disk(twin=twin):`.
-    fn case(&mut self, head: Range<usize>, inner: &Block, inside: u32) {
-        // `case (Disk() as disk, rest)` binds `rest`.
-        for at in head.clone() {
-            let behind = self.word(at + 1);
-            if self.is_name(at)
-                && !matches!(self.word(at), "as" | "if" | "None" | "True" | "False")
-                && !matches!(behind, "." | "(" | "=")
-                && self.word(at - 1) != "."
-            {
-                self.binding.push(at);
-                let name = self.word(at).to_owned();
-                let value = UNKNOWN.to_owned();
-                self.write(inner, name, inside, inside, Origin::Assigned, value);
+    /// Where the part of a condition starts that ends at `at`.
+    fn part_start(&self, from: usize, at: usize) -> usize {
+        let mut start = at;
+        while start > from {
+            let before = start - 1;
+            if matches!(self.word(before), ")" | "]" | "}") {
+                start = self.mates[before].max(from);
+                continue;
             }
-        }
-        let target = self.find(head.clone(), "as");
-        let pattern = head.start..target.unwrap_or(head.end);
-        let Some(open) = self.find(pattern.clone(), "(") else {
-            return;
-        };
-        if let (Some(target), Some(class)) = (target, self.annotated(pattern.start..open))
-            && self.is_name(target + 1)
-        {
-            let name = self.word(target + 1).to_owned();
-            self.write(
-                inner,
-                name,
-                inside,
-                inside,
-                Origin::Assigned,
-                format!("<{class}>"),
-            );
-        }
-    }
-
-    /// `<Disk|Lamp>` for `Disk`, `(Disk, Lamp)` and `Disk | Lamp`.
-    fn classes(&self, range: Range<usize>) -> String {
-        let mut range = range;
-        if self.word(range.start) == "(" && self.mates[range.start] + 1 == range.end {
-            range = range.start + 1..range.end - 1;
-        }
-        let names: Option<Vec<String>> = self
-            .parts(range, ",")
-            .into_iter()
-            .map(|part| self.annotated(part))
-            .collect();
-        match names {
-            Some(names) if !names.is_empty() => format!("<{}>", names.join("|")),
-            _ => UNKNOWN.to_owned(),
-        }
-    }
-
-    /// The types that a condition proves for paths when it holds and when it fails.
-    fn tests(&self, condition: Range<usize>) -> (Checks, Checks) {
-        let test = |range: Range<usize>| {
-            let mut range = range;
-            let mut negated = false;
-            loop {
-                if self.word(range.start) == "not" {
-                    negated = !negated;
-                    range.start += 1;
-                } else if self.word(range.start) == "("
-                    && self.mates[range.start] + 1 == range.end
-                    && range.len() > 2
-                {
-                    range = range.start + 1..range.end - 1;
-                } else {
-                    break;
-                }
+            if matches!(
+                self.word(before),
+                "and" | "or" | "if" | "else" | "," | "=" | "return" | "assert"
+            ) {
+                break;
             }
-            let kind = self.word(range.start);
-            let open = range.start + 1;
-            if !matches!(kind, "isinstance" | "issubclass")
-                || self.own_check
-                || self.word(open) != "("
-                || self.mates[open] + 1 != range.end
-            {
-                return None;
-            }
-            let arguments = self.parts(open + 1..self.mates[open], ",");
-            let [subject, classes] = arguments.as_slice() else {
-                return None;
-            };
-            let path = self.path(subject.clone())?;
-            let mut value = self.classes(classes.clone());
-            if kind == "issubclass" {
-                value = format!("<type[{}]>", value.trim_matches(['<', '>']));
-            }
-            (value != UNKNOWN).then_some((negated, path, value))
-        };
-        let (mut holds, mut fails) = (Vec::new(), Vec::new());
-        for part in self.parts(condition.clone(), "and") {
-            if let Some((false, path, value)) = test(part) {
-                holds.push((path, value));
-            }
+            start = before;
         }
-        for part in self.parts(condition, "or") {
-            if let Some((true, path, value)) = test(part) {
-                fails.push((path, value));
-            }
-        }
-        (holds, fails)
+        start
     }
 
     /// Names bound inside an expression: loops of comprehensions, `:=`, parameters of lambdas and
@@ -1550,7 +1606,10 @@ impl<'s, 'f> Reader<'s, 'f> {
                         .outer(colon + 1..limit)
                         .find(|&at| self.word(at) == ",")
                         .unwrap_or(limit);
-                    for part in self.parts(at + 1..colon, ",") {
+                    let parameters = self.parts(at + 1..colon, ",");
+                    let mut takes = self.lambda_takes(at, &range, parameters.len());
+                    takes.resize(parameters.len(), UNKNOWN.to_owned());
+                    for (part, value) in parameters.into_iter().zip(takes) {
                         let name = part.start + usize::from(self.word(part.start) == "*");
                         if self.is_name(name) {
                             self.binding.push(name);
@@ -1558,31 +1617,28 @@ impl<'s, 'f> Reader<'s, 'f> {
                             places.push((self.start(colon), self.start(end)));
                             let path = self.word(name).to_owned();
                             let at = self.start(name);
-                            let value = UNKNOWN.to_owned();
+                            let single = name == part.start && name + 1 == part.end;
+                            let value = if single { value } else { UNKNOWN.to_owned() };
                             self.write_at(block, path, at, places, Origin::Own, value);
                         }
                     }
                 }
-                "and" | "if" => {
+                "and" | "or" | "if" => {
                     let (from, limit) = match self.inside[at] {
                         usize::MAX => (range.start, range.end),
                         open if open >= range.start => (open + 1, self.mates[open]),
                         _ => (range.start, range.end),
                     };
-                    let (proved, seen) = if self.word(at) == "and" {
-                        let start = self
-                            .outer(from..at)
-                            .filter(|&at| {
-                                matches!(
-                                    self.word(at),
-                                    "or" | "if" | "else" | "," | "=" | "return" | "assert"
-                                )
-                            })
-                            .last()
-                            .map_or(from, |at| at + 1);
+                    let word = self.word(at);
+                    let (proved, seen) = if word != "if" {
+                        // The parts in front of it hold behind their own `and`.
+                        let start = self.part_start(from, at);
                         let end = self
                             .outer(at + 1..limit)
-                            .find(|&at| matches!(self.word(at), "or" | "if" | "else" | ","))
+                            .find(|&at| {
+                                matches!(self.word(at), "if" | "else" | ",")
+                                    || word == "and" && self.word(at) == "or"
+                            })
                             .unwrap_or(limit);
                         (start..at, (self.start(at), self.start(end).min(line_end)))
                     } else {
@@ -1590,10 +1646,18 @@ impl<'s, 'f> Reader<'s, 'f> {
                         let end = self.find(at + 1..limit, "else").unwrap_or(limit);
                         (at + 1..end, (self.start(from), self.start(at)))
                     };
-                    for (path, value) in self.tests(proved).0 {
-                        let mut places = Places::new();
-                        places.push(seen);
-                        self.write_at(block, path, seen.0, places, Origin::Narrowed, value);
+                    let read = self.start(proved.start);
+                    let (holds, fails) = self.tests(proved.clone());
+                    let first = if word == "or" { &fails } else { &holds };
+                    for check in first {
+                        self.apply(block, check, &[], read, seen);
+                    }
+                    // `row.open() if isinstance(row, Row) else row.close()`
+                    if word == "if" && proved.end < limit && self.word(proved.end) == "else" {
+                        let seen = (self.start(proved.end), self.start(limit).min(line_end));
+                        for check in &fails {
+                            self.apply(block, check, &[], read, seen);
+                        }
                     }
                 }
                 _ => {}
@@ -1633,10 +1697,9 @@ impl<'s, 'f> Reader<'s, 'f> {
                 return;
             }
             "assert" => {
-                for (path, value) in self.tests(first + 1..range.end).0 {
-                    let mut seen = block.clone();
-                    seen.behind.clear();
-                    self.narrow(&seen, path, after, value);
+                let read = self.start(first + 1);
+                for check in &self.tests(first + 1..range.end).0 {
+                    self.apply(block, check, &[], read, (after, block.end));
                 }
                 return;
             }
@@ -1666,6 +1729,30 @@ impl<'s, 'f> Reader<'s, 'f> {
                 });
             }
         }
+        let equal = self.outer(range.clone()).find(|&at| self.assigns(at));
+        if self.word(first) == "type"
+            && self.is_name(first + 1)
+            && matches!(self.word(first + 2), "=" | "[")
+            && let Some(equal) = equal
+            && let Some(written) = self.annotated(equal + 1..range.end)
+        {
+            // `type Rows = list[Row]`
+            let name = self.word(first + 1);
+            let value = format!("<type[{written}]>");
+            Statement::Variable(name, &value, false).write(&mut self.statements);
+            return;
+        }
+        self.filled_by_call(range.clone(), block);
+        let added = self.outer(range.clone()).find(|&at| {
+            at > first
+                && matches!(self.word(at), "+" | "|")
+                && self.word(at + 1) == "="
+                && self.tokens[at].end == self.tokens[at + 1].start
+        });
+        if let Some(sign) = added {
+            self.filled_by_value(first..sign, sign + 2..range.end, block);
+            return;
+        }
         let equals: Vec<usize> = self
             .outer(range.clone())
             .take_while(|&at| self.word(at) != "lambda")
@@ -1688,6 +1775,7 @@ impl<'s, 'f> Reader<'s, 'f> {
                 let source = equal + 1..range.end;
                 let value = self.value(source.clone());
                 let place = (self.start(source.start), after);
+                self.begins(block, &path, &value);
                 if value != UNKNOWN && (block.scope.is_some() && block.class.is_none()) {
                     self.write(block, path, place.0, place.1, Origin::Assigned, value);
                 }
@@ -1702,6 +1790,9 @@ impl<'s, 'f> Reader<'s, 'f> {
         let at = self.start(source.start);
         let mut from = first;
         for equal in equals {
+            if self.word(equal - 1) == "]" && from < equal - 1 {
+                self.filled_by_value(from..equal, source.clone(), block);
+            }
             for (path, name, value) in self.unpacked(from..equal, &value, Some(source.clone())) {
                 self.assign(block, path, name, (at, after), (value, false));
             }
@@ -1749,6 +1840,7 @@ impl<'s, 'f> Reader<'s, 'f> {
                 .collect();
             let base = format!("<Generic[{}]>", names.join(","));
             Statement::Base(symbol, &base).write(&mut self.statements);
+            self.type_parameters(open);
             open = self.mates[open] + 1;
         }
         if self.word(open) == "(" {
@@ -1809,6 +1901,9 @@ impl<'s, 'f> Reader<'s, 'f> {
         let Some(colon) = self.header_end(close..header.end) else {
             return;
         };
+        if self.word(name + 1) == "[" {
+            self.type_parameters(name + 1);
+        }
         self.marked_fixtures(decorators, symbol);
         let start = decorators.first().map_or(header.start, |range| range.start);
         self.heads
@@ -2293,7 +2388,9 @@ impl<'s, 'f> Reader<'s, 'f> {
                 })
                 .collect(),
         );
+        let filled = self.fill(&locals);
         let mut statements = std::mem::take(&mut self.statements);
+        statements.push_str(&filled);
         for function in &self.functions {
             let Some((shape, returned)) = function.returned.split_first() else {
                 continue;
@@ -2504,6 +2601,17 @@ class Box(Base[Disk], kind=1):
             case Disk(size=n) | Lamp(): return f"{a!r:>{n}} {one}"
         return (yield), cast("Disk", {**a, 1: 2})
 name = lambda self, path, factory=None: Box(path, factory)
+
+def filled[T: Disk](rows: list[T], work: Callable[[T], None]) -> T:
+    by, more = {}, []
+    by.setdefault("a", []).append(rows[0]); by["b"] = rows; more += rows
+    more.sort(key=lambda row: row.spin()); each(more, lambda a, *b: a)
+    match rows:
+        case [Disk(twin=twin) as first, *rest] | {"disk": first} if twin: more.append(first)
+        case Disk() | Lamp(): return rows + more
+    if type(rows) is not Disk or not isinstance(rows, (Disk, Lamp)) and rows: return rows
+    a, b = await asyncio.gather(load(), *more)
+type Disks = list[Disk]
 "#;
 
     fn extract(source: &[u8]) -> crate::domain::facts::Facts {
@@ -2546,7 +2654,7 @@ name = lambda self, path, factory=None: Box(path, factory)
             changed.clear();
             changed.extend_from_slice(&source[..at]);
             for piece in [
-                "lambda ", ",", "=", ":", "(", "]", "*", " if ", " for ", "\n",
+                "lambda ", ",", "=", ":", "(", "]", "*", " if ", " for ", " and ", " as ", "\n",
             ] {
                 changed.truncate(at);
                 changed.extend_from_slice(piece.as_bytes());
@@ -2564,6 +2672,8 @@ name = lambda self, path, factory=None: Box(path, factory)
                 ("f(", ")"),
                 ("a if b else ", ""),
                 ("await ", ""),
+                ("lambda: ", ""),
+                ("a + ", ""),
             ];
             for (open, close) in brackets {
                 let text = format!("x = {}1{}\n", open.repeat(deep), close.repeat(deep));

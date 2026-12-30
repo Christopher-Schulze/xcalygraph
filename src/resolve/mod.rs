@@ -151,7 +151,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 332;
+pub const RESOLVE_VERSION: u32 = 333;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -4109,6 +4109,7 @@ impl<'a> Index<'a> {
                 && let Some(typed) = self.python_typed(file, reference)
                 && (matches!(typed, Outcome::Targets(..))
                     || !matches!(outcome, Outcome::Targets(..)))
+                && !confirms(&typed, &outcome)
             {
                 outcome = typed;
             }
@@ -11614,6 +11615,17 @@ fn typescript_hidden(facts: &Facts, local: u32, name: &str, imports: Option<&Imp
         (Some(module), Some(Target::External(package))) => js::package_name(module) != *package,
         (None, None) => block != "global",
         _ => true,
+    }
+}
+
+/// Whether a check leaves the one target that was proved without it.
+fn confirms(checked: &Outcome, proved: &Outcome) -> bool {
+    match (checked, proved) {
+        (Outcome::Targets(checked, _), Outcome::Targets(proved, Confidence::Exact)) => checked
+            .iter()
+            .map(|(id, _)| id)
+            .eq(proved.iter().map(|(id, _)| id)),
+        _ => false,
     }
 }
 

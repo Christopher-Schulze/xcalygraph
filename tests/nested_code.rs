@@ -53,6 +53,42 @@ fn nested_blocks_of_python_end_no_run() -> TestResult {
     Ok(())
 }
 
+/// Patterns were read without a limit in Python and Java, and in Swift each one looked through all
+/// that stands inside of it.
+#[test]
+fn nested_patterns_end_no_run() -> TestResult {
+    let nested = |open: &str, inner: &str, close: &str| {
+        format!("{}{inner}{}", open.repeat(20_000), close.repeat(20_000))
+    };
+    for (file, text) in [
+        (
+            "a.py",
+            format!(
+                "def f(x):\n    match x:\n        case {}: x.go()\n",
+                nested("[", "y", "]")
+            ),
+        ),
+        (
+            "A.java",
+            format!(
+                "class A {{ void f(Object x) {{ if (x instanceof {}) y.go(); }} }}\n",
+                nested("B(", "var y", ")")
+            ),
+        ),
+        (
+            "a.swift",
+            format!(
+                "func f(x: A) {{ switch x {{ case {}: y.go()\n default: break }} }}\n",
+                nested(".a(", "let y", ")")
+            ),
+        ),
+    ] {
+        let (_, took) = indexed("nested-patterns", file, &text)?;
+        assert!(took.as_secs() < 15, "{file}: {took:?}");
+    }
+    Ok(())
+}
+
 /// Nested calls that fit no reading at first were read again on every level: 40 lambdas in valid
 /// code took longer than any run lasts.
 #[test]

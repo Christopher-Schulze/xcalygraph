@@ -1683,6 +1683,10 @@ impl Skim<'_> {
 
     /// `Pair(int a, Line(var from, _))`
     fn record_pattern(&mut self) -> Bail<()> {
+        self.deeper(Self::record_parts)
+    }
+
+    fn record_parts(&mut self) -> Bail<()> {
         self.a_type(false)?;
         self.expect(b'(')?;
         while !self.eat(b')') {
