@@ -8,4 +8,5 @@ ref 6 Type Row qualifier=store scope=TEST
 ref 6 Call put qualifier=repository scope=TEST args=1
 ref 7 Call EXPECT_NE qualifier=- scope=TEST args=2
 ref 7 Call find qualifier=repository scope=TEST args=1
+ref 6 Call Row qualifier=store scope=TEST
 bind 5 "repository": store::MemoryRepository declared scope=TEST

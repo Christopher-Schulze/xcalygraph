@@ -24,6 +24,8 @@ struct Reader<'s> {
     locals: Vec<String>,
     /// Name tokens of calls behind a path of several names: `db::Env::Default()`.
     calls: Vec<(usize, usize)>,
+    /// First and last name of a class that braces construct.
+    braced: Vec<(usize, usize)>,
     /// Name tokens of the bases and members that a constructor initializes.
     initialized: Vec<usize>,
     /// The lines on which a type of a namespace is written: `net::Row`.
@@ -42,6 +44,7 @@ pub fn add(source: &[u8], facts: &mut Facts) {
         fields: Vec::new(),
         locals: Vec::new(),
         calls: Vec::new(),
+        braced: Vec::new(),
         initialized: Vec::new(),
         named: std::collections::BTreeMap::new(),
     };
@@ -53,6 +56,7 @@ pub fn add(source: &[u8], facts: &mut Facts) {
     }
     reader.read();
     reader.indexed();
+    reader.numbers();
     reader.arrows();
     reader.report_calls(facts);
     let arguments = reader.arguments(facts);
@@ -145,10 +149,77 @@ impl<'s> Reader<'s> {
                     self.path_call(at);
                     self.constructed(at);
                 }
+                "{" => self.braces(at),
                 "*" | "&" => self.pointer_member(at),
                 ":" => self.initializers(at),
                 "using" if self.is_word(at) => self.using(at),
                 _ => {}
+            }
+        }
+    }
+
+    /// Variables of a built-in type that a call takes: `int size = 3; put(size);`, `char text[9];`.
+    /// They tell overloads apart.
+    fn numbers(&mut self) {
+        const BUILT_IN: [&str; 24] = [
+            "bool",
+            "char",
+            "short",
+            "int",
+            "long",
+            "float",
+            "double",
+            "unsigned",
+            "signed",
+            "size_t",
+            "ssize_t",
+            "wchar_t",
+            "int8_t",
+            "int16_t",
+            "int32_t",
+            "int64_t",
+            "uint8_t",
+            "uint16_t",
+            "uint32_t",
+            "uint64_t",
+            "ptrdiff_t",
+            "intptr_t",
+            "uintptr_t",
+            "const",
+        ];
+        let mut names: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for at in 1..self.tokens.len() {
+            if self.is_word(at)
+                && matches!(self.text(at - 1), "(" | ",")
+                && matches!(self.text(at + 1), ")" | ",")
+            {
+                names.insert(self.text(at));
+            }
+        }
+        for at in 2..self.tokens.len() {
+            let declares = self.is_word(at)
+                && matches!(self.text(at + 1), "=" | ";" | "," | "[" | "{" | "(")
+                && names.contains(self.text(at));
+            if !declares {
+                continue;
+            }
+            let mut last = at - 1;
+            while last > 0 && matches!(self.text(last), "*" | "&") {
+                last -= 1;
+            }
+            let mut first = last;
+            while first > 0 && BUILT_IN.contains(&self.text(first - 1)) {
+                first -= 1;
+            }
+            let open = self.outer[at];
+            // The parameters of a function stand in its signature.
+            let block = open != UNPAIRED && self.text(open) == "{" && self.in_function(at);
+            let starts = first == 0 || matches!(self.text(first - 1), ";" | "{" | "}" | "static");
+            let known = BUILT_IN.contains(&self.text(last)) && self.text(last) != "const";
+            if block && starts && known {
+                let array = if self.text(at + 1) == "[" { "*" } else { "" };
+                let written = format!("{CPP_PLAIN}{}{array}", self.span(first, at - 1));
+                self.declare(at, &written);
             }
         }
     }
@@ -532,6 +603,159 @@ impl<'s> Reader<'s> {
         }
     }
 
+    /// `Row{1}`, `shop::Rows<int>{}` as a value and `Row row{1};` run a constructor.
+    fn braces(&mut self, open: usize) {
+        let Some(last) = open.checked_sub(1) else {
+            return;
+        };
+        let end = self.pairs[open] + 1;
+        // `Row row{1};`: the class stands before the name.
+        let declares = matches!(self.text(end), ";" | ",")
+            && self.is_word(last)
+            && last > 0
+            && (self.is_word(last - 1) || self.before_is(last, ">"))
+            && !matches!(
+                self.text(last - 1),
+                "return" | "throw" | "else" | "do" | "case" | "new" | "co_return" | "co_yield"
+            );
+        let Some(name) = self.behind_angles(if declares { last - 1 } else { last }) else {
+            return;
+        };
+        let mut first = name;
+        while first >= 3
+            && self.before_is(first, ":")
+            && self.text(first - 2) == ":"
+            && self.is_word(first - 3)
+        {
+            first -= 3;
+        }
+        let before = first.checked_sub(1).map_or("", |at| self.text(at));
+        let fits = if declares {
+            matches!(before, ";" | "{" | "}" | "const" | "static" | "constexpr")
+        } else {
+            matches!(
+                before,
+                "=" | "("
+                    | ","
+                    | "return"
+                    | "throw"
+                    | "co_return"
+                    | "co_yield"
+                    | "else"
+                    | "["
+                    | "?"
+                    | ":"
+                    | "&"
+                    | "|"
+                    | "+"
+                    | "!"
+                    | ";"
+                    | "{"
+                    | "}"
+            )
+        };
+        let keyword = matches!(
+            self.text(name),
+            "else"
+                | "do"
+                | "try"
+                | "const"
+                | "noexcept"
+                | "override"
+                | "final"
+                | "mutable"
+                | "auto"
+                | "return"
+                | "throw"
+                | "new"
+                | "class"
+                | "struct"
+                | "union"
+                | "enum"
+                | "namespace"
+                | "int"
+                | "char"
+                | "bool"
+                | "long"
+                | "short"
+                | "float"
+                | "double"
+                | "unsigned"
+                | "void"
+                | "size_t"
+        );
+        if self.is_word(name)
+            && fits
+            && !keyword
+            && self.text(first) != "std"
+            && self.in_function(open)
+            && self.class_of(open).is_none()
+        {
+            self.braced.push((first, name));
+        }
+    }
+
+    /// The name in front of the type arguments that end at a place, else the place itself.
+    fn behind_angles(&self, last: usize) -> Option<usize> {
+        /// Tokens of a list of type arguments.
+        const MOST: usize = 64;
+        if self.text(last) != ">" {
+            return Some(last);
+        }
+        let mut depth = 0_usize;
+        for at in (last.saturating_sub(MOST)..=last).rev() {
+            match self.text(at) {
+                ">" => depth += 1,
+                "<" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return at.checked_sub(1);
+                    }
+                }
+                ";" | "{" | "}" => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// First and last token of each argument between brackets.
+    fn parts(&self, open: usize) -> Vec<(usize, usize)> {
+        let close = self.pairs[open];
+        let (mut from, mut at) = (open + 1, open + 1);
+        let mut found = Vec::new();
+        let mut angles = true;
+        while at <= close {
+            match self.text(at) {
+                _ if at == close => {
+                    if at > from {
+                        found.push((from, at - 1));
+                    }
+                }
+                "(" | "[" | "{" => at = self.pairs[at],
+                // `make(Map<int, Row>{}, 1)`
+                "<" if angles => match self.angle_close(at) {
+                    Some(end)
+                        if end < close && matches!(self.text(end + 1), "(" | "{" | ":" | ">") =>
+                    {
+                        at = end;
+                    }
+                    Some(_) => {}
+                    None => angles = false,
+                },
+                "," => {
+                    if at > from {
+                        found.push((from, at - 1));
+                    }
+                    from = at + 1;
+                }
+                _ => {}
+            }
+            at += 1;
+        }
+        found
+    }
+
     /// A call behind two or more `::`, which the queries read for one only.
     fn path_call(&mut self, open: usize) {
         let mut name = open;
@@ -657,41 +881,53 @@ impl<'s> Reader<'s> {
         for reference in &facts.refs {
             if reference.kind != RefKind::Call
                 || !(1..=MOST).contains(&usize::from(reference.arity))
-                || reference.qualifier.is_none()
             {
                 continue;
             }
             let name = self
                 .tokens
                 .binary_search_by_key(&reference.byte, |token| token.start);
-            let Ok(open) = name.map(|name| name + 1) else {
+            let Ok(mut open) = name.map(|name| name + 1) else {
                 continue;
             };
+            // `row.value<int>(1)`
+            if self.text(open) == "<" {
+                let mut depth = 0_usize;
+                while open < self.tokens.len() {
+                    match self.text(open) {
+                        "<" => depth += 1,
+                        ">" => depth -= 1,
+                        "(" | "{" | "[" => open = self.pairs[open],
+                        ";" | ")" | "}" => break,
+                        _ => {}
+                    }
+                    open += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
             if self.text(open) != "(" {
                 continue;
             }
-            let close = self.pairs[open];
-            let (mut from, mut at) = (open + 1, open + 1);
             let mut line = reference.byte.to_string();
             let mut telling = false;
-            while at <= close {
-                match self.text(at) {
-                    "(" | "[" | "{" => at = self.pairs[at],
-                    "," | ")" if at > from => {
-                        let plain = self.is_word(from) || matches!(self.text(from), "*" | "&");
-                        let written = if plain {
-                            self.span(from, at - 1)
-                        } else {
-                            String::new()
-                        };
-                        telling |= !written.is_empty();
-                        line.push('\t');
-                        line.push_str(&written);
-                        from = at + 1;
-                    }
-                    _ => {}
-                }
-                at += 1;
+            for (from, last) in self.parts(open) {
+                let first = self.text(from);
+                let written = match first.bytes().next() {
+                    // A text and a lambda say all by their first sign.
+                    Some(b'"') => "\"".to_owned(),
+                    Some(b'[') => "[".to_owned(),
+                    Some(b'\'') if last == from => "'".to_owned(),
+                    Some(b'-') if last == from + 1 => self.span(from, last),
+                    Some(b'0'..=b'9') if last == from => first.to_owned(),
+                    Some(b'*' | b'&') => self.span(from, last),
+                    _ if self.is_word(from) => self.span(from, last),
+                    _ => String::new(),
+                };
+                telling |= !written.is_empty();
+                line.push('\t');
+                line.push_str(&written);
             }
             if telling {
                 lines.push(line);
@@ -702,13 +938,17 @@ impl<'s> Reader<'s> {
 
     fn report_calls(&self, facts: &mut Facts) {
         let paths = self.calls.iter();
-        let paths = paths.map(|&(first, name)| (name, self.span(first, name - 3)));
+        let paths = paths.map(|&(first, name)| (name, Some(self.span(first, name - 3))));
         let constructed = self.initialized.iter();
-        let constructed = constructed.map(|&name| (name, CPP_INITIALIZER.to_owned()));
-        for (name, qualifier) in paths.chain(constructed) {
+        let constructed = constructed.map(|&name| (name, Some(CPP_INITIALIZER.to_owned())));
+        let braced = self.braced.iter();
+        let braced =
+            braced.map(|&(first, name)| (name, (first < name).then(|| self.span(first, name - 3))));
+        let calls = facts.refs.iter().filter(|it| it.kind == RefKind::Call);
+        let mut known: std::collections::BTreeSet<u32> = calls.map(|it| it.byte).collect();
+        for (name, qualifier) in paths.chain(constructed).chain(braced) {
             let token = self.tokens[name];
-            let known = |it: &Ref| it.byte == token.start && it.kind == RefKind::Call;
-            if facts.refs.iter().any(known) {
+            if !known.insert(token.start) {
                 continue;
             }
             let scope = facts
@@ -721,7 +961,7 @@ impl<'s> Reader<'s> {
             facts.refs.push(Ref {
                 kind: RefKind::Call,
                 name: self.text(name).into(),
-                qualifier: Some(qualifier.as_str().into()),
+                qualifier: qualifier.map(|it| it.as_str().into()),
                 scope,
                 line: token.line,
                 byte: token.start,

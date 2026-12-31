@@ -260,15 +260,19 @@ impl<'a> Index<'a> {
         reference: &Ref,
         outcome: &Outcome,
     ) -> Option<Outcome> {
+        if self.file_type(file) != Some(FileType::Cpp) {
+            return None;
+        }
         let Outcome::Targets(targets, confidence) = outcome else {
             return None;
         };
-        let written = *self.cpp_file(file).calls.get(&reference.byte)?;
+        let written = self.cpp_file(file).calls.get(&reference.byte).copied();
+        let written = written.or_else(|| (reference.arity == 0).then_some(""))?;
         // A virtual call reaches a method of each class below.
         let mut owners: Vec<String> = Vec::new();
         for &(target, _) in targets {
             let owner = Self::normalized_owner(&self.owner_name(target));
-            if owner.is_empty() {
+            if owner.is_empty() && targets.len() < 2 {
                 return None;
             }
             if !owners.contains(&owner) {
@@ -288,6 +292,11 @@ impl<'a> Index<'a> {
                 false => group.iter().map(|&(_, sure)| sure).max()?,
             };
             let chosen = self.cpp_chosen(file, imports, reference, written, group[0].0, &owner);
+            let fitting = || {
+                let all: Ids = group.iter().map(|&(id, _)| id).collect();
+                self.cpp_fitting(file, imports, reference, written, &all)
+            };
+            let chosen = chosen.or_else(fitting);
             match chosen.map(|found| pick_members(self, found, sure, NO_ARITY)) {
                 Some(Outcome::Targets(found, _)) => {
                     decided = true;
@@ -297,6 +306,322 @@ impl<'a> Index<'a> {
             }
         }
         decided.then_some(Outcome::Targets(kept, *confidence))
+    }
+
+    /// The overloads that take the arguments, by their number and what is known of each: a text is
+    /// no number, a number no function. Of those left the one that fits every argument at least as
+    /// well as each other one and something better; of `T *next()` and `const T *next() const` the
+    /// one for the receiver.
+    fn cpp_fitting(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        written: &str,
+        group: &[u32],
+    ) -> Option<Ids> {
+        let name = &self.symbols[*group.first()? as usize].name;
+        let owner = Self::normalized_owner(&self.owner_name(group[0]));
+        let candidates: Ids = if owner.is_empty() {
+            group.into()
+        } else {
+            let mut own = self.cpp_methods(group[0], &owner);
+            own.retain(|id| self.definition_of(*id).is_none());
+            own
+        };
+        if candidates.len() < 2 || candidates.len() > OVERLOADS {
+            return None;
+        }
+        let evaluator = Evaluator {
+            index: self,
+            file,
+            imports,
+            reference,
+        };
+        let given: Vec<Given> = if written.is_empty() {
+            Vec::new()
+        } else {
+            let each = written.split('\t');
+            each.map(|argument| evaluator.given(argument)).collect()
+        };
+        // Only the declaration in the class shows what a call may leave out.
+        let declared = |id: u32| {
+            let named = self.by_name.get(name.as_str())?.iter().copied();
+            // Overloads with the same number of parameters can share a definition.
+            named
+                .filter(|&other| self.definition_of(other) == Some(id))
+                .filter_map(|list| parameter_list(self.header(list), name))
+                .min_by_key(|(_, required, _)| *required)
+        };
+        let mut fitting: Vec<(u32, Vec<u8>)> = Vec::new();
+        for &id in &candidates {
+            let (types, mut required, mut open) = parameter_list(self.header(id), name)?;
+            if given.len() < required
+                && let Some((_, least, more)) = declared(id)
+            {
+                required = least;
+                open |= more;
+            }
+            if given.len() < required || given.len() > types.len() && !open {
+                continue;
+            }
+            let fits: Option<Vec<u8>> = given
+                .iter()
+                .enumerate()
+                .map(|(at, given)| match types.get(at) {
+                    Some(wanted) => self.cpp_fits(given, wanted, id, file),
+                    None => Some(0),
+                })
+                .collect();
+            if let Some(fits) = fits {
+                fitting.push((id, fits));
+            }
+        }
+        // Declarations stand beside their definitions, and a receiver chooses by `const`.
+        if fitting.len() > 1 {
+            let constant = match reference.qualifier.as_deref() {
+                None | Some("this") => reference.scope.map(|scope| {
+                    let around = &self.symbols[(scope + self.base[file as usize]) as usize];
+                    is_constant(&around.signature, &around.name)
+                }),
+                Some(qualifier) => {
+                    let constant = |held: Written| {
+                        let text = self.cpp_alias(held).text;
+                        text.contains("const ") || text.contains(" const")
+                    };
+                    // A header states it, another variable is not always kept with its `const`.
+                    let stated = evaluator.parameter(qualifier);
+                    let stated = stated.filter(|held| self.cpp_objects(held).is_some());
+                    stated.map(constant).or_else(|| {
+                        let held = evaluator.expression(qualifier).map(constant);
+                        held.filter(|&constant| constant)
+                    })
+                }
+            };
+            if let Some(constant) = constant {
+                let own = |id: u32| {
+                    let symbol = &self.symbols[id as usize];
+                    is_constant(&symbol.signature, &symbol.name)
+                };
+                let twins: Vec<bool> = fitting
+                    .iter()
+                    .map(|(id, fits)| {
+                        fitting.iter().any(|(other, others)| {
+                            other != id && fits == others && own(*other) != own(*id)
+                        })
+                    })
+                    .collect();
+                let mut twin = twins.into_iter();
+                fitting.retain(|(id, ..)| !twin.next().unwrap_or(false) || own(*id) == constant);
+            }
+        }
+        let beats = |one: &(u32, Vec<u8>), other: &(u32, Vec<u8>)| {
+            let pairs = || one.1.iter().zip(&other.1);
+            let better = pairs().any(|(one, other)| one > other);
+            pairs().all(|(one, other)| one >= other) && better
+        };
+        let best = fitting.iter().find(|one| {
+            fitting
+                .iter()
+                .all(|other| one.0 == other.0 || beats(one, other))
+        });
+        let found: Ids = match best {
+            Some(best) => smallvec::smallvec![best.0],
+            None => fitting.iter().map(|one| one.0).collect(),
+        };
+        let fewer = found.len() < group.len() || found.iter().any(|id| !group.contains(id));
+        (!found.is_empty() && fewer).then_some(found)
+    }
+
+    /// How well an argument fits a parameter: 3 for the very type, 2 for one that leads there by
+    /// itself, 1 where the text says too little or a number converts, 0 where only a conversion of
+    /// a class could; `None` where it cannot be passed.
+    fn cpp_fits(&self, given: &Given, wanted: &str, id: u32, home: u32) -> Option<u8> {
+        let symbol = &self.symbols[id as usize];
+        let fields = &self.cpp_file(symbol.file).fields;
+        let plain = plain_type(wanted);
+        let base = plain.trim_end_matches('*');
+        let variable = base.len() < 3 && base.starts_with(char::is_uppercase)
+            || fields
+                .get(&(symbol.name.as_str(), "<()"))
+                .is_some_and(|names| names.split(',').any(|name| name == base));
+        let pointer = plain.ends_with('*');
+        let function =
+            plain.contains("(*") || plain.contains("(&") || plain.starts_with("std::function");
+        if matches!(given, Given::Unknown) || plain.is_empty() {
+            return Some(1);
+        }
+        if variable {
+            let passes =
+                !pointer || matches!(given, Given::Text | Given::Null | Given::Pointer(..));
+            return passes.then_some(1);
+        }
+        if function {
+            return match given {
+                Given::Function | Given::Null => Some(2),
+                Given::Text | Given::Number(..) => None,
+                _ => Some(0),
+            };
+        }
+        let scope = Some(id - self.base[symbol.file as usize]);
+        let meant = self.cpp_alias(Written {
+            text: wanted.to_owned(),
+            file: symbol.file,
+            scope,
+            home,
+        });
+        let plain = plain_type(&meant.text);
+        let pointer = pointer || plain.ends_with('*');
+        let number = is_number(&plain);
+        let text = plain.starts_with("std::string") || plain.starts_with("std::basic_string");
+        let class = if number || pointer || plain.starts_with("std::") {
+            None
+        } else {
+            self.cpp_objects(&meant)
+        };
+        let enumerated = class.as_ref().is_some_and(|types| {
+            types
+                .iter()
+                .all(|&id| self.symbols[id as usize].kind == SymKind::Enum)
+        });
+        match given {
+            Given::Unknown => Some(1),
+            // `const char_t *`, `const XML_Char *`
+            Given::Text if pointer => {
+                if plain.to_ascii_lowercase().contains("char") {
+                    return Some(3);
+                }
+                let inner = Written {
+                    text: plain.trim_end_matches('*').to_owned(),
+                    ..meant
+                };
+                self.cpp_objects(&inner).is_none().then_some(1)
+            }
+            Given::Text if text => Some(2),
+            Given::Text => {
+                (!number || plain == "bool").then_some(u8::from(!number && class.is_none()))
+            }
+            Given::Null => {
+                let held = plain.contains("_ptr<");
+                (pointer || held || number || class.is_some()).then_some(if pointer {
+                    2
+                } else {
+                    0
+                })
+            }
+            Given::Number(kind) if number => Some(if *kind == plain { 3 } else { 1 }),
+            Given::Number(kind) => {
+                let zero = kind == "0" && pointer;
+                (zero || class.is_some() && !enumerated).then_some(0)
+            }
+            Given::Pointer(kind, types) if pointer => {
+                if *kind == plain {
+                    return Some(3);
+                }
+                if plain == "void*" {
+                    return Some(1);
+                }
+                let inner = Written {
+                    text: plain.trim_end_matches('*').to_owned(),
+                    ..meant
+                };
+                let (Some(types), Some(wanted)) = (types, self.cpp_objects(&inner)) else {
+                    return Some(1);
+                };
+                self.cpp_below(types, &wanted)
+            }
+            Given::Pointer(kind, _) if text => (kind == "char*").then_some(2),
+            Given::Pointer(..) => (!number || plain == "bool").then_some(0),
+            Given::Function => class.is_some().then_some(0),
+            Given::Class(types) => match class {
+                Some(wanted) if enumerated => self.cpp_below(types, &wanted),
+                Some(wanted) => self.cpp_below(types, &wanted).or(Some(0)),
+                None => Some(0),
+            },
+            // `std::stringstream` is an `std::istream` and no text.
+            Given::Other(kind) if base_name(kind).contains("stream") => {
+                let name = |text| standard(text).unwrap_or(base_name(text)).to_owned();
+                let (of_wide, for_wide) = (kind.contains("<wchar_t"), plain.contains("<wchar_t"));
+                let (kind, base) = (name(kind), name(&plain));
+                if (of_wide || kind.starts_with('w')) != (for_wide || base.starts_with('w')) {
+                    return class.is_some().then_some(0);
+                }
+                let meant = |way: &str| {
+                    let both = !kind.starts_with(['i', 'o']) && !kind.starts_with("basic_");
+                    base == format!("{way}stream")
+                        || base == format!("basic_{way}stream") && {
+                            both || kind.trim_start_matches("basic_").starts_with(way)
+                        }
+                };
+                if base == kind {
+                    Some(3)
+                } else if meant("i") && !kind.starts_with('o')
+                    || meant("o") && !kind.starts_with("is") && !kind.starts_with("if")
+                {
+                    Some(2)
+                } else {
+                    (class.is_some() || !(number || pointer || plain.starts_with("std::")))
+                        .then_some(0)
+                }
+            }
+            Given::Other(kind) => {
+                let same = base_name(kind) == base_name(&plain);
+                Some(if same { 3 } else { u8::from(text) })
+            }
+        }
+    }
+
+    /// 3 for the very class, 2 for a class above it.
+    fn cpp_below(&self, given: &Ids, wanted: &Ids) -> Option<u8> {
+        if given.iter().any(|class| wanted.contains(class)) {
+            return Some(3);
+        }
+        let above = given.iter().any(|&class| {
+            let above = self.declaring_types(class);
+            above.iter().any(|class| wanted.contains(class))
+        });
+        above.then_some(2)
+    }
+
+    /// The methods of the class of `target`, named `owner`, with the same name. Another class of
+    /// that name, in a function or a namespace of its own, has none of them.
+    fn cpp_methods(&self, target: u32, owner: &str) -> Ids {
+        let name = self.symbols[target as usize].name.as_str();
+        let named = self.by_name.get(name).into_iter().flatten().copied();
+        let mut found: Ids = named
+            .filter(|&id| {
+                let symbol = &self.symbols[id as usize];
+                symbol.kind.is_callable()
+                    && self.file_type(symbol.file) == Some(FileType::Cpp)
+                    && Self::normalized_owner(&self.owner_name(id)) == owner
+            })
+            .collect();
+        let inside = |id: u32| {
+            let parent = self.symbols[id as usize].parent;
+            let class = self.symbols.get(parent as usize)?.kind.is_type();
+            class.then_some(parent)
+        };
+        // The class around each method, for one outside of it around its declaration.
+        let mut classes: Vec<(u32, u32)> = Vec::new();
+        for &id in &found {
+            if let Some(class) = inside(id) {
+                classes.push((id, class));
+                let defined = self.definitions_of(id);
+                classes.extend(defined.into_iter().map(|defined| (defined, class)));
+            }
+        }
+        let own: Ids = classes
+            .iter()
+            .filter(|(id, _)| *id == target)
+            .map(|(_, class)| *class)
+            .collect();
+        if !own.is_empty() {
+            found.retain(|id| {
+                let mut known = classes.iter().filter(|(other, _)| other == id).peekable();
+                known.peek().is_none() || known.any(|(_, class)| own.contains(class))
+            });
+        }
+        found
     }
 
     /// The methods of the class `owner` with the name of `target` that take the very classes.
@@ -310,18 +635,7 @@ impl<'a> Index<'a> {
         owner: &str,
     ) -> Option<Ids> {
         let name = &self.symbols[target as usize].name;
-        let candidates: Ids = self
-            .by_name
-            .get(name.as_str())?
-            .iter()
-            .copied()
-            .filter(|&id| {
-                let symbol = &self.symbols[id as usize];
-                symbol.kind.is_callable()
-                    && self.file_type(symbol.file) == Some(FileType::Cpp)
-                    && Self::normalized_owner(&self.owner_name(id)) == owner
-            })
-            .collect();
+        let candidates = self.cpp_methods(target, owner);
         if candidates.len() < 2 {
             return None;
         }
@@ -341,7 +655,7 @@ impl<'a> Index<'a> {
         // Whether a candidate takes the very classes, and none where it says too little.
         let takes = |id: u32| -> Option<Option<bool>> {
             let symbol = &self.symbols[id as usize];
-            let parameters = parameters(&symbol.signature, name)?;
+            let parameters = parameters(self.header(id), name)?;
             if parameters.len() != arguments.len() {
                 return Some(None);
             }
@@ -465,9 +779,18 @@ impl<'a> Index<'a> {
             let alias = self
                 .resolve_type(written.file, None, written.scope, &base)
                 .and_then(|(types, _)| {
-                    types
-                        .into_iter()
-                        .find(|&id| self.symbols[id as usize].kind == SymKind::Alias)
+                    let alias = |id: &u32| self.symbols[*id as usize].kind == SymKind::Alias;
+                    // `#if .. using text = std::string; #else using text = Buffer; #endif`: only
+                    // the class of the project has members here.
+                    let outside = |id: &u32| {
+                        let signature = self.symbols[*id as usize].signature.as_str();
+                        let meant = signature.split_once('=').map_or(signature, |(_, it)| it);
+                        meant.contains("std::")
+                    };
+                    let mut named = types.iter().copied().filter(alias);
+                    let first = named.next()?;
+                    let mut all = std::iter::once(first).chain(named);
+                    all.find(|id| !outside(id)).or(Some(first))
                 });
             let Some(alias) = alias else { break };
             let symbol = &self.symbols[alias as usize];
@@ -561,8 +884,11 @@ impl<'a> Index<'a> {
             });
         }
         let first = self.cpp_alias(self.cpp_member(value, "begin", true)?);
-        let text = pointed(&first.text)?;
-        Some(Written { text, ..first })
+        match pointed(&first.text) {
+            Some(text) => Some(Written { text, ..first }),
+            // An iterator of the project has `Row &operator*()`.
+            None => self.cpp_member(&first, "operator*", true),
+        }
     }
 
     /// The field at a place of a class, which `auto [row, page] = pair` takes.
@@ -604,6 +930,83 @@ impl Evaluator<'_, '_> {
             file: self.file,
             scope: self.reference.scope,
             home: self.file,
+        }
+    }
+
+    fn is_macro(&self, name: &str) -> bool {
+        let named = self.index.by_name.get(name).into_iter().flatten();
+        named
+            .into_iter()
+            .any(|&id| self.index.symbols[id as usize].kind == SymKind::Macro)
+    }
+
+    /// What the text of an argument tells of it.
+    fn given(&self, argument: &str) -> Given {
+        let argument = argument.trim();
+        match argument {
+            "" => return Given::Unknown,
+            "\"" => return Given::Text,
+            "[" => return Given::Function,
+            "'" => return Given::Number("char".to_owned()),
+            "true" | "false" => return Given::Number("bool".to_owned()),
+            "nullptr" | "NULL" => return Given::Null,
+            "0" => return Given::Number("0".to_owned()),
+            _ => {}
+        }
+        let digits = argument.strip_prefix('-').unwrap_or(argument);
+        if digits.starts_with(|ch: char| ch.is_ascii_digit()) {
+            let digits = digits.to_ascii_lowercase();
+            let hex = digits.starts_with("0x");
+            let real = !hex && digits.contains(['.', 'e']);
+            let kind = match (real, digits.ends_with('f') && !hex, digits.contains('u')) {
+                (true, true, _) => "float",
+                (true, false, _) => "double",
+                (false, _, true) if digits.contains("ll") => "unsigned long long",
+                (false, _, true) if digits.contains('l') => "unsigned long",
+                (false, _, true) => "unsigned",
+                _ if digits.contains("ll") => "long long",
+                _ if digits.ends_with('l') => "long",
+                _ => "int",
+            };
+            return Given::Number(kind.to_owned());
+        }
+        // `int64_t(3)`, `double(row)`
+        if let Some((kind, _)) = argument.split_once('(')
+            && is_number(&plain_type(kind))
+        {
+            return Given::Number(plain_type(kind));
+        }
+        // `TEXT("a")` of a macro that writes the text
+        if let Some((name, rest)) = argument.split_once('(')
+            && rest.starts_with('"')
+            && rest.trim_end().ends_with("\")")
+            && !rest.contains("\",")
+            && self.is_macro(name)
+        {
+            return Given::Text;
+        }
+        let Some(held) = self.expression(argument) else {
+            return Given::Unknown;
+        };
+        let held = self.index.cpp_alias(held);
+        let plain = plain_type(&held.text);
+        if plain.is_empty() || matches!(plain.as_str(), "auto" | "void") {
+            return Given::Unknown;
+        }
+        if is_number(&plain) {
+            return Given::Number(plain);
+        }
+        if plain.starts_with("std::") {
+            return Given::Other(plain);
+        }
+        let types = self.index.cpp_objects(&Written {
+            text: plain.trim_end_matches('*').to_owned(),
+            ..held
+        });
+        match types {
+            types if plain.ends_with('*') => Given::Pointer(plain, types),
+            Some(types) => Given::Class(types),
+            None => Given::Unknown,
         }
     }
 
@@ -661,8 +1064,33 @@ impl Evaluator<'_, '_> {
             // A constructed value is written as `Store()`.
             return (!text.is_empty()).then(|| self.here(text.trim_end_matches("()")));
         }
-        self.this()
-            .and_then(|this| self.index.cpp_member(&this, name, false))
+        self.parameter(name).or_else(|| {
+            let this = self.this()?;
+            self.index.cpp_member(&this, name, false)
+        })
+    }
+
+    /// The type of a parameter of the function around the call, as its header writes it.
+    fn parameter(&self, name: &str) -> Option<Written> {
+        let around = self.reference.scope? + self.index.base[self.file as usize];
+        let symbol = &self.index.symbols[around as usize];
+        if !symbol.kind.is_callable() {
+            return None;
+        }
+        let signature = self.index.header(around);
+        let open = signature.find(&format!("{}(", symbol.name))? + symbol.name.len();
+        let close = open + closing(&signature[open..], '(', ')')?;
+        let list = format!("<{}>", &signature[open + 1..close]);
+        arguments(&list).into_iter().find_map(|part| {
+            let written = part.split('=').next()?.trim_end();
+            let (written, array) = match written.strip_suffix("[]") {
+                Some(written) => (written, "*"),
+                None => (written, ""),
+            };
+            let written = written.strip_suffix(name)?;
+            let ends = written.ends_with([' ', '*', '&']) && !written.trim().is_empty();
+            ends.then(|| self.here(format!("{}{array}", written.trim())))
+        })
     }
 
     /// The class around the call.
@@ -862,7 +1290,7 @@ impl Evaluator<'_, '_> {
         let free = self.index.by_name.get(method.as_str())?;
         free.iter().take(16).find_map(|&function| {
             let symbol = &self.index.symbols[function as usize];
-            let first = parameters(&symbol.signature, &symbol.name)?
+            let first = parameters(self.index.header(function), &symbol.name)?
                 .into_iter()
                 .next()?;
             let place = |text: String| Written {
@@ -947,7 +1375,7 @@ impl Evaluator<'_, '_> {
     /// The result of a function template: `T` by what is written or by the arguments.
     fn templated(&self, symbol: u32, template: &str, given: &str, result: &str) -> Option<String> {
         let record = &self.index.symbols[symbol as usize];
-        let signature = record.signature.as_str();
+        let signature = self.index.header(symbol);
         // The reader keeps the names of `template <class T>` apart from the signature.
         let fields = &self.index.cpp_file(record.file).fields;
         let names: Vec<String> = fields
@@ -1180,6 +1608,120 @@ fn parameters(signature: &str, name: &str) -> Option<Vec<String>> {
         .to_owned();
     }
     Some(found)
+}
+
+/// More overloads than anybody tells apart by hand; each costs a look at every argument.
+const OVERLOADS: usize = 64;
+
+/// What is known of an argument.
+enum Given {
+    Unknown,
+    /// A string literal.
+    Text,
+    Null,
+    Function,
+    /// A built-in number or `bool` as it is written, `0` for the literal.
+    Number(String),
+    /// A pointer with the classes it leads to.
+    Pointer(String, Option<Ids>),
+    Class(Ids),
+    /// A type of the standard library.
+    Other(String),
+}
+
+/// `char*` of `const char * const`, `unsigned` of `unsigned int&`.
+fn plain_type(text: &str) -> String {
+    let words = text
+        .split(|ch: char| ch.is_whitespace() || ch == '&')
+        .filter(|word| {
+            !matches!(
+                *word,
+                "" | "const" | "volatile" | "struct" | "class" | "enum" | "typename"
+            )
+        });
+    let joined = words.collect::<Vec<_>>().join(" ").replace(" *", "*");
+    let name = joined.strip_prefix("std::").filter(|name| is_number(name));
+    match name.unwrap_or(&joined) {
+        "unsigned int" => "unsigned".to_owned(),
+        "signed" | "signed int" | "int32_t" => "int".to_owned(),
+        "uint32_t" => "unsigned".to_owned(),
+        "long int" => "long".to_owned(),
+        "long long int" => "long long".to_owned(),
+        name => name.to_owned(),
+    }
+}
+
+fn is_number(name: &str) -> bool {
+    matches!(
+        name,
+        "bool"
+            | "char"
+            | "short"
+            | "int"
+            | "unsigned"
+            | "signed"
+            | "long"
+            | "float"
+            | "double"
+            | "0"
+            | "size_t"
+            | "ssize_t"
+            | "ptrdiff_t"
+            | "intptr_t"
+            | "uintptr_t"
+            | "wchar_t"
+            | "long double"
+    ) || name.starts_with("unsigned ")
+        || name.starts_with("signed ")
+        || matches!(name, "long int" | "long long" | "long long int")
+        || name
+            .strip_suffix("_t")
+            .map(|name| name.trim_start_matches('u'))
+            .and_then(|name| name.strip_prefix("int"))
+            .is_some_and(|bits| matches!(bits, "8" | "16" | "32" | "64"))
+}
+
+/// Whether a method is `const`: `int size() const`.
+fn is_constant(signature: &str, name: &str) -> bool {
+    let Some(open) = signature
+        .find(&format!("{name}("))
+        .map(|at| at + name.len())
+    else {
+        return false;
+    };
+    closing(&signature[open..], '(', ')').is_some_and(|close| {
+        let behind = &signature[open + close + 1..];
+        behind
+            .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+            .take_while(|word| *word != "override")
+            .any(|word| word == "const")
+    })
+}
+
+/// The types behind the name, how many of them a call has to give and whether it can give more.
+fn parameter_list(signature: &str, name: &str) -> Option<(Vec<String>, usize, bool)> {
+    if signature.contains('…') {
+        return None;
+    }
+    let open = signature.find(&format!("{name}("))? + name.len();
+    let close = open + closing(&signature[open..], '(', ')')?;
+    let list = format!("<{}>", &signature[open + 1..close]);
+    let mut written = arguments(&list);
+    written.retain(|part| !part.is_empty() && part != "void");
+    let open_end = written.iter().any(|part| part.contains("..."));
+    written.retain(|part| part != "...");
+    let required = written
+        .iter()
+        .take_while(|part| !part.contains('=') && !part.contains("..."))
+        .count();
+    Some((
+        parameters(signature, name)?
+            .into_iter()
+            .filter(|part| part != "...")
+            .collect(),
+        required,
+        open_end,
+    ))
 }
 
 /// End of `app::Store` at the start of an expression.

@@ -158,7 +158,8 @@ fn simple_assignment_lhs(
         if tokens[scan].kind == Tok::Punct {
             if matches!(current, "(" | "[" | "{") {
                 depth += 1;
-                if depth == 1 && current == "(" {
+                // `next()`, `Row(1)`, `Row{}`
+                if depth == 1 && current != "[" {
                     rvalue = true;
                 }
             } else if matches!(current, ")" | "]" | "}") {

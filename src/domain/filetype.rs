@@ -402,7 +402,8 @@ pub fn detect(name: &str) -> Detection {
         "cs" => CSharp,
         "vb" => VbNet,
         "c" => C,
-        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "cu" | "cuh" | "metal" => Cpp,
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "cu" | "cuh" | "metal" | "inl" | "ipp"
+        | "tpp" | "tcc" | "txx" | "ixx" | "cppm" | "ino" => Cpp,
         "mm" => ObjC,
         "swift" => Swift,
         "rb" | "rake" | "ru" | "gemspec" => Ruby,

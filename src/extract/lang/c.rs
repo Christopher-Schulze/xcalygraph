@@ -44,11 +44,37 @@ pub(super) fn signature_prefix(kind: SymKind, text: &str) -> &'static str {
     }
 }
 
+/// Whether a brace opens outside of parentheses: `int load(Row row = {});` only declares.
+fn has_body(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let (mut depth, mut at) = (0_usize, 0);
+    while let Some(&byte) = bytes.get(at) {
+        match byte {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            b'{' if depth == 0 => return true,
+            b'"' | b'\'' => {
+                // A number can hold a sign of its own: `1'000`.
+                let digit = at > 0 && bytes[at - 1].is_ascii_alphanumeric();
+                if byte == b'"' || !digit {
+                    at += 1;
+                    while bytes.get(at).is_some_and(|&inner| inner != byte) {
+                        at += 1 + usize::from(bytes[at] == b'\\');
+                    }
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    false
+}
+
 /// Declarations without body, `main`, and test macros (GoogleTest `TEST`, `TEST_F`, `TEST_P`,
 /// `TYPED_TEST`; Catch2 `TEST_CASE`, `SCENARIO`).
 pub(super) fn flags(definition: &Definition, _context: &FileContext) -> u8 {
     let callable = matches!(definition.kind, SymKind::Fn | SymKind::Method);
-    let body = definition.text.contains('{');
+    let body = has_body(definition.text);
     let mut flags = 0;
     // `extern int limit;` names a variable that another line defines.
     let elsewhere = definition.kind == SymKind::Var

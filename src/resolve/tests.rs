@@ -208,6 +208,8 @@ fn marked_calls_go_to_their_overloads() -> Result<(), Box<dyn std::error::Error>
         ("csharp-made-and-received", 130),
         ("swift-app-folders", 85),
         ("dart-exports-and-extensions", 100),
+        ("cpp-chosen-overloads", 80),
+        ("c-platform-forms", 8),
     ] {
         check_marks(name, least)?;
     }

@@ -256,20 +256,27 @@ impl Index<'_> {
     /// The function a file means by a name: its own, else the only one that others can see.
     fn pointed_function(&self, file: u32, name: &str) -> Option<u32> {
         let definition = |id: u32| self.definition_of(id).unwrap_or(id);
-        let mut seen: Ids = Ids::new();
+        let mut own = self.by_name.get(name)?.iter().copied();
+        let own = own.find(|&id| {
+            let symbol = &self.symbols[id as usize];
+            symbol.file == file && symbol.kind.is_callable()
+        });
+        if let Some(own) = own {
+            return Some(definition(own));
+        }
+        let mut only = None;
         for id in self.named(name, SymKind::is_callable) {
-            if self.symbols[id as usize].file == file {
-                return Some(definition(id));
-            }
             let id = definition(id);
-            if !self.is_static(id) && !seen.contains(&id) {
-                seen.push(id);
+            if self.is_static(id) || only == Some(id) {
+                continue;
             }
+            // Two of them already say nothing: names like `Run` have thousands.
+            if only.is_some() {
+                return None;
+            }
+            only = Some(id);
         }
-        match seen.as_slice() {
-            &[only] => Some(only),
-            _ => None,
-        }
+        only
     }
 
     /// One symbol for a variable and its `extern` declarations.

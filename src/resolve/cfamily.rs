@@ -338,7 +338,8 @@ impl Index<'_> {
                 // Overloads: the definition with the declaration's parameter count.
                 let count = |candidate: u32| {
                     let other = &self.symbols[candidate as usize];
-                    super::parameter_count(&other.signature, &other.name).map(|(_, total, _)| total)
+                    super::parameter_count(self.header(candidate), &other.name)
+                        .map(|(_, total, _)| total)
                 };
                 let declared = count(declaration);
                 let several: Ids = several
@@ -352,7 +353,7 @@ impl Index<'_> {
                 // `Compare(Slice, Slice)` beside `Compare(Key, Key)`: the same parameter types.
                 let types = |candidate: u32| {
                     let other = &self.symbols[candidate as usize];
-                    parameter_types(&other.signature, &other.name)
+                    parameter_types(self.header(candidate), &other.name)
                 };
                 let written = types(declaration);
                 let same = |candidate: &u32| written.is_some() && types(*candidate) == written;
@@ -376,7 +377,7 @@ impl Index<'_> {
     /// The forms of one function for several platforms that a header can mean; nothing where they
     /// are too many to say so.
     fn platform_forms(&self, declaration: u32, several: Ids) -> Ids {
-        const PLATFORMS: usize = 6;
+        const PLATFORMS: usize = 12;
         let path = |id: u32| {
             self.input.files[self.symbols[id as usize].file as usize]
                 .path
@@ -454,8 +455,8 @@ impl Index<'_> {
     /// `Compare(Slice) override` runs for no call through the base.
     pub(super) fn cpp_retain_overrides(&self, called: &[u32], members: &mut Ids) {
         let types = |symbol: u32| {
-            let symbol = &self.symbols[symbol as usize];
-            parameter_types(&symbol.signature, &symbol.name)
+            let name = &self.symbols[symbol as usize].name;
+            parameter_types(self.header(symbol), name)
         };
         let called: Option<Vec<Vec<String>>> = called.iter().map(|&base| types(base)).collect();
         let Some(called) = called else { return };

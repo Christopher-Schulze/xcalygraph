@@ -647,7 +647,18 @@ fn first_branches(
     let csharp = extension == "cs";
     let c_family = matches!(
         extension,
-        "c" | "h" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" | "m" | "mm"
+        "c" | "h"
+            | "cc"
+            | "cpp"
+            | "cxx"
+            | "hh"
+            | "hpp"
+            | "hxx"
+            | "inl"
+            | "ipp"
+            | "tpp"
+            | "m"
+            | "mm"
     );
     if !root.has_error() || !csharp && !c_family && !is_c_family(root) {
         return None;
@@ -6565,6 +6576,7 @@ fn signature(node: Node, source: &[u8], kind: SymKind, path: &str) -> String {
     let raw = match body {
         _ if kind == SymKind::Method && raw.starts_with(['-', '+']) => &method_header(&raw),
         Some(_) => raw.as_ref(),
+        None if kind.is_callable() && is_c_family_path(path) => prototype_header(&raw),
         None if declares_without_body(path) => first_header(&raw),
         None => raw.split(['{', '\n']).next().unwrap_or_default(),
     };
@@ -6603,6 +6615,25 @@ fn declares_without_body(path: &str) -> bool {
                     | FileType::Swift
             )
     )
+}
+
+fn is_c_family_path(path: &str) -> bool {
+    use crate::domain::filetype::{Ambiguous, Detection, FileType, detect};
+    matches!(
+        detect(path.rsplit('/').next().unwrap_or(path)),
+        Detection::Ambiguous(Ambiguous::Header | Ambiguous::M)
+            | Detection::Known(FileType::C | FileType::Cpp | FileType::ObjC)
+    )
+}
+
+/// The header of a function without a body in C and C++, whose result can have a line of its own.
+pub(in crate::extract) fn prototype_header(text: &str) -> &str {
+    let header = first_header(text);
+    let open = match text.find('(') {
+        Some(open) if !header.contains('(') => open,
+        _ => return header,
+    };
+    &text[..open + first_header(&text[open..]).len()]
 }
 
 /// The header of a declaration without a body: its annotations and the line behind them, up to a

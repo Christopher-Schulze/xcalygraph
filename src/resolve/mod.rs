@@ -162,7 +162,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 351;
+pub const RESOLVE_VERSION: u32 = 352;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -4854,7 +4854,10 @@ impl<'a> Index<'a> {
                 feature = "lang-groovy"
             ))]
             if reference.kind == RefKind::Call
-                && !matches!(file_type, Some(FileType::Swift | FileType::Dart))
+                && !matches!(
+                    file_type,
+                    Some(FileType::Cpp | FileType::Swift | FileType::Dart)
+                )
                 && let Outcome::Targets(targets, confidence) = &outcome
                 && (targets.len() > 1
                     || file_type == Some(FileType::CSharp)
