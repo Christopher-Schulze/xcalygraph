@@ -162,7 +162,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 347;
+pub const RESOLVE_VERSION: u32 = 348;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -4776,7 +4776,8 @@ impl<'a> Index<'a> {
                 && reference.kind == RefKind::Call
                 && let Outcome::Targets(targets, _) = &outcome
                 && let forms = call_arguments.get(&reference.byte).copied()
-                && let Some(class) = self.made_class(&reference.name, forms, targets)
+                && let Some(class) =
+                    self.made_class((file, imports), &reference.name, forms, targets)
             {
                 outcome = exact(class);
             }
@@ -12589,6 +12590,9 @@ fn pick_members(index: &Index, found: Ids, confidence: Confidence, arity: u8) ->
             let outside = index.file_type(symbol.file) == Some(FileType::Cpp)
                 && !index.owner_name(s).is_empty();
             let parent = if outside { NONE } else { symbol.parent };
+            // Each part of a `partial` class can have overloads.
+            let parts = index.dotnet_parts.get(&parent);
+            let parent = parts.map_or(parent, |parts| parts[0]);
             (parent, index.owner_name(s), module)
         };
         let first_owner = owner(found[0]);

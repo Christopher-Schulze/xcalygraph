@@ -163,6 +163,7 @@ impl Index<'_> {
     ))]
     pub(super) fn made_class(
         &self,
+        (file, imports): (u32, &Imports),
         name: &crate::domain::name::Name,
         forms: Option<&str>,
         targets: &[(u32, Confidence)],
@@ -172,16 +173,20 @@ impl Index<'_> {
         if !known.kind.is_type() || known.name != *name {
             return None;
         }
-        let twins = self
-            .types
-            .get(&(self.module_of(known.file), name.as_str()))?;
-        if !self.of_several_counts(twins) {
-            return None;
-        }
         let given = forms
             .and_then(super::overloads::stated_types)
             .and_then(|(types, _)| types.split(' ').next()?.parse::<usize>().ok())
             .unwrap_or(0);
+        let twins = self
+            .types
+            .get(&(self.module_of(known.file), name.as_str()))?;
+        if !self.of_several_counts(twins) {
+            // `new Registry<int>()` beside a `Registry` of this namespace
+            let other = given > 0 && self.type_parameter_count(target) != given;
+            return other
+                .then(|| self.counted_class(file, imports, name.as_str(), given))
+                .flatten();
+        }
         let mut fitting = twins
             .iter()
             .copied()
@@ -214,7 +219,18 @@ impl Index<'_> {
     pub(super) fn generic_class(&self, file: u32, imports: &Imports, written: &str) -> Option<u32> {
         let (name, types) = crate::domain::type_text::parts(written);
         let name = name.rsplit('.').next().unwrap_or(name);
-        let count = types.len();
+        self.counted_class(file, imports, name, types.len())
+    }
+
+    /// The only class of a name that a file sees with a number of type parameters.
+    #[cfg(any(
+        feature = "lang-java",
+        feature = "lang-csharp",
+        feature = "lang-kotlin",
+        feature = "lang-scala",
+        feature = "lang-groovy"
+    ))]
+    fn counted_class(&self, file: u32, imports: &Imports, name: &str, count: usize) -> Option<u32> {
         let named = self.types_by_name.get(name)?;
         let own = self.module_of(file);
         let mut fitting: Ids = named

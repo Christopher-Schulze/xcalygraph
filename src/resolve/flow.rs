@@ -255,8 +255,8 @@ fn shared_member(value: &str, name: &str, call: bool) -> Option<String> {
             }
             _ if head.ends_with("Dictionary") => match name {
                 "GetValueOrDefault" | "GetOrAdd" | "AddOrUpdate" => known(item),
-                "Values" => Some(format!("IEnumerable<{item}>")),
-                "Keys" => Some(format!("IEnumerable<{key}>")),
+                "Values" => Some(format!("ICollection<{item}>")),
+                "Keys" => Some(format!("ICollection<{key}>")),
                 _ => {
                     let value = element(value)?;
                     list_member(&format!("IEnumerable<{value}>"), &value, name)
@@ -2085,6 +2085,10 @@ impl Index<'_> {
         if name == "getClass" {
             return Some(format!("Class<{value}>"));
         }
+        // `count.GetValueOrDefault()` of an `int?`, whose mark is not kept.
+        if name == "GetValueOrDefault" && !head(value).ends_with("Dictionary") {
+            return Some(value.to_owned());
+        }
         let (file, imports, reference) = place;
         if let Some(class) = class_of(value)
             && self.symbols[class as usize].kind == SymKind::Enum
@@ -2477,10 +2481,17 @@ impl Index<'_> {
                     "*" => list.len().checked_sub(1 + shift)?,
                     _ => argument.parse::<usize>().ok()?,
                 };
-                super::overloads::written_type(
-                    list.get(argument + shift)?,
-                    self.names_first(record.file),
-                )
+                let last = list.last().filter(|last| last.starts_with("params "));
+                let taken = list.get(argument + shift).or(last)?;
+                let written = super::overloads::written_type(taken, self.names_first(record.file));
+                // `params Action<Row>[] actions` takes any number of them.
+                match written.strip_prefix("params ") {
+                    Some(list) => list
+                        .trim_end_matches('?')
+                        .strip_suffix("[]")
+                        .unwrap_or(list),
+                    None => written,
+                }
             };
             let variables = self.flow_called(around, callable, receiver.as_deref(), &forms);
             let home = (
@@ -2724,6 +2735,10 @@ impl Index<'_> {
         if name == "?" {
             return None;
         }
+        // The type arguments of a function tell overloads apart.
+        if arrays.is_empty() && matches!(name, "Action" | "Func" | "Predicate") {
+            return Some((Name::new(&value).as_str(), NONE));
+        }
         if arrays.is_empty() {
             return Some((Name::new(name).as_str(), class));
         }
@@ -2820,7 +2835,7 @@ mod tests {
             ("List<#7>", "stream", Some("Stream<#7>")),
             ("Stream<#7>", "map", None),
             ("#7[]", "Where", Some("#7[]")),
-            ("Dictionary<String,#7>", "Values", Some("IEnumerable<#7>")),
+            ("Dictionary<String,#7>", "Values", Some("ICollection<#7>")),
             (
                 "Dictionary<String,#7>",
                 "First",

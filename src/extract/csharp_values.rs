@@ -228,6 +228,8 @@ pub(super) fn add(path: &str, source: &str, spans: &Spans, facts: &mut Facts) {
                 found.push(words.binding(&scopes, at + 1, element, false, None));
             }
             "=" if words.at(at + 1) == ">" && words.joined(at) => {
+                let object = open.last().map(|open| open.at);
+                let object = object.filter(|&object| words.at(object) == "{");
                 if let Some(Open {
                     callee: Some(callee),
                     argument,
@@ -256,7 +258,7 @@ pub(super) fn add(path: &str, source: &str, spans: &Spans, facts: &mut Facts) {
                         let visible = Some(body.clone());
                         found.push(words.binding(&scopes, name, type_name, false, visible));
                     }
-                } else if let Some(stated) = words.lambda_type(at) {
+                } else if let Some(stated) = words.lambda_type(at, object) {
                     let body = words.body(at + 2);
                     for (index, name) in words.parameters(at).into_iter().enumerate() {
                         let type_name = format!(
@@ -1095,7 +1097,8 @@ impl<'t> Words<'t> {
 
     /// What tells the type of a lambda that no call takes: `@options.Loaded` of
     /// `options.Loaded += (row, count) =>`, `Action<Row>` of `Action<Row> run = row =>`.
-    fn lambda_type(&self, arrow: usize) -> Option<String> {
+    /// `object` is the bracket of the initializer around the lambda.
+    fn lambda_type(&self, arrow: usize, object: Option<usize>) -> Option<String> {
         let first = match self.at(arrow.checked_sub(1)?) {
             ")" => self.before(arrow - 1)?,
             _ => arrow - 1,
@@ -1127,6 +1130,26 @@ impl<'t> Words<'t> {
             }
             let path = from == 0 || self.at(from - 1) != ".";
             return (path && self.is_word(from)).then(|| format!("@{}", text(from, last)));
+        }
+        // `new Options<Row> { Read = row => .. }`
+        if sign > 2
+            && self.is_word(sign - 1)
+            && matches!(self.at(sign - 2), "{" | ",")
+            && let Some(object) = object
+        {
+            let mut end = object.checked_sub(1)?;
+            if self.at(end) == ")" {
+                end = self.before(end)?.checked_sub(1)?;
+            }
+            let mut start = end;
+            if self.at(end) == ">" {
+                start = self.before_types(end)?;
+            }
+            while start > 1 && self.at(start - 1) == "." && self.is_word(start - 2) {
+                start -= 2;
+            }
+            let made = self.is_word(start) && start > 0 && self.at(start - 1) == "new";
+            return made.then(|| format!("@new {}().{}", text(start, end), self.at(sign - 1)));
         }
         // The name, and the type in front of it.
         let last = sign.checked_sub(2).filter(|_| self.is_word(sign - 1))?;

@@ -184,7 +184,7 @@ impl Reader<'_> {
     /// either: `() => row.Go()`, `() => throw error`.
     fn gives(&self, arrow: usize, at: usize) -> Option<bool> {
         let code = &self.code;
-        let front = (arrow.saturating_sub(1)..=arrow).next()?;
+        let front = arrow.checked_sub(1)?;
         let first = match code.at(front) {
             ")" => code.partner[front] as usize,
             _ => front,

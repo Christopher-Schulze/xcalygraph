@@ -193,7 +193,11 @@ impl Index<'_> {
         let value = self
             .flow_receiver(file, imports, reference, before)
             .or_else(|| self.plain_receiver(file, imports, reference, qualifier))?;
-        let nullable = self.is_nullable(file, reference, qualifier);
+        let nullable = if qualifier.starts_with('(') {
+            Some(self.receiver_is_optional(file, imports, reference, qualifier))
+        } else {
+            self.is_nullable(file, reference, qualifier)
+        };
         let received = self.received((file, imports), &reference.name, value, nullable)?;
         let mut kept = received.kept.clone();
         // What may take the value counts only where a name led to it.

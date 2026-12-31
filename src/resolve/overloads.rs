@@ -7,7 +7,7 @@ use crate::domain::facts::{self, Ref, SymKind};
 use crate::domain::filetype::FileType;
 use crate::domain::graph::Confidence;
 use crate::extract::call_arguments::{
-    csharp_receiver, csharp_type, jvm_type, kotlin_form, number_type,
+    csharp_receiver, csharp_type, is_delegate, jvm_type, kotlin_form, number_type,
 };
 
 thread_local! {
@@ -46,6 +46,9 @@ struct Taking<'t> {
     variables: Vec<&'t str>,
     /// A parameter goes without an argument: an optional one or an empty list.
     spare: bool,
+    /// How near an extension of C# is to its receiver: 2 for the type itself or a type parameter,
+    /// 1 for a type above it, 0 for no extension and an unknown receiver.
+    receiver: u8,
 }
 
 impl Taking<'_> {
@@ -535,7 +538,17 @@ impl Index<'_> {
                     !csharp || types == 0 || self.takes_types((file, reference), forms_text, symbol)
                 })
                 .filter_map(|&symbol| {
-                    self.fit(file, imports, reference, &arguments, &names, symbol)
+                    let mut taking =
+                        self.fit(file, imports, reference, &arguments, &names, symbol)?;
+                    if csharp
+                        && let Argument::Type(name, _) = receiver
+                        && let Some(extended) =
+                            csharp_extended(self.header(symbol), &reference.name)
+                    {
+                        let same = name == extended || taking.variables.contains(&extended);
+                        taking.receiver = 1 + u8::from(same);
+                    }
+                    Some(taking)
                 })
                 .collect();
             // `[OverloadResolutionPriority(1)]`: only the highest ones take part.
@@ -1031,10 +1044,13 @@ impl Index<'_> {
         if theirs.fits.iter().enumerate().any(unseen) {
             return false;
         }
+        if ours.receiver < theirs.receiver {
+            return false;
+        }
         let own = self.symbols[ours.symbol as usize].file;
         let csharp = self.file_type(own) == Some(FileType::CSharp);
         let java = self.file_type(own) == Some(FileType::Java);
-        let (mut better, mut same) = (false, true);
+        let (mut better, mut same) = (ours.receiver > theirs.receiver, true);
         let fits = arguments.iter().zip(ours.fits.iter().zip(&theirs.fits));
         for (at, (argument, (left, right))) in fits.enumerate() {
             let equal = ours.same_type(theirs, at);
@@ -1395,6 +1411,10 @@ impl Index<'_> {
             let class = self.held_class(file, Some(imports), reference.scope, name);
             return self.nullable(name, class);
         }
+        if let Some(name) = form.strip_prefix('=').filter(|it| is_delegate(it)) {
+            let name = crate::domain::name::Name::new(&name.replace('&', ","));
+            return Argument::Type(name.as_str(), NONE);
+        }
         if let Some(name) = form.strip_prefix('=') {
             // `=Class<Row>`
             return Argument::Type(name.split('<').next().unwrap_or(name), NONE);
@@ -1414,6 +1434,21 @@ impl Index<'_> {
                 _ => Argument::Unknown,
             };
         };
+        if csharp && let Some(function) = self.named_method(file, reference, path) {
+            return function;
+        }
+        // `Action<Row> done` is no `Action`.
+        if csharp
+            && let Some(binding) =
+                self.binding(file, reference.scope, path, reference.line, reference.byte)
+            && binding.declared
+            && is_delegate(&binding.type_name)
+        {
+            let written = self.written_local(file, binding);
+            let written = written.as_deref().unwrap_or(&binding.type_name);
+            let written = crate::domain::name::Name::new(written.trim_end_matches('?'));
+            return Argument::Type(written.as_str(), NONE);
+        }
         let value = self.path_value(file, imports, reference, path, marked);
         #[cfg(any(
             feature = "lang-java",
@@ -1442,6 +1477,28 @@ impl Index<'_> {
             return Argument::Function(None);
         }
         value
+    }
+
+    /// A method of the class around a call of C# that is handed on by its name, with the number of
+    /// its parameters where all of the name have as many.
+    fn named_method(&self, file: u32, reference: &Ref, name: &str) -> Option<Argument<'static>> {
+        let plain = name.chars().all(|ch| ch.is_alphanumeric() || ch == '_');
+        if !plain
+            || self
+                .binding(file, reference.scope, name, reference.line, reference.byte)
+                .is_some()
+        {
+            return None;
+        }
+        let methods = self.enclosing_members(file, reference.scope, name);
+        let mut counts = methods.iter().map(|&method| {
+            let symbol = &self.symbols[method as usize];
+            let callable = symbol.kind == SymKind::Method;
+            callable.then(|| csharp_parameters(self.header(method), name).map(|list| list.len()))
+        });
+        let first = counts.next()??;
+        let same = counts.all(|count| count == Some(first));
+        Some(Argument::Function(first.filter(|_| same)))
     }
 
     /// The value of `store.rows()[0].name`; a `marked` one can be nothing.
@@ -1686,6 +1743,23 @@ impl Index<'_> {
         if types.len() == 1 { types[0] } else { NONE }
     }
 
+    /// Whether a receiver without a name can be nothing: `(int?)null`.
+    #[cfg(feature = "lang-csharp")]
+    pub(super) fn receiver_is_optional(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        qualifier: &str,
+    ) -> bool {
+        let form = csharp_receiver(qualifier);
+        form.ends_with('?')
+            && matches!(
+                self.argument(file, imports, reference, &form),
+                Argument::Nullable(..)
+            )
+    }
+
     /// The type of a receiver without steps: `int` of `3`.
     #[cfg(feature = "lang-csharp")]
     pub(super) fn receiver_name(
@@ -1909,6 +1983,7 @@ impl Index<'_> {
             types,
             variables: own.clone(),
             spare,
+            receiver: 0,
         };
         let Some(parameters) = parameters else {
             let unseen = vec![(UNSEEN, candidate.signature.as_str()); arguments.len()];
@@ -2208,9 +2283,22 @@ impl Index<'_> {
             _ => {
                 let name = simple(bound.split('<').next().unwrap_or(bound));
                 if let Argument::Type(given, NONE) = argument
+                    && *given == "String"
                     && matches!(
                         name,
-                        "IComparable" | "IEquatable" | "IFormattable" | "ISpanFormattable"
+                        "IFormattable" | "ISpanFormattable" | "IUtf8SpanFormattable" | "INumber"
+                    )
+                {
+                    return Some(false);
+                }
+                if let Argument::Type(given, NONE) = argument
+                    && matches!(
+                        name,
+                        "IComparable"
+                            | "IEquatable"
+                            | "IFormattable"
+                            | "ISpanFormattable"
+                            | "IUtf8SpanFormattable"
                     )
                     && (DATES.contains(given)
                         || csharp_wider(given).is_some() && !matches!(*given, "char" | "boolean"))
@@ -2388,9 +2476,24 @@ impl Index<'_> {
         // No list of the platform but an array becomes a span.
         if csharp
             && matches!(parameter, "Span" | "ReadOnlySpan")
-            && matches!(given, "IEnumerable" | "List" | "Dictionary" | "HashSet")
+            && !given.ends_with("[]")
+            && (given != "String" || parameter == "Span")
+            && !matches!(given, "Span" | "ReadOnlySpan")
+            && is_platform(given)
         {
             return None;
+        }
+        // `Action<Row>` is neither an `Action` nor an `Action<Row, int>`.
+        if csharp && is_delegate(given) && (delegate(parameter).is_some() || given.contains('<')) {
+            let same = given.split('<').next() == parameter.split('<').next()
+                && (delegate(given) == delegate(parameter)
+                    || !given.contains('<') && given != "Action");
+            let any = matches!(parameter, "Object" | "?" | "Delegate" | "MulticastDelegate");
+            return if same {
+                Some(SAME)
+            } else {
+                any.then_some(POSSIBLE)
+            };
         }
         // Nothing but a function becomes a delegate.
         let head = parameter.split('<').next().unwrap_or(parameter);
@@ -3073,6 +3176,7 @@ fn is_platform(name: &str) -> bool {
                 | "Triple"
                 | "Unit"
                 | "Uri"
+                | "Version"
                 | "Void"
         )
 }
@@ -3227,6 +3331,16 @@ fn platform_result(class: &str, step: &str) -> Option<&'static str> {
                 Some(if class == "int" { "int" } else { "long" })
             }
             (_, "Count") if is_list(class) => Some("int"),
+            (
+                "double" | "float",
+                "NaN" | "PositiveInfinity" | "NegativeInfinity" | "Epsilon" | "MaxValue"
+                | "MinValue",
+            ) => Some(if class == "double" { "double" } else { "float" }),
+            ("decimal", "MaxValue" | "MinValue" | "One" | "Zero" | "MinusOne") => Some("decimal"),
+            ("byte", "MaxValue" | "MinValue") => Some("byte"),
+            ("short", "MaxValue" | "MinValue") => Some("short"),
+            ("uint", "MaxValue" | "MinValue") => Some("uint"),
+            ("ulong", "MaxValue" | "MinValue") => Some("ulong"),
             ("Math", "PI" | "E") => Some("double"),
             ("Console", "Out" | "Error") => Some("TextWriter"),
             ("Encoding", "UTF8" | "ASCII" | "Unicode" | "Default" | "Latin1") => Some("Encoding"),

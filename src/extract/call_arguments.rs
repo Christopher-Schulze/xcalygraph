@@ -65,7 +65,7 @@ impl Reader {
 /// variables, fields and calls, `null`, `->` for a lambda or method reference (`->2` with its
 /// parameters) and `?` for anything else. `a|b` is one of both (`c ? a : b`), `+a+b` the result
 /// of an arithmetic operator. `=#5` is a number of C# or Kotlin with its value, `@n?` a variable
-/// of C# that is declared as `int? n`, `@n??` one that `??` follows. `name:` in front of a form is
+/// of C# that is declared as `int? n`, `=Func<A&B>` a function, `@n??` one that `??` follows. `name:` in front of a form is
 /// the parameter that a named argument picks, `<2>` in front of all forms counts the type
 /// arguments of a C# call, `<1 Row>` names them. `made` has the classes of `new(..)` by its place. `=Class<Row>` is `Row.class`.
 pub(super) fn add(
@@ -440,13 +440,16 @@ pub(super) fn add_names(
     let test = if csharp { " is " } else { " instanceof " };
     // Where the name starts, its type, where it is seen.
     let mut names: Vec<(usize, &str, String, std::ops::Range<usize>)> = Vec::new();
-    for mark in ["catch", test, "case "] {
+    for mark in ["catch", test, "case ", "for"] {
+        if mark == "for" && !csharp {
+            continue;
+        }
         for at in texts.marks(source, mark) {
             if mark != test && source[..at].ends_with(is_word) {
                 continue;
             }
             let rest = source[at + mark.len()..].trim_start();
-            let rest = if mark == "catch" {
+            let rest = if matches!(mark, "catch" | "for") {
                 rest.strip_prefix('(')
             } else {
                 Some(rest)
@@ -460,6 +463,12 @@ pub(super) fn add_names(
                 "catch" => next.strip_prefix(')').and_then(|next| {
                     let block = &next[next.find('{')?..];
                     Some(only(from..source.len() - block.len() + brackets(block)?))
+                }),
+                // `for (long i = 0; i < size; i++) rows.Add(i);`
+                "for" => (class != "var" && next.starts_with(['=', ',', ';'])).then(|| {
+                    let open = at + source[at..].find('(').unwrap_or_default();
+                    let body = open + brackets(&source[open..]).unwrap_or_default();
+                    only(from..body + statement(&source[body..], 0))
                 }),
                 "case " => ["->", "=>", ":", "when", "&&"]
                     .iter()
@@ -2025,6 +2034,25 @@ fn csharp_form(argument: &str, reader: Reader) -> String {
     {
         return reader.part(rest);
     }
+    if first == "default" && rest.starts_with('(') && brackets(rest) == Some(rest.len()) {
+        let name = rest[1..rest.len() - 1].trim();
+        let plain = name
+            .chars()
+            .all(|ch| is_word(ch) || matches!(ch, '.' | '?'));
+        if is_delegate(name) {
+            // A comma separates the forms.
+            let name = name
+                .trim_end_matches('?')
+                .replace(',', "&")
+                .replace(' ', "");
+            return known(&name);
+        }
+        return if plain {
+            csharp_known(name)
+        } else {
+            "?".to_owned()
+        };
+    }
     if let Some(form) = operation(text, reader) {
         return match form.strip_prefix('=') {
             Some(name) if !name.contains('|') => csharp_known(name),
@@ -2043,6 +2071,17 @@ fn csharp_form(argument: &str, reader: Reader) -> String {
     }
     if first == "typeof" && rest.starts_with('(') && brackets(rest) == Some(rest.len()) {
         return known("Type");
+    }
+    // `"a,b"u8` and `"a,b"u8.ToArray()`
+    if text.starts_with('"')
+        && let Some(end) = quoted(text, 0)
+        && let Some(rest) = text[end..].strip_prefix("u8")
+    {
+        return match rest.trim() {
+            "" => known("ReadOnlySpan"),
+            ".ToArray()" => known("byte[]"),
+            _ => "?".to_owned(),
+        };
     }
     // `typeof(Row).FullName!`
     if first == "typeof"
@@ -2132,6 +2171,12 @@ pub(crate) fn csharp_type(name: &str) -> &str {
         "Char" => "char",
         _ => name,
     }
+}
+
+/// Whether a type is a function of .NET, whose type arguments tell overloads apart.
+pub(crate) fn is_delegate(name: &str) -> bool {
+    let head = name.split('<').next().unwrap_or(name).trim_end();
+    matches!(head, "Action" | "Func" | "Predicate")
 }
 
 /// The form of a type of C#: `=Object[]` of `object[]`.
