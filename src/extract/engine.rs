@@ -7294,6 +7294,10 @@ fn without_annotations(signature: &str) -> &str {
         }) else {
             return rest;
         };
+        // This one decides which overload a call runs.
+        if rest[..end].contains("OverloadResolutionPriority(") {
+            return rest;
+        }
         rest = rest[end + 1..].trim_start();
     }
     while let Some(annotation) = rest.strip_prefix('@') {

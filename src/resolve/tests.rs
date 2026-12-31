@@ -194,6 +194,63 @@ fn golden_edges_match() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// `//= first second` behind a line names the lines that its calls go to, each of which ends with
+/// `//@first`: the golden files do not tell overloads apart.
+#[cfg(feature = "lang-csharp")]
+#[test]
+fn marked_calls_go_to_their_overloads() -> Result<(), Box<dyn std::error::Error>> {
+    let case = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/resolve/csharp-made-and-received");
+    let graph = graph_of(&case)?;
+    let (mut labels, mut marks) = (BTreeMap::new(), Vec::new());
+    for (path, content) in read_sources(&case)? {
+        for (at, text) in String::from_utf8(content)?.lines().enumerate() {
+            let line = at as u32 + 1;
+            if let Some((_, label)) = text.split_once("//@") {
+                labels.insert(label.trim().to_owned(), (path.clone(), line));
+            }
+            if let Some((_, wanted)) = text.split_once("//= ") {
+                let wanted: Vec<String> = wanted.split_whitespace().map(str::to_owned).collect();
+                marks.push((path.clone(), line, wanted));
+            }
+        }
+    }
+    assert!(marks.len() > 130, "{} marks", marks.len());
+    let place = |symbol: u32| {
+        let symbol = &graph.symbols[symbol as usize];
+        (graph.files[symbol.file as usize].path.clone(), symbol.line)
+    };
+    let mut wrong = Vec::new();
+    for (path, line, wanted) in marks {
+        let wanted: Vec<_> = wanted
+            .iter()
+            .map(|label| labels.get(label).ok_or(format!("no line has {label}")))
+            .collect::<Result<_, _>>()?;
+        let calls = graph.edges.iter().filter(|edge| {
+            let source = graph.symbols.get(edge.source as usize);
+            matches!(edge.kind, EdgeKind::Calls | EdgeKind::Tests)
+                && source.is_some_and(|source| {
+                    graph.files[source.file as usize].path == path
+                        && (source.line..=source.end_line).contains(&line)
+                })
+        });
+        let calls: Vec<_> = calls.map(|edge| (edge.line, place(edge.target))).collect();
+        for wanted in &wanted {
+            // The graph keeps one line of a caller for each target.
+            if !calls.iter().any(|(_, target)| target == *wanted) {
+                wrong.push(format!("{path}:{line} misses {wanted:?}"));
+            }
+        }
+        for (_, target) in calls.iter().filter(|(at, _)| *at == line) {
+            if !wanted.contains(&target) {
+                wrong.push(format!("{path}:{line} has {target:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
 #[test]
 fn derived_bytes_are_identical_across_thread_counts() -> Result<(), Box<dyn std::error::Error>> {
     let single = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;

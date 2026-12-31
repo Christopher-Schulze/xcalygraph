@@ -16,6 +16,8 @@ pub(super) fn add(language: FileType, text: &str, facts: &mut Facts) {
     let code = match language {
         #[cfg(feature = "lang-java")]
         FileType::Java => Paired::new(text, Lexer::new_java(bytes)),
+        #[cfg(feature = "lang-csharp")]
+        FileType::CSharp => Paired::new(text, Lexer::new_cs(bytes)),
         _ => Paired::new(text, Lexer::new(bytes)),
     };
     let reader = Reader { code, language };
@@ -53,6 +55,20 @@ pub(super) fn add(language: FileType, text: &str, facts: &mut Facts) {
         let Some((callee, place)) = reader.taker(first) else {
             continue;
         };
+        // The lambda in `options => options.Read = row => 1` is no argument itself.
+        if reader.code.at(at) == ">" && !reader.is_argument(first) {
+            continue;
+        }
+        if language == FileType::CSharp
+            && let Some(gives) = reader.gives(first, at + 1)
+        {
+            lines.push_str(&format!(
+                "{}\t{}{place}\t{}\n",
+                reader.code.start(callee),
+                facts::LAMBDA_GIVES,
+                u8::from(gives),
+            ));
+        }
         let value = if reader.code.at(at) == ":" {
             reader.reference(at)
         } else {
@@ -148,6 +164,111 @@ impl Reader<'_> {
             }
         }
         None
+    }
+
+    /// Whether the lambda with its arrow at a place is a whole argument, after a name or a cast.
+    fn is_argument(&self, arrow: usize) -> bool {
+        let Some(last) = arrow.checked_sub(1) else {
+            return false;
+        };
+        let first = match self.code.at(last) {
+            ")" => self.code.partner[last] as usize,
+            _ => last,
+        };
+        let before = |at: usize| at.checked_sub(1).map_or("", |at| self.code.at(at));
+        let first = first - usize::from(matches!(before(first), "async" | "static"));
+        matches!(before(first), "(" | "," | ":" | ")")
+    }
+
+    /// Whether the lambda of C# with its body at `at` gives a value; nothing where the body can be
+    /// either: `() => row.Go()`, `() => throw error`.
+    fn gives(&self, arrow: usize, at: usize) -> Option<bool> {
+        let code = &self.code;
+        let front = (arrow.saturating_sub(1)..=arrow).next()?;
+        let first = match code.at(front) {
+            ")" => code.partner[front] as usize,
+            _ => front,
+        };
+        if first > 0 && code.at(first - 1) == "async" {
+            return None;
+        }
+        if code.at(at) == "{" {
+            let end = code.behind(at);
+            let mut inner = at + 1;
+            let mut thrown = false;
+            while inner < end {
+                match code.at(inner) {
+                    "return" => return Some(code.at(inner + 1) != ";"),
+                    "throw" => thrown = true,
+                    // The body of another lambda or local function.
+                    "{" if code.at(inner - 1) == ">" || code.at(inner - 1) == ")" => {
+                        let control = code.at(inner - 1) == ")" && {
+                            let open = code.partner[inner - 1] as usize;
+                            open > 0
+                                && matches!(
+                                    code.at(open - 1),
+                                    "if" | "for"
+                                        | "foreach"
+                                        | "while"
+                                        | "switch"
+                                        | "using"
+                                        | "lock"
+                                        | "catch"
+                                        | "fixed"
+                                )
+                        };
+                        if !control {
+                            inner = code.behind(inner);
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+                inner += 1;
+            }
+            return (!thrown).then_some(false);
+        }
+        let mut end = at;
+        while end < code.count() && !matches!(code.at(end), "," | ")" | ";" | "}") {
+            // `row.Count = 1`, `count++` and calls stand as statements too.
+            let sign = code.at(end);
+            let assigns = sign == "="
+                && code.at(end + 1) != "="
+                && code.at(end + 1) != ">"
+                && !matches!(code.at(end - 1), "=" | "!" | "<" | ">");
+            if assigns || matches!(sign, "throw" | "await" | "new") || end > at + LONGEST {
+                return None;
+            }
+            end = if code.opens(end) {
+                code.behind(end)
+            } else {
+                end + 1
+            };
+        }
+        let last = code.at(end.checked_sub(1)?);
+        let steps = matches!(last, "+" | "-");
+        let calls = last == ")" && !self.has_operator(at, end);
+        (end > at && !steps && !calls).then_some(true)
+    }
+
+    /// Whether an operator joins two values between two places: `a.B() + 1`, `a && b`.
+    fn has_operator(&self, at: usize, end: usize) -> bool {
+        let code = &self.code;
+        let mut at = at;
+        while at < end {
+            if matches!(
+                code.at(at),
+                "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "=" | "is" | "as"
+            ) {
+                return true;
+            }
+            at = if code.opens(at) {
+                code.behind(at)
+            } else {
+                at + 1
+            };
+        }
+        false
     }
 
     /// The value behind the arrow in front of `at`: an expression or `{ return row; }`.
@@ -293,6 +414,36 @@ mod tests {
     }
 
     #[test]
+    fn lambdas_of_csharp_tell_whether_they_give_a_value() {
+        for (body, expected) in [
+            ("1", Some(true)),
+            ("b.C", Some(true)),
+            ("b.C() + 1", Some(true)),
+            ("b == 1", Some(true)),
+            ("{ return b; }", Some(true)),
+            ("{ if (b) { return 1; } throw d; }", Some(true)),
+            ("{ }", Some(false)),
+            ("{ b.C(); }", Some(false)),
+            ("{ if (b) return; b.C(); }", Some(false)),
+            ("{ e.F(g => { return g; }); }", Some(false)),
+            // They stand as a statement and as a value.
+            ("b.C()", None),
+            ("b.C = 1", None),
+            ("b++", None),
+            ("new B()", None),
+            ("throw b", None),
+            ("{ throw b; }", None),
+        ] {
+            let read = read(FileType::CSharp, &format!("a.F(b => {body});"));
+            let first = read.lines().find(|line| line.starts_with("2\t=>!"));
+            let gives = first.map(|line| line.ends_with('1'));
+            assert_eq!(gives, expected, "{body}: {read}");
+        }
+        assert!(!read(FileType::CSharp, "a.F(async b => { });").contains("=>!"));
+        assert!(!read(FileType::Java, "a.f(b -> 1);").contains("=>!"));
+    }
+
+    #[test]
     fn values_of_lambdas_stand_by_their_call() {
         for (language, text, expected) in [
             (FileType::Java, "a.map(b -> b.c());", "2\t=>0\t11:1:b.c()\n"),
@@ -305,7 +456,7 @@ mod tests {
             (
                 FileType::CSharp,
                 "a.F<B>(b => b?.C!.D[0]);",
-                "2\t=>0\t12:1:b.C.D[]\n",
+                "2\t=>!0\t1\n2\t=>0\t12:1:b.C.D[]\n",
             ),
             (
                 FileType::CSharp,

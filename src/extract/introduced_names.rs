@@ -92,6 +92,8 @@ pub(super) fn add(language: FileType, text: &str, spans: &Spans, facts: &mut Fac
         FileType::Kotlin => Paired::new(text, Lexer::new_kt(bytes)),
         #[cfg(feature = "lang-swift")]
         FileType::Swift => Paired::new(text, Lexer::new_sw(bytes)),
+        #[cfg(feature = "lang-csharp")]
+        FileType::CSharp => Paired::new(text, Lexer::new_cs(bytes)),
         _ => Paired::new(text, Lexer::new(bytes)),
     };
     let names = Names::new(code, language);
@@ -1188,6 +1190,8 @@ mod tests {
             FileType::Kotlin => Lexer::new_kt(bytes),
             FileType::Swift => Lexer::new_sw(bytes),
             FileType::Cpp => Lexer::new_c(bytes),
+            #[cfg(feature = "lang-csharp")]
+            FileType::CSharp => Lexer::new_cs(bytes),
             _ => Lexer::new(bytes),
         };
         Names::new(Paired::new(text, lexer), language)

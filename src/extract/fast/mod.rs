@@ -26,7 +26,7 @@ mod c_tokens;
 #[cfg(feature = "lang-csharp")]
 pub mod csharp;
 #[cfg(feature = "lang-csharp")]
-pub(super) mod csharp_tokens;
+pub(in crate::extract) mod csharp_tokens;
 #[cfg(feature = "lang-dart")]
 pub mod dart;
 #[cfg(feature = "lang-dart")]

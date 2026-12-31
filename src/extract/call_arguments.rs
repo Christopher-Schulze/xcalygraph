@@ -67,13 +67,14 @@ impl Reader {
 /// of an arithmetic operator. `=#5` is a number of C# or Kotlin with its value, `@n?` a variable
 /// of C# that is declared as `int? n`, `@n??` one that `??` follows. `name:` in front of a form is
 /// the parameter that a named argument picks, `<2>` in front of all forms counts the type
-/// arguments of a C# call, `<1 Row>` names them. `=Class<Row>` is `Row.class`.
+/// arguments of a C# call, `<1 Row>` names them. `made` has the classes of `new(..)` by its place. `=Class<Row>` is `Row.class`.
 pub(super) fn add(
     file_type: FileType,
     source: &str,
     texts: &Texts,
     spans: &Spans,
     facts: &mut Facts,
+    made: &[(u32, String)],
 ) {
     let reader = Reader::new(file_type);
     // `rows.each(1) { row -> }` passes the lambda behind the brackets as the last argument.
@@ -92,14 +93,34 @@ pub(super) fn add(
         arrays.type_fields(&mut facts.fields, file_type == FileType::CSharp);
     }
     for reference in &mut facts.refs {
-        if reference.kind != RefKind::Call
-            || reference.byte == NO_BYTE
-            || usize::from(reference.arity) > ARGUMENTS
+        if reference.kind != RefKind::Call || reference.byte == NO_BYTE {
+            continue;
+        }
+        // `new Store<Row> { Name = "a" }`
+        if csharp
+            && reference.arity == facts::NO_ARITY
+            && let Some(rest) = source.get(reference.byte as usize + reference.name.len()..)
+            && rest.starts_with('<')
+            && let Some(end) = group(rest)
         {
+            let types = type_arguments(
+                &format!("{}{}(", reference.name, &rest[..end]),
+                &reference.name,
+            );
+            if !types.is_empty() {
+                lines.push_str(&format!("{}\t<{types}>\n", reference.byte));
+            }
+        }
+        if usize::from(reference.arity) > ARGUMENTS {
             continue;
         }
         let rest = source.get(reference.byte as usize..);
-        if let Some(next) = rest.and_then(|rest| next_call(rest, &reference.name)) {
+        let made = made
+            .binary_search_by_key(&reference.byte, |(byte, _)| *byte)
+            .ok()
+            .map(|at| made[at].1.as_str());
+        let name = made.map_or(&*reference.name, |_| "new");
+        if let Some(next) = rest.and_then(|rest| next_call(rest, name)) {
             let call = reference.byte as usize + next;
             chains.push_str(&format!("{call}\t{}\n", reference.byte));
         }
@@ -107,14 +128,17 @@ pub(super) fn add(
         if trailing
             && !reference.name.starts_with(char::is_uppercase)
             && rest
-                .and_then(|rest| opening(rest, &reference.name))
+                .and_then(|rest| opening(rest, name))
                 .is_some_and(takes_block)
         {
             reference.arity += 1;
         }
-        let types = rest
-            .filter(|_| csharp)
-            .map_or_else(String::new, |rest| type_arguments(rest, &reference.name));
+        let types = match made {
+            Some(class) => type_arguments(&format!("{class}("), &reference.name),
+            None => rest
+                .filter(|_| csharp)
+                .map_or_else(String::new, |rest| type_arguments(rest, name)),
+        };
         if reference.arity == 0 {
             if !types.is_empty() {
                 lines.push_str(&format!("{}\t<{types}>\n", reference.byte));
@@ -122,7 +146,7 @@ pub(super) fn add(
             continue;
         }
         let forms = rest
-            .and_then(|rest| opening(rest, &reference.name))
+            .and_then(|rest| opening(rest, name))
             .and_then(|rest| arguments(rest, reader));
         let mut forms = match forms {
             Some(forms) => forms,
@@ -311,7 +335,8 @@ fn bounds(text: &str, name: &str) -> Option<String> {
     })?;
     let open = list_open(near, name)?;
     let behind = open + brackets(near.get(open..end)?)?;
-    let clause = near.get(behind..end)?.trim();
+    let clause = super::engine::without_directives(near.get(behind..end)?);
+    let clause = clause.trim();
     clause
         .starts_with("where ")
         .then(|| facts::normalize_space(clause))
@@ -390,7 +415,14 @@ fn list_open(text: &str, name: &str) -> Option<usize> {
                 && !text[..at].ends_with(is_word)
                 && text[end..].trim_start().starts_with(['(', '<', '['])
         })?;
-    Some(skipped + end + text[end..].find('(')?)
+    // `Load<[Known(Rows)] T>(..)`
+    let types = if text[end..].starts_with('<') {
+        group(&text[end..]).unwrap_or_default()
+    } else {
+        0
+    };
+    let behind = end + types;
+    Some(skipped + behind + text[behind..].find('(')?)
 }
 
 /// Adds a binding for each name that a handler or a test of a type declares: `catch (Row row)`,
@@ -799,7 +831,7 @@ fn end_at(text: &str, marks: &[u8]) -> usize {
         at += match bytes[at] {
             byte if marks.contains(&byte) => return at,
             b'/' => blank(&text[at..]).max(1),
-            b'"' | b'\'' => string(&text[at..]).unwrap_or(1),
+            b'"' | b'\'' => quoted(text, at).unwrap_or(1),
             b'(' | b'[' | b'{' => brackets(&text[at..]).unwrap_or(1),
             _ => 1,
         };
@@ -1214,7 +1246,7 @@ fn items(text: &str) -> Option<Vec<&str>> {
     let (mut parts, mut start, mut at) = (Vec::new(), 0, 0);
     while at < bytes.len() {
         at += match bytes[at] {
-            b'"' | b'\'' => string(&text[at..])?,
+            b'"' | b'\'' => quoted(text, at)?,
             b'(' | b'[' | b'{' => brackets(&text[at..])?,
             b'<' => angle(&text[at..]).unwrap_or(1),
             b',' => {
@@ -1277,7 +1309,7 @@ fn group(text: &str) -> Option<usize> {
                 }
             }
             b'"' | b'\'' => {
-                at += string(&text[at..])?;
+                at += quoted(text, at)?;
                 continue;
             }
             b';' => return None,
@@ -1307,6 +1339,35 @@ fn string(text: &str) -> Option<usize> {
     None
 }
 
+/// The length of the text whose first quote stands at a place, also of `@"C:\"` and `$"{a["b"]}"`
+/// of C#, which can go over several lines.
+fn quoted(text: &str, at: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let before = |steps: usize| at.checked_sub(steps).map_or(0, |at| bytes[at]);
+    if bytes[at] != b'"' || !matches!(before(1), b'@' | b'$') || text[at..].starts_with("\"\"\"\n")
+    {
+        return string(&text[at..]);
+    }
+    let whole = before(1) == b'@' || before(2) == b'@';
+    let filled = before(1) == b'$' || before(2) == b'$';
+    if !filled {
+        return Some(verbatim(&text[at..]));
+    }
+    let mut end = at + 1;
+    while end < bytes.len() {
+        end += match bytes[end] {
+            b'"' if whole && bytes.get(end + 1) == Some(&b'"') => 2,
+            b'"' => return Some(end + 1 - at),
+            b'\\' if !whole => 2,
+            b'\n' if !whole => return None,
+            b'{' if bytes.get(end + 1) == Some(&b'{') => 2,
+            b'{' => brackets(&text[end..])?,
+            _ => 1,
+        };
+    }
+    None
+}
+
 /// Whether a block follows the arguments on the same line: `rows.fold(1) { a, b -> a }`.
 fn takes_block(inside: &str) -> bool {
     let Some(end) = group_end(inside) else {
@@ -1324,7 +1385,7 @@ fn group_end(inside: &str) -> Option<usize> {
     while at < bytes.len() {
         at += match bytes[at] {
             b')' => return Some(at + 1),
-            b'"' | b'\'' => string(&inside[at..])?,
+            b'"' | b'\'' => quoted(inside, at)?,
             b'(' | b'[' | b'{' => brackets(&inside[at..])?,
             b'/' if bytes.get(at + 1) == Some(&b'/') => memchr::memchr(b'\n', &bytes[at..])?,
             _ => 1,
@@ -1342,7 +1403,7 @@ fn arguments(text: &str, reader: Reader) -> Option<Vec<String>> {
     while at < bytes.len() {
         match bytes[at] {
             b'"' | b'\'' => {
-                at += string(&text[at..])?;
+                at += quoted(text, at)?;
                 continue;
             }
             b'(' | b'[' | b'{' => {
@@ -1422,7 +1483,7 @@ fn brackets(text: &str) -> Option<usize> {
                 }
             }
             b'"' | b'\'' => {
-                at += string(&text[at..])?;
+                at += quoted(text, at)?;
                 continue;
             }
             b'/' if bytes.get(at + 1) == Some(&b'/') => {
@@ -1457,7 +1518,7 @@ fn operators(text: &str) -> Option<Vec<(usize, &'static str)>> {
         let rest = &text[at..];
         match bytes[at] {
             b'"' | b'\'' => {
-                at += string(rest)?;
+                at += quoted(text, at)?;
                 operand = true;
                 continue;
             }
@@ -2025,15 +2086,16 @@ fn csharp_form(argument: &str, reader: Reader) -> String {
         // `new Row { Name = "a" }`, but not `new Row[] { a }`
         return primary(&format!("{}()", text[..open].trim_end()), reader);
     }
-    let digits = text.trim_end_matches(['u', 'U', 'l', 'L']);
-    let suffix = &text[digits.len()..];
+    let number = text.trim_start_matches(['-', '+', ' ']);
+    let digits = number.trim_end_matches(['u', 'U', 'l', 'L']);
+    let suffix = &number[digits.len()..];
     if digits.starts_with(|ch: char| ch.is_ascii_digit())
         && suffix.len() == 2
         && suffix.contains(['u', 'U'])
     {
         return known("ulong");
     }
-    if text.starts_with(|ch: char| ch.is_ascii_digit()) && text.ends_with(['m', 'M', 'u', 'U']) {
+    if number.starts_with(|ch: char| ch.is_ascii_digit()) && text.ends_with(['m', 'M', 'u', 'U']) {
         return known(if text.ends_with(['m', 'M']) {
             "decimal"
         } else {
@@ -2074,6 +2136,9 @@ pub(crate) fn csharp_type(name: &str) -> &str {
 
 /// The form of a type of C#: `=Object[]` of `object[]`.
 fn csharp_known(name: &str) -> String {
+    if let Some(plain) = name.strip_suffix('?') {
+        return csharp_known(plain) + "?";
+    }
     let plain = name.trim_end_matches("[]");
     format!("={}{}", csharp_type(plain), &name[plain.len()..])
 }
@@ -2251,8 +2316,15 @@ fn primary(text: &str, reader: Reader) -> String {
         let cast = is_path(name)
             && value.starts_with(|ch: char| is_word(ch) || matches!(ch, '(' | '"' | '\'' | '@'));
         return if cast {
+            // `(int?)null` of C# can be nothing.
+            let optional = reader.file_type == FileType::CSharp && inner.ends_with('?');
+            let mark = if optional && array.is_empty() {
+                "?"
+            } else {
+                ""
+            };
             known(&format!(
-                "{}{array}",
+                "{}{array}{mark}",
                 name.rsplit('.').next().unwrap_or(name)
             ))
         } else {
@@ -2326,7 +2398,7 @@ mod tests {
             ),
             (
                 "f(new Row(a => a.b = 1), \"is it? no!\", new { A = 1 }, (Row?)null, b!)",
-                "=Row,=String,=new,=Row,@b",
+                "=Row,=String,=new,=Row?,@b",
             ),
             (
                 "f((object?[]?)null, a is Row b, a.Get<B>(c), (string s, int i) => 1)",

@@ -407,6 +407,56 @@ impl Index<'_> {
         if csharp && open.iter().any(told) {
             open.retain(told);
         }
+        if csharp {
+            // `void ILog.Write(string text)` is what runs for an `ILog`, and only for it.
+            let parent = |symbol: u32| self.symbols[symbol as usize].parent;
+            let through = open.iter().any(|&symbol| {
+                let class = parent(symbol);
+                class != NONE && self.symbols[class as usize].kind == SymKind::Iface
+            });
+            let stated =
+                |symbol: u32| before_name(self.header(symbol), &reference.name).ends_with('.');
+            let all = open.clone();
+            open.retain(|&symbol| {
+                stated(symbol) == through
+                    || !all
+                        .iter()
+                        .any(|&other| parent(other) == parent(symbol) && stated(other) == through)
+            });
+            // `Run(() => 1)` is no `Run(Action done)`.
+            for (at, argument) in arguments.iter().enumerate() {
+                if !matches!(argument, Argument::Function(_)) || names[at].is_some() {
+                    continue;
+                }
+                let Some(gives) = self.lambda_gives(file, reference.byte, at) else {
+                    continue;
+                };
+                let fits = |symbol: &u32| {
+                    let list = parameter_list(self.header(*symbol), &reference.name, false);
+                    let list = list.unwrap_or_default();
+                    let extension = list.first().is_some_and(|first| first.starts_with("this "))
+                        && !self.names_class_of(reference, *symbol);
+                    let taken = list.get(at + usize::from(extension));
+                    let taken = taken.map_or("", |taken| written_type(taken, false));
+                    match taken
+                        .split('<')
+                        .next()
+                        .unwrap_or(taken)
+                        .trim_end_matches('?')
+                    {
+                        "Action" => !gives,
+                        "Func" | "Predicate" | "Expression" => gives,
+                        _ => true,
+                    }
+                };
+                if open.iter().any(fits) {
+                    open.retain(fits);
+                }
+            }
+            if types == 0 {
+                self.retain_agreeing((file, imports, reference), &arguments, &names, &mut open);
+            }
+        }
         // `Read(text, out var row)` needs an `out` parameter there, and one needs the word.
         let handed = |symbol: &u32| self.hands_over(reference, *symbol, &forms, &names);
         if csharp && open.iter().any(handed) {
@@ -429,8 +479,11 @@ impl Index<'_> {
             return None;
         }
         let owner = |symbol: u32| {
+            let class = self.symbols[symbol as usize].parent;
+            // The parts of a `partial` class are one.
+            let parts = self.dotnet_parts.get(&class);
             (
-                self.symbols[symbol as usize].parent,
+                parts.map_or(class, |parts| parts[0]),
                 self.owner_name(symbol),
             )
         };
@@ -478,6 +531,9 @@ impl Index<'_> {
                         .is_some()
                     })
                 })
+                .filter(|&&symbol| {
+                    !csharp || types == 0 || self.takes_types((file, reference), forms_text, symbol)
+                })
                 .filter_map(|&symbol| {
                     self.fit(file, imports, reference, &arguments, &names, symbol)
                 })
@@ -516,12 +572,34 @@ impl Index<'_> {
                     likely |= best.is_some();
                     best
                 });
+            // The method that an `override` replaces counts where its class declares it, beside the
+            // other ones there.
+            let best = best.map(|best| {
+                let overrides = csharp
+                    && before_name(self.header(best), &reference.name)
+                        .split_whitespace()
+                        .any(|word| word == "override");
+                if !overrides {
+                    return best;
+                }
+                let above = self.methods_above(first);
+                let above: Vec<Taking<'_>> = above
+                    .iter()
+                    .filter(|&&method| self.takes(method, reference.arity))
+                    .filter_map(|&method| {
+                        self.fit(file, imports, reference, &arguments, &names, method)
+                    })
+                    .collect();
+                let own = fitting.iter().filter(|taking| taking.symbol == best);
+                let together: Vec<&Taking<'_>> = own.chain(&above).collect();
+                self.best(place, &arguments, &together, false)
+                    .unwrap_or(best)
+            });
             match best {
                 Some(best) => kept.push((best, confidence)),
                 None if fitting.is_empty() => {
                     // `Visit(node)` beside `override Visit(Leaf leaf)` runs the method above.
-                    let above =
-                        self.inherited_method(file, imports, reference, &arguments, &names, first);
+                    let above = self.inherited_method(place, &arguments, (&names, types), first);
                     match above {
                         Some(above) if kept.iter().any(|&(symbol, _)| symbol == above) => {}
                         Some(above) => kept.push((above, confidence)),
@@ -531,11 +609,21 @@ impl Index<'_> {
                         }
                     }
                 }
-                None => kept.extend(
-                    fitting
+                None => {
+                    // An `internal` method of another project comes behind the open ones.
+                    let inside = |symbol: u32| {
+                        let target = self.symbols[symbol as usize].file;
+                        let head = before_name(self.header(symbol), &reference.name);
+                        head.split_whitespace().any(|word| word == "internal")
+                            && !self.dotnet_projects.same(file, target)
+                    };
+                    let open = csharp && fitting.iter().any(|taking| !inside(taking.symbol));
+                    let left = fitting
                         .iter()
-                        .map(|taking| (taking.symbol, Confidence::Inferred)),
-                ),
+                        .map(|taking| taking.symbol)
+                        .filter(|&symbol| !open || !inside(symbol));
+                    kept.extend(left.map(|symbol| (symbol, Confidence::Inferred)));
+                }
             }
         }
         // C# asks for an extension only where no method of the type takes the arguments.
@@ -715,6 +803,78 @@ impl Index<'_> {
         })
     }
 
+    /// Drops the methods whose type parameter stands for several arguments without a common type:
+    /// `Same(1, "a")` is no `Same<T>(T a, T b)`. What is an `object` for all of them goes to the
+    /// method that says so.
+    fn retain_agreeing(
+        &self,
+        (file, imports, reference): Place<'_>,
+        arguments: &[Argument<'_>],
+        names: &[Option<&str>],
+        open: &mut Vec<u32>,
+    ) {
+        if arguments.len() < 2 || open.len() < 2 || names.iter().any(Option::is_some) {
+            return;
+        }
+        let plain = |method: u32| {
+            csharp_variables(self.header(method), &self.symbols[method as usize].name).is_empty()
+        };
+        let stated = open.iter().any(|&method| plain(method));
+        let agrees = |&method: &u32| {
+            let header = self.header(method);
+            let name = &self.symbols[method as usize].name;
+            let variables = csharp_variables(header, name);
+            let Some(mut list) = parameter_list(header, name, false) else {
+                return true;
+            };
+            if list.first().is_some_and(|first| first.starts_with("this "))
+                && !self.names_class_of(reference, method)
+            {
+                list.remove(0);
+            }
+            variables.iter().all(|variable| {
+                let given: Vec<&Argument<'_>> = list
+                    .iter()
+                    .zip(arguments)
+                    .filter(|(parameter, _)| written_type(parameter, false) == *variable)
+                    .map(|(_, argument)| argument)
+                    .collect();
+                let mut types: Vec<&str> = Vec::new();
+                for argument in &given {
+                    match argument {
+                        Argument::Type(name, _) => {
+                            let number = name.strip_prefix('#').and_then(|it| it.parse().ok());
+                            let name = number.map_or(*name, |value| number_type(value, true));
+                            if !types.contains(&name) {
+                                types.push(name);
+                            }
+                        }
+                        Argument::Null => {}
+                        _ => return true,
+                    }
+                }
+                if types.len() < 2 {
+                    return true;
+                }
+                let takes = |wanted: &&str| {
+                    given.iter().all(|argument| {
+                        let to = (*wanted, *wanted);
+                        self.passes(file, imports, reference, argument, to, method, &[])
+                            .is_some()
+                    })
+                };
+                match types.iter().find(|wanted| takes(wanted)) {
+                    Some(&"Object") => !stated,
+                    Some(_) => true,
+                    None => false,
+                }
+            })
+        };
+        if open.iter().any(agrees) {
+            open.retain(agrees);
+        }
+    }
+
     /// Whether `out` and `ref` stand at the same arguments of a C# call as at the parameters.
     fn hands_over(
         &self,
@@ -746,7 +906,7 @@ impl Index<'_> {
 
     /// Whether the receiver of a call is the class of the method: `Rows.Load(store, 1)` passes
     /// `this Store store` as an argument.
-    fn names_class_of(&self, reference: &Ref, method: u32) -> bool {
+    pub(super) fn names_class_of(&self, reference: &Ref, method: u32) -> bool {
         let class = self.symbols[method as usize].parent;
         reference.qualifier.as_deref().is_none_or(|qualifier| {
             class != NONE && simple(qualifier) == self.symbols[class as usize].name.as_str()
@@ -832,7 +992,7 @@ impl Index<'_> {
             || symbol.parent == NONE
             || head.is_empty()
             || head.ends_with('.')
-            || ["public", "protected", "internal"].into_iter().any(states)
+            || ["public", "internal"].into_iter().any(states)
             || self.symbols[symbol.parent as usize].kind == SymKind::Iface
         {
             return true;
@@ -840,6 +1000,16 @@ impl Index<'_> {
         // Parts of one class stand in several files.
         let class = &self.symbols[symbol.parent as usize].name;
         let around = |&class: &u32| self.type_around(self.symbols[class as usize].parent);
+        if states("protected") {
+            return std::iter::successors(self.enclosing_type(file, reference.scope), around).any(
+                |own| {
+                    let above = self.declaring_types(own);
+                    above
+                        .iter()
+                        .any(|&above| self.symbols[above as usize].name == *class)
+                },
+            );
+        }
         std::iter::successors(self.enclosing_type(file, reference.scope), around)
             .any(|own| self.symbols[own as usize].name == *class)
     }
@@ -1090,25 +1260,33 @@ impl Index<'_> {
         forms: Option<&str>,
         symbol: u32,
     ) -> Option<u32> {
-        let (_, forms) = counted(forms.unwrap_or_default());
+        let (types, forms) = counted(forms.unwrap_or_default());
         let forms = forms.split(',').filter(|form| !form.is_empty()).map(named);
         let (names, arguments): (Vec<Option<&str>>, Vec<Argument<'_>>) = forms
             .map(|(name, form)| (name, self.argument(file, imports, reference, form)))
             .unzip();
-        self.inherited_method(file, imports, reference, &arguments, &names, symbol)
+        self.inherited_method(
+            (file, imports, reference),
+            &arguments,
+            (&names, types),
+            symbol,
+        )
     }
 
     fn inherited_method(
         &self,
-        file: u32,
-        imports: &Imports,
-        reference: &Ref,
+        (file, imports, reference): Place<'_>,
         arguments: &[Argument<'_>],
-        names: &[Option<&str>],
+        (names, types): (&[Option<&str>], usize),
         symbol: u32,
     ) -> Option<u32> {
+        // `Load<Row>()` means a method with one type parameter.
+        let generic = |symbol: u32| {
+            let name = &self.symbols[symbol as usize].name;
+            types == 0 || csharp_variables(self.header(symbol), name).len() == types
+        };
         let fit = |symbol: u32| {
-            self.takes(symbol, reference.arity)
+            (self.takes(symbol, reference.arity) && generic(symbol))
                 .then(|| self.fit(file, imports, reference, arguments, names, symbol))
                 .flatten()
         };
@@ -1211,6 +1389,11 @@ impl Index<'_> {
                 |class: u32| class != NONE && self.symbols[class as usize].kind == SymKind::Enum;
             let parts = first.into_iter().chain(parts);
             return arithmetic(self.file_type(file), is_enum, parts);
+        }
+        if let Some(name) = form.strip_prefix('=').and_then(|it| it.strip_suffix('?')) {
+            let name = name.split('<').next().unwrap_or(name);
+            let class = self.held_class(file, Some(imports), reference.scope, name);
+            return self.nullable(name, class);
         }
         if let Some(name) = form.strip_prefix('=') {
             // `=Class<Row>`
@@ -1342,6 +1525,13 @@ impl Index<'_> {
             let name = binding.type_name.as_str();
             let kept = name.strip_prefix(facts::FULL_TYPE_PREFIX);
             let name = kept.map_or(name, |kept| kept.split('<').next().unwrap_or(kept));
+            // `Box<Row> box` of C# is no `Row`.
+            let written = (csharp && binding.declared)
+                .then(|| self.written_local(file, binding))
+                .flatten()
+                .and_then(|written| written.split_once('<').map(|(head, _)| head.to_owned()))
+                .map(|head| crate::domain::name::Name::new(simple(&head)).as_str());
+            let name = written.unwrap_or(name);
             if binding.declared && !name.contains(':') {
                 Some(held(name))
             } else {
@@ -1489,9 +1679,30 @@ impl Index<'_> {
         scope: Option<u32>,
         name: &str,
     ) -> u32 {
-        match self.resolve_type(file, imports, scope, name) {
-            Some((types, _)) if types.len() == 1 => types[0],
-            _ => NONE,
+        let Some((mut types, _)) = self.resolve_type(file, imports, scope, name) else {
+            return NONE;
+        };
+        self.join_parts(&mut types);
+        if types.len() == 1 { types[0] } else { NONE }
+    }
+
+    /// The type of a receiver without steps: `int` of `3`.
+    #[cfg(feature = "lang-csharp")]
+    pub(super) fn receiver_name(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        qualifier: &str,
+    ) -> Option<&'static str> {
+        let form = csharp_receiver(qualifier);
+        match self.argument(file, imports, reference, &form) {
+            Argument::Type(name, NONE) | Argument::Nullable(name, NONE) => {
+                let number = name.strip_prefix('#').and_then(|it| it.parse().ok());
+                let name = number.map_or(name, |value| number_type(value, true));
+                Some(crate::domain::name::Name::new(name).as_str())
+            }
+            _ => None,
         }
     }
 
@@ -1818,6 +2029,20 @@ impl Index<'_> {
                                 }
                                 // `params IEnumerable<Row> rows` takes any such list, each kind of
                                 // list also its elements.
+                                Argument::Type(name, _)
+                                    if csharp && array && name.ends_with("[]") =>
+                                {
+                                    let list = list.trim_end_matches('?');
+                                    let item = list.strip_suffix("[]").unwrap_or(list);
+                                    let item = item.trim_end_matches('?');
+                                    let item = item.split('<').next().unwrap_or(item);
+                                    let of = name.trim_end_matches("[]");
+                                    if of == csharp_type(simple(item)) || of == "?" {
+                                        Some((SAME, last))
+                                    } else {
+                                        (!is_primitive(of)).then_some((POSSIBLE, last))
+                                    }
+                                }
                                 Argument::Type(..) | Argument::Function(_) if csharp => {
                                     let item = if array {
                                         list.trim_end_matches('?').strip_suffix("[]")
@@ -2006,7 +2231,7 @@ impl Index<'_> {
 
     /// Whether a type of C# holds a value, so that it is never `null`; nothing for one of a library
     /// whose name does not tell.
-    fn is_value(&self, name: &str, class: u32) -> Option<bool> {
+    pub(super) fn is_value(&self, name: &str, class: u32) -> Option<bool> {
         if class != NONE {
             let symbol = &self.symbols[class as usize];
             let head = before_type(&symbol.signature, &symbol.name);
@@ -2106,6 +2331,7 @@ impl Index<'_> {
                 }
                 let value = primitive(parameter).is_some()
                     || FINAL.contains(&parameter)
+                    || csharp && STRUCTS.contains(&parameter)
                     || parameter == "Object"
                     || matches!(parameter, "List" | "Set" | "Map" | "Collection" | "KClass")
                     || parameter.ends_with("[]");
@@ -2140,6 +2366,13 @@ impl Index<'_> {
         if csharp && open {
             // A span stands on the stack and is no type argument.
             return (!matches!(given, "Span" | "ReadOnlySpan")).then_some(GENERIC);
+        }
+        if csharp
+            && matches!(parameter, "Enum" | "ValueType")
+            && class != NONE
+            && self.symbols[class as usize].kind == SymKind::Enum
+        {
+            return Some(ABOVE);
         }
         if csharp && given == "Span" && parameter == "ReadOnlySpan" {
             return Some(ABOVE);
@@ -2178,6 +2411,17 @@ impl Index<'_> {
                 || self.means_same(file, imports, reference, (given, class), candidate, written));
         if same || delegate {
             return Some(if wraps { WRAPPED } else { SAME });
+        }
+        // `Exception` is no `IFormatProvider`.
+        if csharp
+            && class == NONE
+            && given.ends_with("Exception")
+            && parameter != "ISerializable"
+            && parameter
+                .strip_prefix('I')
+                .is_some_and(|rest| rest.starts_with(char::is_uppercase))
+        {
+            return None;
         }
         // `(Row) -> Unit` takes no value, a cut signature shows no type.
         if parameter == "Function" {
@@ -2538,14 +2782,40 @@ pub(super) fn parameter_list<'t>(
     let open = crate::domain::places::places(signature, name)
         .map(|(at, _)| at + name.len())
         .find(|&at| signature[at..].starts_with(['(', '<', '[']))?;
-    let open = open + signature[open..].find('(')?;
+    let open = list_open(signature, open)?;
     let close = super::chains::closing(signature.as_bytes(), open, b'(', b')')?;
     let list = &signature[open + 1..close];
     Some(if colon {
         split_colon(list)
     } else {
         split_list(list)
+            .into_iter()
+            .map(without_attributes)
+            .collect()
     })
+}
+
+/// Where the parameters start behind a name and its type parameters, `at` being right behind the
+/// name: `Load<[Known(Rows)] T>(..)`.
+fn list_open(signature: &str, at: usize) -> Option<usize> {
+    let from = if signature[at..].starts_with('<') {
+        super::chains::closing(signature.as_bytes(), at, b'<', b'>').unwrap_or(at)
+    } else {
+        at
+    };
+    Some(from + signature[from..].find('(')?)
+}
+
+/// `string text` of the C# parameter `[Localizable(false)] string text`.
+fn without_attributes(parameter: &str) -> &str {
+    let mut text = parameter.trim();
+    while text.starts_with('[') {
+        let Some(end) = super::chains::closing(text.as_bytes(), 0, b'[', b']') else {
+            return text;
+        };
+        text = text[end + 1..].trim_start();
+    }
+    text
 }
 
 /// `Map<String, Row>` of `final Map<String, Row> rows` and `rows: Map<String, Row> = null`.
@@ -3084,7 +3354,7 @@ fn colon_parameters<'t>(signature: &'t str, name: &str) -> Option<Vec<(&'t str, 
     let open = crate::domain::places::places(signature, name)
         .map(|(at, _)| at + name.len())
         .find(|&at| signature[at..].starts_with(['(', '[']))?;
-    let open = open + signature[open..].find('(')?;
+    let open = list_open(signature, open)?;
     let close = super::chains::closing(signature.as_bytes(), open, b'(', b')')?;
     split_colon(&signature[open + 1..close])
         .into_iter()
@@ -3339,15 +3609,12 @@ fn csharp_parameters<'t>(signature: &'t str, name: &str) -> Option<Vec<&'t str>>
     let open = crate::domain::places::places(signature, name)
         .map(|(at, _)| at + name.len())
         .find(|&at| signature[at..].starts_with(['(', '<']))?;
-    let open = open + signature[open..].find('(')?;
+    let open = list_open(signature, open)?;
     let close = super::chains::closing(signature.as_bytes(), open, b'(', b')')?;
     split_list(&signature[open + 1..close])
         .into_iter()
         .map(|parameter| {
-            let mut text = parameter.split(" =").next()?.trim();
-            while text.starts_with('[') {
-                text = text[text.find(']')? + 1..].trim_start();
-            }
+            let mut text = without_attributes(parameter).split(" =").next()?.trim();
             let mut list = false;
             while let Some((word, rest)) = text.split_once(' ') {
                 match word {
@@ -3394,7 +3661,7 @@ fn csharp_parameters<'t>(signature: &'t str, name: &str) -> Option<Vec<&'t str>>
 }
 
 /// The type parameters of a C# method with what `where` asks of them.
-fn constraints(signature: &str) -> Vec<(&str, super::Parts<'_>)> {
+pub(super) fn constraints(signature: &str) -> Vec<(&str, super::Parts<'_>)> {
     let clauses = signature.split(" where ").skip(1);
     clauses
         .filter_map(|clause| clause.split_once(':'))
@@ -3410,7 +3677,7 @@ fn csharp_names<'t>(signature: &'t str, name: &str) -> Option<Vec<&'t str>> {
     let open = crate::domain::places::places(signature, name)
         .map(|(at, _)| at + name.len())
         .find(|&at| signature[at..].starts_with(['(', '<']))?;
-    let open = open + signature[open..].find('(')?;
+    let open = list_open(signature, open)?;
     let close = super::chains::closing(signature.as_bytes(), open, b'(', b')')?;
     split_list(&signature[open + 1..close])
         .into_iter()
@@ -3428,15 +3695,19 @@ fn csharp_names<'t>(signature: &'t str, name: &str) -> Option<Vec<&'t str>> {
 
 /// The type parameters behind a name: `Send<TRow>(TRow row)`, `class Row<T>`.
 pub(super) fn csharp_variables<'t>(signature: &'t str, name: &str) -> Vec<&'t str> {
-    crate::domain::places::places(signature, name)
-        .find_map(|(at, _)| signature[at + name.len()..].strip_prefix('<'))
-        .and_then(|rest| rest.split('>').next())
-        .map(|list| {
-            list.split(',')
-                .filter_map(|part| part.split_whitespace().next_back())
-                .collect()
-        })
-        .unwrap_or_default()
+    let open = crate::domain::places::places(signature, name)
+        .map(|(at, _)| at + name.len())
+        .find(|&at| signature[at..].starts_with('<'));
+    let Some(open) = open else {
+        return Vec::new();
+    };
+    let Some(close) = super::chains::closing(signature.as_bytes(), open, b'<', b'>') else {
+        return Vec::new();
+    };
+    split_list(&signature[open + 1..close])
+        .into_iter()
+        .filter_map(|part| without_attributes(part).split_whitespace().next_back())
+        .collect()
 }
 
 /// The names behind the `:` of a C# class.

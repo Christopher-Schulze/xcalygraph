@@ -23,6 +23,7 @@ Desk.Panel -uses-> Desk.PanelModel @1
 Desk.Panel -uses-> Desk.PanelModel.Run @5
 Store.HomeModel -uses-> Store.Item @8
 Store.HomePage -calls-> Store.Format.Join @9
+Store.HomePage -calls-> Store.HomeModel @5
 Store.HomePage -references-> file:Store/Page.xaml.cs @1
 Store.HomePage -uses-> Store.Format @9
 Store.HomePage -uses-> Store.HomeModel @5

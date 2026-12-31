@@ -302,7 +302,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 407;
+const EXTRACTION_VERSION: u32 = 408;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -847,11 +847,25 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         if matches!(file_type, FileType::Java | FileType::CSharp) {
             call_arguments::add_names(file_type, &text, &texts, &spans, &mut facts);
             #[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
-            written_types::add(&text, &texts, &spans, &mut facts);
+            written_types::add(
+                &text,
+                &texts,
+                &spans,
+                file_type == FileType::CSharp,
+                &mut facts,
+            );
             #[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
             lambda_results::add(file_type, &text, &mut facts);
         }
-        call_arguments::add(file_type, &text, &texts, &spans, &mut facts);
+        #[cfg(feature = "lang-csharp")]
+        let made = if file_type == FileType::CSharp {
+            csharp_values::add_made(&text, &spans, &mut facts)
+        } else {
+            Vec::new()
+        };
+        #[cfg(not(feature = "lang-csharp"))]
+        let made = Vec::new();
+        call_arguments::add(file_type, &text, &texts, &spans, &mut facts, &made);
         call_arguments::add_parameters(&text, &spans, &mut facts);
         if file_type == FileType::CSharp {
             call_arguments::add_conversions(&text, &texts, &spans, &mut facts);
@@ -914,7 +928,7 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         let text = String::from_utf8_lossy(content);
         dart_values::add(&text, &spans, &mut facts);
         let texts = call_arguments::Texts::read(&text);
-        written_types::add(&text, &texts, &spans, &mut facts);
+        written_types::add(&text, &texts, &spans, false, &mut facts);
         if record.role == Role::Src {
             dart_routes::add(&text, &spans, &mut facts);
         }

@@ -268,6 +268,24 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// C# mode: texts over several lines and the expressions in `$"{name}"` as code, without the
+    /// lines of directives. A file with what the language does not allow is read in the base mode.
+    #[cfg(feature = "lang-csharp")]
+    pub fn new_cs(src: &'a [u8]) -> Self {
+        let mut tokens = super::csharp_tokens::tokens(src);
+        let whole = tokens.last().is_none_or(|last| !last.bad);
+        tokens.retain(|token| token.kind != Tok::Regex);
+        for token in &mut tokens {
+            if token.kind == Tok::RawStr {
+                token.kind = Tok::Str;
+            }
+        }
+        Lexer {
+            ready: whole.then(|| tokens.into_iter()),
+            ..Lexer::new(src)
+        }
+    }
+
     /// Kotlin mode: nested block comments; regular and `"""` raw strings with
     /// `$`-templates split into literal segments (the `${` rides at the end of
     /// its segment, the closing `}` at the start of the next) around

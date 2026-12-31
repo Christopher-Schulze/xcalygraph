@@ -48,7 +48,7 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
         return;
     }
     let mut reader = Reader {
-        words: Paired::new(source, Lexer::new(source.as_bytes())),
+        words: Paired::new(source, Lexer::new_cs(source.as_bytes())),
         scopes: Scopes::new(spans),
         routers: FastMap::default(),
         parts: Parts::default(),

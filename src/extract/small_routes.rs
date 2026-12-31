@@ -45,6 +45,8 @@ pub(super) fn add(file_type: FileType, content: &[u8], spans: &Spans, facts: &mu
         FileType::Erlang => Paired::new(source, Lexer::new_erl(bytes)),
         #[cfg(feature = "lang-cpp")]
         FileType::Cpp => Paired::new(source, Lexer::new_c(bytes)),
+        #[cfg(feature = "lang-csharp")]
+        FileType::CSharp => Paired::new(source, Lexer::new_cs(bytes)),
         _ => Paired::new(source, Lexer::new(bytes)),
     };
     let mut reader = Reader {

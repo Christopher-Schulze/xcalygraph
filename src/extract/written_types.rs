@@ -1,5 +1,6 @@
-//! Fields and local names of Java and C# whose type has arguments: `Map<String, Row> rows`. Fields
-//! and bindings keep the head of a type alone; what `rows.get(..)` gives stands in the arguments.
+//! Fields and local names of Java and C# whose type has arguments: `Map<String, Row> rows`, and of
+//! C# also `Row[] rows` and `int? count`. Fields and bindings keep the head of a type alone; what
+//! `rows.get(..)` gives stands in the arguments.
 
 use super::call_arguments::Texts;
 use super::constant_reads::Scopes;
@@ -13,7 +14,7 @@ const LONGEST: usize = 240;
 
 /// Adds the fields with a line `class<TAB>name<TAB>type` each and the local names with a line
 /// `byte<TAB>name<TAB>type`.
-pub(super) fn add(source: &str, texts: &Texts, spans: &Spans, facts: &mut Facts) {
+pub(super) fn add(source: &str, texts: &Texts, spans: &Spans, csharp: bool, facts: &mut Facts) {
     let bytes = source.as_bytes();
     let scopes = Scopes::new(spans);
     let mut named: FastMap<&str, Vec<usize>> = FastMap::default();
@@ -23,7 +24,15 @@ pub(super) fn add(source: &str, texts: &Texts, spans: &Spans, facts: &mut Facts)
         }
     }
     let (mut fields, mut locals) = (String::new(), String::new());
-    for end in memchr::memchr_iter(b'>', bytes) {
+    let word_byte = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80;
+    // The end of `Row` in `Row[] rows` and `Row? row`.
+    let plain = |at: usize| match (bytes[at], at.checked_sub(1).map(|at| bytes[at])) {
+        (b'>', _) => true,
+        (b'?', Some(before)) => csharp && word_byte(before),
+        (b']', Some(b'[')) => csharp && at > 1 && word_byte(bytes[at - 2]),
+        _ => false,
+    };
+    for end in memchr::memchr3_iter(b'>', b']', b'?', bytes).filter(|&at| plain(at)) {
         // `Map<A, B> rows`, `List<Row>[] rows`, `List<Row>? rows`
         let mut at = end + 1;
         while matches!(bytes.get(at), Some(b'[' | b']' | b'?')) {
@@ -59,7 +68,7 @@ pub(super) fn add(source: &str, texts: &Texts, spans: &Spans, facts: &mut Facts)
             from += 1;
         }
         let Some(written) =
-            type_text::last(&source[from..behind]).filter(|text| text.contains('<'))
+            type_text::last(&source[from..behind]).filter(|text| csharp || text.contains('<'))
         else {
             continue;
         };
@@ -315,7 +324,7 @@ mod tests {
         let mut facts = Facts::default();
         let texts = Texts::read(source);
         add_lambdas(source, &texts, &Vec::new(), &mut facts);
-        add(source, &texts, &Vec::new(), &mut facts);
+        add(source, &texts, &Vec::new(), false, &mut facts);
         facts
     }
 

@@ -8,8 +8,11 @@ use std::rc::Rc;
 /// How the texts and marks of a language are read.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reading {
-    /// Java, C#, Groovy, Scala, PHP.
+    /// Java, Groovy, Scala, PHP.
     Plain,
+    /// With texts that go over several lines and the expressions in `$"{name}"` as code.
+    #[cfg(feature = "lang-csharp")]
+    CSharp,
     #[cfg(any(feature = "lang-c", feature = "lang-cpp"))]
     C,
     Dart,
@@ -37,6 +40,8 @@ pub(super) fn code_tokens(source: &[u8], reading: Reading) -> Tokens {
     }
     let lexer = match reading {
         Reading::Plain => Lexer::new(source),
+        #[cfg(feature = "lang-csharp")]
+        Reading::CSharp => Lexer::new_cs(source),
         #[cfg(any(feature = "lang-c", feature = "lang-cpp"))]
         Reading::C => Lexer::new_c(source),
         Reading::Dart => Lexer::new_dart(source),

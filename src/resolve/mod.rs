@@ -24,6 +24,8 @@ mod dbt;
 pub mod derive;
 mod dotnet;
 mod dotnet_projects;
+#[cfg(feature = "lang-csharp")]
+mod dotnet_receivers;
 mod ejs;
 #[cfg(any(
     feature = "lang-java",
@@ -160,7 +162,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 346;
+pub const RESOLVE_VERSION: u32 = 347;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -2626,6 +2628,14 @@ impl<'a> Index<'a> {
             .filter(|&symbol| self.symbols[symbol as usize].kind.is_type())
             .collect();
         above.extend(self.static_usings(file));
+        for class in above.clone() {
+            above.extend(
+                self.dotnet_parts
+                    .get(&class)
+                    .into_iter()
+                    .flat_map(|it| it.iter()),
+            );
+        }
         let mut at = 0;
         while at < above.len() {
             let class = above[at];
@@ -2794,10 +2804,15 @@ impl<'a> Index<'a> {
             if record.parent == NONE {
                 return true;
             }
-            record.file == file
+            // Every part of a `partial` class sees what the other ones declare.
+            let parts = self.dotnet_parts.get(&record.parent);
+            (record.file == file || parts.is_some())
                 && self.facts(file).is_some_and(|facts| {
-                    let parent = record.parent - self.base[file as usize];
-                    scope_chain(facts, scope).any(|local| local == parent)
+                    let base = self.base[file as usize];
+                    scope_chain(facts, scope).any(|local| {
+                        base + local == record.parent
+                            || parts.is_some_and(|parts| parts.contains(&(base + local)))
+                    })
                 })
         };
         if let Some((qualifier, last)) = split_qualified(name) {
@@ -4724,6 +4739,16 @@ impl<'a> Index<'a> {
                     outcome = found;
                 }
             }
+            #[cfg(feature = "lang-csharp")]
+            if file_type == Some(FileType::CSharp)
+                && reference.kind == RefKind::Call
+                && self.extends_a_class(&reference.name)
+                && let before = call_chains.get(&reference.byte).copied()
+                && let Some(found) =
+                    self.receiving_extensions((file, imports, reference), before, &outcome)
+            {
+                outcome = found;
+            }
             if jvm::is_dotnet(file_type) {
                 outcome = self.seen_targets(file, outcome);
             }
@@ -4739,6 +4764,21 @@ impl<'a> Index<'a> {
                 && let Some(extension) = self.extension_beside(file, imports, reference, targets)
             {
                 outcome = extension;
+            }
+            #[cfg(any(
+                feature = "lang-java",
+                feature = "lang-csharp",
+                feature = "lang-kotlin",
+                feature = "lang-scala",
+                feature = "lang-groovy"
+            ))]
+            if file_type == Some(FileType::CSharp)
+                && reference.kind == RefKind::Call
+                && let Outcome::Targets(targets, _) = &outcome
+                && let forms = call_arguments.get(&reference.byte).copied()
+                && let Some(class) = self.made_class(&reference.name, forms, targets)
+            {
+                outcome = exact(class);
             }
             #[cfg(any(
                 feature = "lang-java",
@@ -4770,13 +4810,26 @@ impl<'a> Index<'a> {
                 && let Outcome::Targets(targets, confidence) = &outcome
                 && (targets.len() > 1
                     || file_type == Some(FileType::CSharp)
-                        && reference.qualifier.is_some()
-                        && self.extends_a_class(&reference.name))
+                        && (reference.qualifier.is_some() && self.extends_a_class(&reference.name)
+                            || targets.first().is_some_and(|&(target, _)| {
+                                self.symbols[target as usize]
+                                    .signature
+                                    .contains("override ")
+                            })))
+                && let unknown = (file_type == Some(FileType::CSharp)
+                    && (1..8).contains(&reference.arity))
+                .then(|| vec!["?"; usize::from(reference.arity)].join(","))
                 && let Some(forms) = call_arguments
                     .get(&reference.byte)
                     .copied()
+                    // No argument with a type that is known.
+                    .or(unknown.as_deref())
                     // `Row::class.asTypeName()`: the receiver tells extensions apart.
                     .or_else(|| (file_type == Some(FileType::Kotlin)).then_some(""))
+                    // `Policy.NoOp()` is no `NoOp<T>()`.
+                    .or_else(|| {
+                        (file_type == Some(FileType::CSharp) && reference.arity == 0).then_some("")
+                    })
                 && let Some(chosen) =
                     self.matching_overloads(file, imports, reference, forms, targets, *confidence)
             {
@@ -6459,6 +6512,7 @@ impl<'a> Index<'a> {
                 if types.len() > 1 && types.iter().any(singleton) && !types.iter().all(singleton) {
                     types.retain(|s| !singleton(s));
                 }
+                self.join_parts(&mut types);
                 (types, confidence)
             });
         match resolved {
@@ -6572,7 +6626,8 @@ impl<'a> Index<'a> {
         {
             return self
                 .resolve_type(file, Some(imports), reference.scope, &reference.name)
-                .map_or(Outcome::External, |(types, confidence)| {
+                .map_or(Outcome::External, |(mut types, confidence)| {
+                    self.join_parts(&mut types);
                     // Any part stands for a `partial` class.
                     let place = |symbol: u32| {
                         let symbol = &self.symbols[symbol as usize];
@@ -8557,6 +8612,16 @@ impl<'a> Index<'a> {
                 Some((types, confidence)) => pick_members(self, types, confidence, facts::NO_ARITY),
                 None => Outcome::Unresolved,
             };
+        }
+        #[cfg(feature = "lang-csharp")]
+        if self.file_type(file) == Some(FileType::CSharp)
+            && qualifier.starts_with(char::is_uppercase)
+            && qualifier.ends_with('>')
+            && let Some(class) = self.generic_class(file, imports, qualifier)
+            && let members = self.members(class, name)
+            && !members.is_empty()
+        {
+            return pick_members(self, members, Confidence::Exact, reference.arity);
         }
         // `Token.Same(1)` beside `Token<T>` of another namespace.
         if self.file_type(file) == Some(FileType::CSharp)
@@ -11435,6 +11500,25 @@ impl<'a> Index<'a> {
                     .entry(canonical)
                     .or_default()
                     .push(trait_symbol);
+            }
+        }
+        // Each part of a `partial` class has what the other ones name above it.
+        for (&part, parts) in &self.dotnet_parts {
+            if part != parts[0] {
+                continue;
+            }
+            let mut above = Ids::new();
+            for base in parts.iter().filter_map(|part| self.supertypes.get(part)) {
+                for &base in base {
+                    if !above.contains(&base) {
+                        above.push(base);
+                    }
+                }
+            }
+            if !above.is_empty() {
+                for &part in parts.iter() {
+                    self.supertypes.insert(part, above.clone());
+                }
             }
         }
         self.implementation_pairs = pairs;

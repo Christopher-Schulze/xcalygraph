@@ -47,6 +47,9 @@ struct Flow {
     above: HashMap<String, Rc<[String]>>,
     /// Local names with the arguments of their types, by their place.
     locals: Option<HashMap<(u32, &'static str), String>>,
+    /// The extensions of C# that take a value.
+    #[cfg(feature = "lang-csharp")]
+    received: HashMap<super::dotnet_receivers::Asked, Rc<super::dotnet_receivers::Received>>,
 }
 
 thread_local! {
@@ -184,6 +187,12 @@ fn shared_member(value: &str, name: &str, call: bool) -> Option<String> {
     let (head, arguments) = parts(value);
     if call && let Some(result) = flow_expression::applied(value, name) {
         return Some(result);
+    }
+    #[cfg(feature = "lang-csharp")]
+    if arguments.is_empty()
+        && let Some(result) = super::dotnet_receivers::member(head, name)
+    {
+        return Some(result.to_owned());
     }
     if call && let Some(result) = reflected(head, name) {
         return Some(result.to_owned());
@@ -465,6 +474,21 @@ fn function_parameter(value: &str, place: usize) -> Option<String> {
 /// Forgets the calls of the file before.
 pub(super) fn start() {
     FLOW.with_borrow_mut(|flow| *flow = Flow::default());
+}
+
+#[cfg(feature = "lang-csharp")]
+pub(super) fn received(
+    asked: &super::dotnet_receivers::Asked,
+) -> Option<Rc<super::dotnet_receivers::Received>> {
+    FLOW.with_borrow(|flow| flow.received.get(asked).cloned())
+}
+
+#[cfg(feature = "lang-csharp")]
+pub(super) fn keep_received(
+    asked: super::dotnet_receivers::Asked,
+    received: Rc<super::dotnet_receivers::Received>,
+) {
+    FLOW.with_borrow_mut(|flow| flow.received.insert(asked, received));
 }
 
 /// Notes where each name is called, for calls in the order of the source.
@@ -801,7 +825,13 @@ impl Index<'_> {
         self.written_at(file, binding.value_byte, binding.name.as_str())
     }
 
-    fn written_at(&self, file: u32, byte: u32, name: &str) -> Option<String> {
+    /// Whether the lambda at a place of a call of C# gives a value.
+    pub(super) fn lambda_gives(&self, file: u32, call: u32, place: usize) -> Option<bool> {
+        let name = format!("{}{place}", facts::LAMBDA_GIVES);
+        self.written_at(file, call, &name).map(|gives| gives == "1")
+    }
+
+    pub(super) fn written_at(&self, file: u32, byte: u32, name: &str) -> Option<String> {
         let ready = FLOW.with_borrow(|flow| flow.locals.is_some());
         if !ready {
             let lines = self
@@ -1129,7 +1159,13 @@ impl Index<'_> {
             let record = &self.symbols[class as usize];
             let variables = self.flow_bound(class, &value);
             let place = (record.file, Some(class - self.base[record.file as usize]));
-            for written in stated_above(&record.signature, &record.name) {
+            let parts = self.dotnet_parts.get(&class);
+            let parts = parts.map_or(std::slice::from_ref(&class), |parts| parts);
+            let stated = parts.iter().flat_map(|&part| {
+                let part = &self.symbols[part as usize];
+                stated_above(&part.signature, &part.name)
+            });
+            for written in stated {
                 if let Some(above) = self.flow_type(place, written, &variables, 0)
                     && !found.contains(&above)
                     && class_of(&above) != Some(class)
@@ -1784,6 +1820,23 @@ impl Index<'_> {
         if step.call {
             let call = called(step.name);
             let place = (file, imports, call.as_ref().unwrap_or(reference));
+            // The arguments chose one of several overloads before.
+            let chosen = call
+                .as_ref()
+                .filter(|_| self.file_type(file) == Some(FileType::CSharp));
+            let chosen = chosen.and_then(|call| {
+                FLOW.with_borrow(
+                    |flow| match flow.calls.get(&call.byte)?.targets.as_slice() {
+                        &[target] => Some(target),
+                        _ => None,
+                    },
+                )
+            });
+            if let Some(chosen) = chosen
+                && let Some(result) = self.flow_result(place, chosen, Some(&value), forms(&call))
+            {
+                return Some(result);
+            }
             return self
                 .flow_call(place, &value, step.name, forms(&call))
                 .or_else(|| self.flow_kept(place, step.name, forms(&call)))
@@ -2017,6 +2070,16 @@ impl Index<'_> {
         if let Some((_, methods)) = self.flow_members(value, name)
             && !methods.is_empty()
         {
+            // `Map<Row>(cell)` is no `Map<A, B>(A cell)`.
+            let stated = super::overloads::stated_types(forms)
+                .map_or(0, |(types, _)| types.split(' ').skip(1).count());
+            let fits = |method: &&u32| self.flow_variables(**method).len() == stated;
+            let fitting: Ids = methods.iter().filter(fits).copied().collect();
+            let methods = if stated == 0 || fitting.is_empty() {
+                methods
+            } else {
+                fitting
+            };
             return self.flow_shared(place, &methods, Some(value), forms);
         }
         if name == "getClass" {
@@ -2296,6 +2359,11 @@ impl Index<'_> {
         let _guard = super::DepthGuard::enter()?;
         let call = FLOW.with_borrow(|flow| flow.calls.get(&byte).cloned())?;
         let (file, imports, _) = around;
+        // `Add(new() { Done = row => .. })` of C#
+        let (argument, member) = match argument.split_once('.') {
+            Some((argument, member)) => (argument, Some(member)),
+            None => (argument, None),
+        };
         let receiver = self.call_receiver(file, imports, byte);
         let &[target] = call.targets.as_slice() else {
             if !call.targets.is_empty() {
@@ -2419,7 +2487,10 @@ impl Index<'_> {
                 record.file,
                 Some(callable - self.base[record.file as usize]),
             );
-            let function = self.flow_type(home, written, &variables, 0)?;
+            let mut function = self.flow_type(home, written, &variables, 0)?;
+            if let Some(member) = member {
+                function = self.flow_field(&function, member)?;
+            }
             self.flow_function(&function, place)
         });
         let first = found.next()?;

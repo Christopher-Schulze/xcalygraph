@@ -33,6 +33,7 @@ const KEEPS_ITEMS: [&str; 13] = [
 
 /// What a `(` belongs to while its arguments are read.
 struct Open {
+    at: usize,
     /// The call, `services.AddStore`; nothing for a group or another bracket.
     callee: Option<String>,
     argument: usize,
@@ -47,6 +48,23 @@ fn own_name(path: &str) -> Option<&str> {
     (!name.is_empty() && !name.contains('.')).then_some(name)
 }
 
+/// Puts a declaration that starts with `#if` in front of its attributes on the line behind it.
+fn behind_conditions(source: &str, symbols: &mut [facts::Symbol]) {
+    if !source.contains("#if") {
+        return;
+    }
+    let lines: Vec<&str> = source.lines().collect();
+    for symbol in symbols {
+        let starts = |line: u32| {
+            let line = lines.get((line as usize).checked_sub(1)?)?.trim_start();
+            Some(line.starts_with("#if"))
+        };
+        while symbol.line < symbol.end_line && starts(symbol.line) == Some(true) {
+            symbol.line += 1;
+        }
+    }
+}
+
 impl<'t> std::ops::Deref for Words<'t> {
     type Target = TokenText<'t>;
 
@@ -55,8 +73,54 @@ impl<'t> std::ops::Deref for Words<'t> {
     }
 }
 
+/// Adds the call of every `new(..)` whose class the declaration around it names, and gives by its
+/// place that class as it is written: `Store<Row>`.
+pub(super) fn add_made(source: &str, spans: &Spans, facts: &mut Facts) -> Vec<(u32, String)> {
+    let mut made = Vec::new();
+    if !source.contains("new(") && !source.contains("new (") {
+        return made;
+    }
+    let words = Words(TokenText::new(
+        source,
+        code_tokens(source.as_bytes(), Reading::CSharp),
+    ));
+    let scopes = Scopes::new(spans);
+    // Whether each open bracket is a call or the body of a lambda, where a `return` is none of the
+    // member around it.
+    let mut inner: Vec<bool> = Vec::new();
+    for at in 1..words.tokens.len() {
+        match words.at(at) {
+            "(" => {
+                let member = (!inner.contains(&true)).then_some((&scopes, &*facts));
+                if let Some((start, end)) = words.target_type(at, member) {
+                    let token = words.tokens[at - 1];
+                    let written =
+                        words.tokens[start].start as usize..words.tokens[end].end as usize;
+                    facts.refs.push(Ref {
+                        kind: RefKind::Call,
+                        name: words.at(start).into(),
+                        qualifier: Some(facts::CONSTRUCTED.into()),
+                        scope: scopes.at(token.start as usize),
+                        line: token.line,
+                        arity: words.arity(at),
+                        byte: token.start,
+                    });
+                    made.push((token.start, source[written].to_owned()));
+                }
+                inner.push(true);
+            }
+            "{" => inner.push(words.at(at - 1) == ">" && words.at(at.saturating_sub(2)) == "="),
+            ")" | "}" => {
+                inner.pop();
+            }
+            _ => {}
+        }
+    }
+    made
+}
+
 pub(super) fn add(path: &str, source: &str, spans: &Spans, facts: &mut Facts) {
-    let tokens = code_tokens(source.as_bytes(), Reading::Plain);
+    let tokens = code_tokens(source.as_bytes(), Reading::CSharp);
     let words = Words(TokenText::new(source, tokens));
     if path.ends_with("aml.cs") {
         words.page_elements(&Scopes::new(spans), facts);
@@ -80,16 +144,29 @@ pub(super) fn add(path: &str, source: &str, spans: &Spans, facts: &mut Facts) {
         facts.package = (!package.is_empty()).then_some(package);
     }
     let scopes = Scopes::new(spans);
+    behind_conditions(source, &mut facts.symbols);
     let elements = words.elements();
+    // `Row` of `Row row = new(..)`, by the place of the `new`.
+    let made: std::collections::HashMap<u32, crate::domain::name::Name> = facts
+        .refs
+        .iter()
+        .filter(|reference| reference.qualifier.as_deref() == Some(facts::CONSTRUCTED))
+        .map(|reference| (reference.byte, reference.name))
+        .collect();
     let mut found: Vec<Binding> = Vec::new();
     let mut open: Vec<Open> = Vec::new();
     for at in 0..words.tokens.len() {
         match words.at(at) {
             "(" => open.push(Open {
-                callee: words.callee(at),
+                at,
+                callee: words.callee(at).or_else(|| {
+                    let before = words.tokens.get(at.checked_sub(1)?)?;
+                    Some(made.get(&before.start)?.to_string())
+                }),
                 argument: 0,
             }),
             "[" | "{" => open.push(Open {
+                at,
                 callee: None,
                 argument: 0,
             }),
@@ -154,6 +231,7 @@ pub(super) fn add(path: &str, source: &str, spans: &Spans, facts: &mut Facts) {
                 if let Some(Open {
                     callee: Some(callee),
                     argument,
+                    ..
                 }) = words.lambda_call(at, &open)
                 {
                     let body = words.body(at + 2);
@@ -161,6 +239,17 @@ pub(super) fn add(path: &str, source: &str, spans: &Spans, facts: &mut Facts) {
                         let steps = callee.replace('.', ",");
                         let type_name = format!(
                             "{}{steps},{}{argument}x{index}",
+                            facts::CHAIN_QUALIFIER_PREFIX,
+                            facts::STEP_CLOSURE_PARAMETER
+                        );
+                        let visible = Some(body.clone());
+                        found.push(words.binding(&scopes, name, type_name, false, visible));
+                    }
+                } else if let Some((callee, member)) = words.given_member(at, &open) {
+                    let body = words.body(at + 2);
+                    for (index, name) in words.parameters(at).into_iter().enumerate() {
+                        let type_name = format!(
+                            "{}{callee},{}{member}x{index}",
                             facts::CHAIN_QUALIFIER_PREFIX,
                             facts::STEP_CLOSURE_PARAMETER
                         );
@@ -865,12 +954,7 @@ impl<'t> Words<'t> {
                 name = self.before(name)?.checked_sub(1)?;
             }
             if self.at(name) == ">" {
-                name = (name.saturating_sub(64)..name)
-                    .rev()
-                    .find(|&start| {
-                        self.at(start) == "<" && self.behind_types(start) == Some(name + 1)
-                    })?
-                    .checked_sub(1)?;
+                name = self.before_types(name)?;
             }
             if !self.is_word(name) || is_keyword(self.at(name)) {
                 return None;
@@ -895,6 +979,103 @@ impl<'t> Words<'t> {
         }
         parts.reverse();
         Some(parts.join("."))
+    }
+
+    /// The number of arguments between the brackets of a call.
+    fn arity(&self, open: usize) -> u8 {
+        let mut count = u8::from(self.at(open + 1) != ")");
+        let mut at = open + 1;
+        while at < self.tokens.len() && self.at(at) != ")" {
+            at = match self.at(at) {
+                "(" | "[" | "{" => match self.behind(at) {
+                    Some(behind) => behind,
+                    None => return facts::NO_ARITY,
+                },
+                "<" => self.behind_types(at).unwrap_or(at + 1),
+                "," => {
+                    count = count.saturating_add(1).min(facts::NO_ARITY - 1);
+                    at + 1
+                }
+                _ => at + 1,
+            };
+        }
+        count
+    }
+
+    /// The name in front of the type arguments that end at `close`.
+    fn before_types(&self, close: usize) -> Option<usize> {
+        (close.saturating_sub(64)..close)
+            .rev()
+            .find(|&start| self.at(start) == "<" && self.behind_types(start) == Some(close + 1))?
+            .checked_sub(1)
+    }
+
+    /// Where `Store<Row>` starts and ends in `Store<Row> rows = new(..)`,
+    /// `Store<Row> Rows { get; } = new(..)`, `Store<Row> Make() => new(..)` and with
+    /// `return new(..)` in such a method, where `open` is the bracket. Without the symbols a
+    /// `return` tells nothing: it can end a lambda.
+    fn target_type(
+        &self,
+        open: usize,
+        member: Option<(&Scopes<'_>, &Facts)>,
+    ) -> Option<(usize, usize)> {
+        let made = open.checked_sub(1).filter(|&made| self.at(made) == "new")?;
+        let before = made.checked_sub(1)?;
+        if self.at(before) == "return" {
+            let (scopes, facts) = member?;
+            let scope = scopes.at(self.tokens[made].start as usize)?;
+            let method = facts.symbols.get(scope as usize)?;
+            let first = self
+                .tokens
+                .partition_point(|token| token.line < method.line);
+            let name = (first..made).find(|&at| {
+                self.at(at) == &*method.name && matches!(self.at(at + 1), "(" | "<" | "{")
+            })?;
+            let item = before > 0 && self.at(before - 1) == "yield";
+            return self.type_before(name, item);
+        }
+        let mut name = match self.at(before) {
+            "=" => before.checked_sub(1)?,
+            ">" if self.at(before.checked_sub(1)?) == "=" => before.checked_sub(2)?,
+            _ => return None,
+        };
+        if matches!(self.at(name), ")" | "}") {
+            name = self.before(name)?.checked_sub(1)?;
+        }
+        if self.at(name) == ">" {
+            name = self.before_types(name)?;
+        }
+        self.type_before(name, false)
+    }
+
+    /// Where `Store<Row>` starts and ends in `Lib.Store<Row>? rows`, whose name is at `name`. Of an
+    /// `async Task<Store>` and with `item` of a list it is the type in the brackets.
+    fn type_before(&self, name: usize, item: bool) -> Option<(usize, usize)> {
+        if !self.is_word(name) || is_keyword(self.at(name)) {
+            return None;
+        }
+        let mut end = name.checked_sub(1)?;
+        if self.at(end) == "?" {
+            end = end.checked_sub(1)?;
+        }
+        let mut start = end;
+        if self.at(end) == ">" {
+            start = self.before_types(end)?;
+        }
+        let waited = matches!(self.at(start), "Task" | "ValueTask")
+            && (start.saturating_sub(12)..start)
+                .rev()
+                .take_while(|&at| !matches!(self.at(at), ";" | "{" | "}"))
+                .any(|at| self.at(at) == "async");
+        if (item || waited) && start < end {
+            (start, end) = (start + 2, end - 1);
+            if self.at(end) == ">" {
+                start = self.before_types(end)?;
+            } else if start != end {
+                return None;
+            }
+        }
+        (self.is_word(start) && !is_keyword(self.at(start))).then_some((start, end))
     }
 
     /// The call that takes the lambda with its `=>` at `arrow`.
@@ -937,6 +1118,16 @@ impl<'t> Words<'t> {
             }
             return self.is_word(from).then(|| format!("@{}", text(from, last)));
         }
+        // `options.Loaded = row => ..`
+        if sign > 2 && self.at(sign - 2) == "." && self.is_word(sign - 1) {
+            let last = sign - 1;
+            let mut from = last;
+            while from > 1 && self.at(from - 1) == "." && self.is_word(from - 2) {
+                from -= 2;
+            }
+            let path = from == 0 || self.at(from - 1) != ".";
+            return (path && self.is_word(from)).then(|| format!("@{}", text(from, last)));
+        }
         // The name, and the type in front of it.
         let last = sign.checked_sub(2).filter(|_| self.is_word(sign - 1))?;
         let mut from = last;
@@ -955,6 +1146,39 @@ impl<'t> Words<'t> {
         let written = text(from, last);
         let named = written.starts_with(|ch: char| ch.is_uppercase());
         (named && !written.contains('\n')).then(|| written.to_owned())
+    }
+
+    /// The call in `Add(new() { Done = row => .. })` and the place of the object with the member that
+    /// the lambda goes to: `0.Done`.
+    fn given_member(&self, arrow: usize, open: &[Open]) -> Option<(String, String)> {
+        let [.., call, object] = open else {
+            return None;
+        };
+        let callee = call.callee.as_ref()?;
+        let arguments = object.at.checked_sub(1).filter(|&at| self.at(at) == ")")?;
+        let made = self.before(arguments)?.checked_sub(1)?;
+        if self.at(object.at) != "{"
+            || self.at(made) != "new"
+            || !matches!(self.at(made.checked_sub(1)?), "(" | ",")
+        {
+            return None;
+        }
+        let first = match self.at(arrow.checked_sub(1)?) {
+            ")" => self.before(arrow - 1)?,
+            _ => arrow - 1,
+        };
+        let mut sign = first.checked_sub(1)?;
+        if matches!(self.at(sign), "async" | "static") {
+            sign = sign.checked_sub(1)?;
+        }
+        let member = sign.checked_sub(1)?;
+        let whole = self.at(sign) == "="
+            && self.is_word(member)
+            && matches!(self.at(member.checked_sub(1)?), "{" | ",");
+        whole.then(|| {
+            let steps = callee.replace('.', ",");
+            (steps, format!("{}.{}", call.argument, self.at(member)))
+        })
     }
 
     /// The parameters without a type of the lambda with its `=>` at `arrow`.
@@ -1086,12 +1310,39 @@ mod tests {
 
     fn types(body: &str) -> Vec<(String, String)> {
         let mut facts = Facts::default();
+        add_made(body, &Vec::new(), &mut facts);
         add("", body, &Vec::new(), &mut facts);
         facts
             .bindings
             .iter()
             .map(|binding| (binding.name.to_string(), binding.type_name.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn a_lambda_for_a_new_without_a_name_belongs_to_the_declared_type() {
+        for (code, class) in [
+            ("Store a = new(b => b.Go());", Some("Store")),
+            ("Lib.Store<Row>? a = new(b => b.Go());", Some("Store")),
+            ("Store A { get; } = new(1, b => b.Go());", Some("Store")),
+            ("Store A => new(b => b.Go());", Some("Store")),
+            ("Store A<T>(int c) => new(b => b.Go());", Some("Store")),
+            ("a.B = new(b => b.Go());", None),
+            ("a = new(b => b.Go());", None),
+            ("return new(b => b.Go());", None),
+        ] {
+            let step = format!(",{}", facts::STEP_CLOSURE_PARAMETER);
+            let found = types(code).into_iter().find(|(name, _)| name == "b");
+            let found = found.and_then(|(_, written)| {
+                let (callee, _) = written.rsplit_once(&step)?;
+                Some(
+                    callee
+                        .trim_start_matches(facts::CHAIN_QUALIFIER_PREFIX)
+                        .to_owned(),
+                )
+            });
+            assert_eq!(found.as_deref(), class, "{code}");
+        }
     }
 
     #[test]

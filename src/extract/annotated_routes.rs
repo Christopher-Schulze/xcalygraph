@@ -48,6 +48,8 @@ pub(super) fn add(file_type: FileType, source: &str, spans: &Spans, facts: &mut 
         FileType::TypeScript | FileType::JavaScript => Lexer::new_ts(bytes).collect(),
         #[cfg(feature = "lang-kotlin")]
         FileType::Kotlin => Lexer::new_kt(bytes).collect(),
+        #[cfg(feature = "lang-csharp")]
+        FileType::CSharp => Lexer::new_cs(bytes).collect(),
         _ => Lexer::new(bytes).collect(),
     };
     let mut reader = Reader {

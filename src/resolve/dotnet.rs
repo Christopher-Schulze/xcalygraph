@@ -152,6 +152,104 @@ impl Index<'_> {
         )
     }
 
+    /// The class that `new Store()` or `new Store<Row>()` makes where a namespace has both: the one
+    /// with as many type parameters as the call has type arguments.
+    #[cfg(any(
+        feature = "lang-java",
+        feature = "lang-csharp",
+        feature = "lang-kotlin",
+        feature = "lang-scala",
+        feature = "lang-groovy"
+    ))]
+    pub(super) fn made_class(
+        &self,
+        name: &crate::domain::name::Name,
+        forms: Option<&str>,
+        targets: &[(u32, Confidence)],
+    ) -> Option<u32> {
+        let &(target, _) = targets.first()?;
+        let known = self.symbols.get(target as usize)?;
+        if !known.kind.is_type() || known.name != *name {
+            return None;
+        }
+        let twins = self
+            .types
+            .get(&(self.module_of(known.file), name.as_str()))?;
+        if !self.of_several_counts(twins) {
+            return None;
+        }
+        let given = forms
+            .and_then(super::overloads::stated_types)
+            .and_then(|(types, _)| types.split(' ').next()?.parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut fitting = twins
+            .iter()
+            .copied()
+            .filter(|&class| self.type_parameter_count(class) == given)
+            .map(|class| {
+                self.dotnet_parts
+                    .get(&class)
+                    .map_or(class, |parts| parts[0])
+            });
+        let first = fitting.next()?;
+        fitting.all(|class| class == first).then_some(first)
+    }
+
+    /// Without C# no call states type arguments that a method could refuse.
+    #[cfg(all(
+        not(feature = "lang-csharp"),
+        any(
+            feature = "lang-java",
+            feature = "lang-kotlin",
+            feature = "lang-scala",
+            feature = "lang-groovy"
+        )
+    ))]
+    pub(super) fn takes_types(&self, _place: (u32, &Ref), _forms: &str, _method: u32) -> bool {
+        true
+    }
+
+    /// The class that `Policy<int>` in front of a call names beside a `Policy`.
+    #[cfg(feature = "lang-csharp")]
+    pub(super) fn generic_class(&self, file: u32, imports: &Imports, written: &str) -> Option<u32> {
+        let (name, types) = crate::domain::type_text::parts(written);
+        let name = name.rsplit('.').next().unwrap_or(name);
+        let count = types.len();
+        let named = self.types_by_name.get(name)?;
+        let own = self.module_of(file);
+        let mut fitting: Ids = named
+            .iter()
+            .copied()
+            .filter(|&class| {
+                let module = self.module_of(self.symbols[class as usize].file);
+                self.type_parameter_count(class) == count
+                    && (module == own
+                        || imports.globs.contains(&module)
+                        || imports.modules.contains(&module))
+            })
+            .collect();
+        self.join_parts(&mut fitting);
+        (fitting.len() == 1).then(|| fitting[0])
+    }
+
+    /// Leaves the first of the declarations that make up a `partial` class.
+    pub(super) fn join_parts(&self, types: &mut Ids) {
+        if types.len() < 2 || self.dotnet_parts.is_empty() {
+            return;
+        }
+        let mut joined = Ids::new();
+        for class in types.iter() {
+            let first = self
+                .dotnet_parts
+                .get(class)
+                .map_or(*class, |parts| parts[0]);
+            if !joined.contains(&first) {
+                joined.push(first);
+            }
+        }
+        *types = joined;
+    }
+
     /// Whether `Handler<A>` and `Handler<A, B>` both remain for a name.
     pub(super) fn of_several_counts(&self, types: &[u32]) -> bool {
         let mut counts = types.iter().map(|&class| self.type_parameter_count(class));
@@ -379,11 +477,41 @@ impl Index<'_> {
                     imports.names.insert(local, Target::Symbols(found));
                 }
             }
+            None if let Some(class) = self.nested_class(&full) => {
+                imports
+                    .names
+                    .insert(local, Target::Symbols(smallvec::smallvec![class]));
+            }
             None => {
                 imports.names.insert(local, Target::External(String::new()));
                 self.dotnet_external(spec, imports);
             }
         }
+    }
+
+    /// The class that `Shop.Rows.Row` names inside another one.
+    fn nested_class(&self, path: &str) -> Option<u32> {
+        let (_, name) = path.rsplit_once('.')?;
+        let mut classes = self.types_by_name.get(name)?.iter().copied();
+        classes.find(|&class| {
+            let mut rest = path;
+            let mut at = class;
+            loop {
+                let symbol = &self.symbols[at as usize];
+                let Some(outer) = rest.strip_suffix(symbol.name.as_str()) else {
+                    return false;
+                };
+                let Some(outer) = outer.strip_suffix('.') else {
+                    return false;
+                };
+                rest = outer;
+                if symbol.parent == NONE {
+                    let module = self.modules.get(&namespace_key(rest));
+                    return module == Some(self.module_of(symbol.file));
+                }
+                at = symbol.parent;
+            }
+        })
     }
 
     /// The classes of `using static Shop.Rows` and `import static shop.Rows.*`, whose members need
@@ -907,22 +1035,7 @@ impl Index<'_> {
         receiver: Option<&str>,
     ) -> Option<Outcome> {
         let own = self.module_of(file);
-        let mut candidates: Ids = self
-            .by_name
-            .get(name)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|&candidate| {
-                let symbol = &self.symbols[candidate as usize];
-                let module = self.module_of(symbol.file);
-                symbol.kind == SymKind::Method
-                    && symbol.signature.contains("(this ")
-                    && (module == own
-                        || imports.globs.contains(&module)
-                        || imports.modules.contains(&module))
-            })
-            .collect();
+        let mut candidates = self.extensions_named(file, imports, name);
         let mut proven = false;
         if let Some(receiver) = receiver {
             let receiver = receiver

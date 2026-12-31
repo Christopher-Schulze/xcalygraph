@@ -679,6 +679,16 @@ pub const STEP_PART: &str = "#part";
     feature = "lang-swift"
 ))]
 pub const LAMBDA_RESULT: &str = "=>";
+
+/// Beside [`LAMBDA_RESULT`] whether a lambda of C# gives a value: `1`, or `0` where it cannot.
+#[cfg(any(
+    feature = "lang-java",
+    feature = "lang-csharp",
+    feature = "lang-dart",
+    feature = "lang-kotlin",
+    feature = "lang-swift"
+))]
+pub const LAMBDA_GIVES: &str = "=>!";
 /// Step of a path of C# that waits: `await store.Load()` gives the row of a `Task<Row>`.
 #[cfg(any(
     feature = "lang-java",

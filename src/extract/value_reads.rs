@@ -78,9 +78,9 @@ fn tokens_of(file_type: FileType, source: &[u8]) -> Option<Rc<Vec<Token>>> {
         #[cfg(feature = "lang-swift")]
         FileType::Swift => Reading::Swift,
         FileType::Php if memchr::memmem::find(source, b"<<<").is_some() => return None,
-        FileType::Php | FileType::Java | FileType::CSharp | FileType::Groovy | FileType::Scala => {
-            Reading::Plain
-        }
+        #[cfg(feature = "lang-csharp")]
+        FileType::CSharp => Reading::CSharp,
+        FileType::Php | FileType::Java | FileType::Groovy | FileType::Scala => Reading::Plain,
         FileType::Dart => Reading::Dart,
         _ => return None,
     };

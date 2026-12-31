@@ -2,6 +2,7 @@ GET /Home/Edit -calls-> Shop.Web.HomeController.Edit @6
 POST /Home/Edit -calls-> Shop.Web.HomeController.Edit @8
 Shop.Admin/Pages/Index.cshtml.Index -uses?-> Shop.Admin.IndexModel @2
 Shop.Web.CartSummaryViewComponent.Invoke -references-> Shop.Web/Pages/Shared/Components/CartSummary/Default.cshtml.Default @12
+Shop.Web.Components.Create -calls-> Shop.Web.Models.Item @14
 Shop.Web.Components.Create -uses-> Shop.Web.Components.Create.Pick @6
 Shop.Web.Components.Create -uses-> Shop.Web.Components.Create.Save @8
 Shop.Web.Components.Create -uses-> Shop.Web.Components.Rows.Row @6
@@ -17,6 +18,7 @@ Shop.Web.HomeController.Edit -references-> Shop.Web/Views/Home/Edit.cshtml.Edit 
 Shop.Web.HomeController.Edit -references-> Shop.Web/Views/Shared/Done.cshtml.Done @8
 Shop.Web.Models.ItemService.All -uses-> Shop.Web.Models.Item @8
 Shop.Web.Models.ItemService.Create -uses-> Shop.Web.Models.Item @7
+Shop.Web.Pages.IndexModel -calls-> Shop.Web.Models.Item @9
 Shop.Web.Pages.IndexModel -uses-> Shop.Web.Models.Item @9
 Shop.Web.Pages.IndexModel.OnPostSaveAsync -references-> Shop.Web/Pages/Orders/Index.cshtml.Index @11
 Shop.Web/Pages/Index.cshtml.Index -calls-> Shop.Web.HomeController.Edit @10
