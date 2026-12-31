@@ -15,8 +15,10 @@ use crate::extract::fast::lexer::{Lexer, Tok, Token};
 use std::ops::Range;
 
 mod macros;
+mod wrapped;
 
 pub use macros::GeneratedFunction;
+pub use wrapped::unwrapped_items;
 
 /// Work guard against pathological token streams (mirrors the Python skim).
 const MATCH_LIMIT: u32 = 4_000_000;
@@ -199,6 +201,8 @@ struct ImplRec {
     start: u32,
     end: u32,
     target: String,
+    /// `target`, or the list that the block is for.
+    block: String,
     trait_name: Option<String>,
     /// Start bytes of direct `function_item` names in the body.
     fn_name_starts: Vec<u32>,
@@ -592,7 +596,7 @@ fn root_ref_suppressed(text: &str) -> bool {
     matches!(text, "crate" | "self" | "super")
 }
 
-fn is_primitive(text: &str) -> bool {
+pub fn is_primitive(text: &str) -> bool {
     PRIMITIVE_TYPES.contains(&text)
 }
 
@@ -2533,11 +2537,14 @@ impl<'a> Parser<'a> {
         let member = |at: usize| {
             self.toks[at].kind == Tok::Word
                 && (is_macro_ident(self.tok_text(at))
+                    || is_reserved_ident(self.tok_text(at))
                     || matches!(self.tok_text(at), "self" | "Self" | "super" | "crate"))
         };
         let dot = |at: usize| self.is_member_dot(at);
         let mut steps = crate::extract::lang::rust::MacroSteps::default();
         let mut at = previous(name).filter(|&at| dot(at))?;
+        let end = previous(at)?;
+        let mut arguments = false;
         loop {
             let mut token = previous(at)?;
             while self.is_punct(token, b'?') {
@@ -2551,12 +2558,15 @@ impl<'a> Parser<'a> {
             }
             let call = self.is_punct(token, b')');
             if call {
-                token = previous(self.match_paren_back(token, first)?)?;
+                let open = self.match_paren_back(token, first)?;
+                arguments |= self.next_code(open + 1) != Some(token);
+                token = previous(open)?;
             }
             if !member(token) {
                 return None;
             }
             let mut text = self.tok_text(token).to_owned();
+            let mut head = token;
             let mut before = previous(token);
             while let Some(second) = before.filter(|&at| self.is_punct(at, b':'))
                 && let Some(colon) = previous(second)
@@ -2564,15 +2574,28 @@ impl<'a> Parser<'a> {
             {
                 let parent = previous(colon).filter(|&at| member(at))?;
                 text = format!("{}::{text}", self.tok_text(parent));
+                head = parent;
                 before = previous(parent);
             }
             steps.member(text, call)?;
             match before {
                 Some(before) if dot(before) => at = before,
                 Some(before) if self.is_punct(before, b'$') => return None,
+                // What is handed over tells the value: `Pin::new(&mut self.io)`.
+                _ if arguments => {
+                    return self.written_receiver(head, end).or_else(|| steps.finish());
+                }
                 _ => return steps.finish(),
             }
         }
+    }
+
+    /// The text of a short receiver, as outside of a macro.
+    fn written_receiver(&self, first: usize, last: usize) -> Option<String> {
+        let text = self.text_of(self.byte_of(first), self.end_of(last));
+        let plain = |at: usize| !self.is_comment(at) && !self.is_punct(at, b'$');
+        (text.len() <= QUALIFIER_BUDGET && (first..=last).all(plain))
+            .then(|| clip_space(text, QUALIFIER_BUDGET))
     }
 
     /// Binds `name` of a closure parameter `|.., name: Type, ..|` inside macro arguments (the
@@ -6732,8 +6755,9 @@ impl<'a> Parser<'a> {
         let mut where_bounds: Vec<(BoundInfo, Option<String>)> = Vec::new();
         self.parse_where(WhereSink::Collect(&mut where_bounds))?;
         let open = self.expect_punct(b'{')?;
-        let target =
-            crate::extract::engine::impl_owner(&self.tok_range_text(type_range.0, type_range.1));
+        let written = self.tok_range_text(type_range.0, type_range.1);
+        let target = crate::extract::engine::impl_owner(&written);
+        let block = crate::extract::engine::impl_target(&written);
         let trait_name =
             trait_range.map(|(f, l)| crate::extract::engine::type_name(&self.tok_range_text(f, l)));
         let impl_id = self.impls.len();
@@ -6749,6 +6773,7 @@ impl<'a> Parser<'a> {
             start: self.byte_of(start_tok),
             end: 0,
             target,
+            block,
             trait_name,
             fn_name_starts: Vec::new(),
             pending_bounds,
@@ -7353,7 +7378,7 @@ impl<'a> Parser<'a> {
                     Some(body) => body,
                     None => {
                         let written = self.text_of(def.start, def.end);
-                        let cut = crate::extract::engine::first_header(written).len();
+                        let cut = crate::extract::engine::rust_header(written).len();
                         def.start + u32::try_from(cut).unwrap_or(0)
                     }
                 };
@@ -7430,7 +7455,10 @@ impl<'a> Parser<'a> {
             let Some(kind) = raw.kind else {
                 continue;
             };
-            let is_builtin = raw.qualifier.is_none() && (self.hooks.builtin)(&raw.name);
+            // `char('+')`: a type of the language is never called.
+            let is_builtin = raw.qualifier.is_none()
+                && (self.hooks.builtin)(&raw.name)
+                && !(kind == RefKind::Call && is_primitive(&raw.name));
             let is_macro_identity = raw.identity.as_deref() == Some("rust:macro");
             let is_local = local_functions.contains(&(raw.name, is_macro_identity));
             let rebound = matches!(kind, RefKind::Type | RefKind::Value)
@@ -7459,7 +7487,7 @@ impl<'a> Parser<'a> {
                     reference: Ref {
                         kind: RefKind::Implement,
                         name: Name::from(trait_name.clone()),
-                        qualifier: Some(Name::from(record.target.clone())),
+                        qualifier: Some(Name::from(record.block.clone())),
                         scope: None,
                         line: self.line_of_byte(record.start),
                         byte: record.start,

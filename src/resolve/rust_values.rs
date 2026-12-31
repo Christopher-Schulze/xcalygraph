@@ -248,7 +248,11 @@ pub(super) fn method_result(kind: Container, parts: &[&str], method: &str) -> Op
             "get" | "first" | "last" | "pop" | "pop_first" | "pop_last" | "take" | "get_mut"
             | "first_mut" | "last_mut" | "pop_front" | "pop_back" | "front" | "back"
             | "front_mut" | "back_mut" | "peek" => option(first),
-            "remove" | "swap_remove" if kind == Container::Sequence => Some(first.to_owned()),
+            "remove" | "swap_remove" | "get_unchecked" | "get_unchecked_mut"
+                if kind == Container::Sequence =>
+            {
+                Some(first.to_owned())
+            }
             "split_first" | "split_last" => option(&format!("({first}, [{first}])")),
             "chunks" | "chunks_exact" | "windows" | "split" => iterator(&format!("[{first}]")),
             "split_at" => Some(format!("([{first}], [{first}])")),
@@ -1102,8 +1106,7 @@ impl Index<'_> {
                     {
                         return None;
                     }
-                    let (_, declared) = alias.signature.split_once('=')?;
-                    let declared = declared.trim().trim_end_matches(';');
+                    let declared = crate::domain::rust_text::aliased(&alias.signature)?;
                     let scope = Some(candidate - self.base[alias.file as usize]);
                     Some((declared, alias.file, scope))
                 })

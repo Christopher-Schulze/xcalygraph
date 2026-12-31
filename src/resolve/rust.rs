@@ -95,6 +95,19 @@ pub(super) type ImplHeader = (u32, Name, Option<Name>);
 /// Line of the type, trait and type of `impl Shape for Row`.
 pub(super) type ImplTrait = (u32, Name, Name);
 
+/// `Pin::new(&mut self.io).poll(cx)` runs the method of what is pinned.
+#[cfg(feature = "lang-rust")]
+pub(super) fn is_pinned(reference: &Ref) -> bool {
+    let qualifier = reference.qualifier.as_deref();
+    qualifier.is_some_and(|text| text.starts_with("Pin::new(") && text.ends_with(')'))
+}
+
+/// Whether the owner of a method is the type of a block: `ext::Row` or `Row`.
+fn same_owner(owner: &str, block: &str) -> bool {
+    let last = |path: &'_ str| path.rsplit("::").next().map(str::to_owned);
+    last(owner) == last(block)
+}
+
 /// The `impl` blocks of a file that implement a trait.
 pub(super) fn impl_traits(references: &[Ref]) -> Vec<ImplTrait> {
     let mut found: Vec<ImplTrait> = references
@@ -216,8 +229,15 @@ impl<'a> Index<'a> {
                 } else {
                     0
                 };
-                self.rust_path_within(file, depth, &segments)
-                    .map(|target| (target, false))
+                let base = self.rust_path_within(file, depth, &segments);
+                // `use crate::helpers::*; use counting::State;` with a module of `helpers`.
+                let base = match base {
+                    Some(Target::External(_)) if !matches!(segments[0], "crate" | "self") => {
+                        self.rust_opened_path(file, facts, &segments).or(base)
+                    }
+                    base => base,
+                };
+                base.map(|target| (target, false))
             };
             let Some((base, is_leaf)) = base else {
                 continue;
@@ -279,6 +299,19 @@ impl<'a> Index<'a> {
             }
             imports.names.insert(local.to_string(), target);
         }
+        // `use crate::parser::prelude::*` of `mod prelude { .. }` with its body in a file.
+        let opened: Ids = imports
+            .rust_variants
+            .iter()
+            .filter_map(|(_, base)| match base {
+                Target::Symbols(found) if found.len() == 1 => Some(found[0]),
+                _ => None,
+            })
+            .filter(|&id| self.symbols[id as usize].kind == SymKind::Mod)
+            .collect();
+        for module in opened {
+            self.rust_inline_names(module, imports);
+        }
         // `mod child;` declarations make child modules visible by name.
         let module = self.module_of(file);
         let key = self.modules.modules[module as usize].key.clone();
@@ -328,6 +361,54 @@ impl<'a> Index<'a> {
             }
         }
         self.rust_glob_names(file, &key, imports);
+    }
+
+    /// A path whose first name is a module that another `use` line of the file opens.
+    fn rust_opened_path(&self, file: u32, facts: &Facts, segments: &[&str]) -> Option<Target> {
+        let mut globs = facts
+            .imports
+            .iter()
+            .filter(|import| import.names.first().is_some_and(|name| name == "*"));
+        globs.find_map(|import| {
+            let path: Vec<&str> = import.spec.split("::").filter(|s| !s.is_empty()).collect();
+            let base = self.rust_path(file, &path)?;
+            if !matches!(base, Target::Module(_)) {
+                return None;
+            }
+            let found = segments
+                .iter()
+                .try_fold(base, |base, segment| self.rust_member(file, &base, segment));
+            found.filter(|target| !matches!(target, Target::External(_)))
+        })
+    }
+
+    /// What a glob brings in of a module that is written with its body: items and re-exports.
+    fn rust_inline_names(&self, module: u32, imports: &mut Imports) {
+        let block = &self.symbols[module as usize];
+        let Some(facts) = self.facts(block.file) else {
+            return;
+        };
+        let base = self.base[block.file as usize];
+        for (index, symbol) in facts.symbols.iter().enumerate() {
+            if symbol.parent == Some(module - base) {
+                let found = Target::Symbols(smallvec::smallvec![base + index as u32]);
+                let names = &mut imports.names;
+                names.entry(symbol.name.to_string()).or_insert(found);
+            }
+        }
+        for import in facts.imports.iter().filter(|import| {
+            import.reexport && (block.line..=block.end_line).contains(&import.line)
+        }) {
+            let Some(local) = import.alias.as_ref().or(import.names.first()) else {
+                continue;
+            };
+            if local != "*"
+                && !imports.names.contains_key(local.as_str())
+                && let Some(target) = self.rust_inline_reexport(module, local)
+            {
+                imports.names.insert(local.to_string(), target);
+            }
+        }
     }
 
     /// Names a glob brings in besides the items of its module: re-exports, and for an enclosing
@@ -598,6 +679,18 @@ impl<'a> Index<'a> {
 
     /// The trait whose `impl` block holds a method; none for one of the type itself.
     pub(super) fn rust_trait_of(&self, method: u32) -> Option<&str> {
+        let (_, name, _) = self.rust_trait_block(method)?;
+        Some(name.as_str())
+    }
+
+    /// The type of a list in `impl Shape for [Row]`, whose methods have no owner.
+    #[cfg(feature = "lang-rust")]
+    pub(super) fn rust_list_owner(&self, method: u32) -> Option<&str> {
+        let (_, _, owner) = self.rust_trait_block(method)?;
+        owner.starts_with('[').then_some(owner.as_str())
+    }
+
+    fn rust_trait_block(&self, method: u32) -> Option<&ImplTrait> {
         let symbol = &self.symbols[method as usize];
         let owner = self.rust_owner(method)?;
         if owner.is_empty() && symbol.kind != SymKind::Method {
@@ -605,7 +698,12 @@ impl<'a> Index<'a> {
         }
         let traits = self.rust_impl_traits.get(&symbol.file)?;
         let behind = traits.partition_point(|(line, ..)| *line <= symbol.line);
-        let (line, name, _) = traits[..behind].last()?;
+        let block = traits[..behind].last()?;
+        let (line, _, known) = block;
+        // `impl Flat { .. }` behind `impl Shape for Row {}`.
+        if !owner.is_empty() && !known.is_empty() && !same_owner(owner, known) {
+            return None;
+        }
         // Another `impl` starts between the trait and the method: `impl Row {`.
         let headers = self.rust_impl_arguments.get(&symbol.file)?;
         let from = headers.partition_point(|(known, ..)| known < line);
@@ -616,9 +714,7 @@ impl<'a> Index<'a> {
             .map(|(line, ..)| *line);
         // `impl From<&Row> for Row` names the type twice on its line.
         let first = lines.next();
-        lines
-            .all(|line| Some(line) == first)
-            .then_some(name.as_str())
+        lines.all(|line| Some(line) == first).then_some(block)
     }
 
     /// Method `name` of these traits with those of their implementations, unless they are many.
@@ -1068,7 +1164,22 @@ impl<'a> Index<'a> {
         } else {
             0
         };
-        self.rust_path_within(file, depth, segments)
+        let target = self.rust_path_within(file, depth, segments);
+        // `use crate::client::conn;` makes `conn::http1` a path of the project.
+        if matches!(target, Some(Target::External(_)))
+            && let Some(first) = self
+                .file_imports
+                .get(file as usize)
+                .and_then(|imports| imports.names.get(*segments.first()?))
+                .filter(|first| !matches!(first, Target::External(_)))
+        {
+            return segments[1..]
+                .iter()
+                .try_fold(first.clone(), |base, segment| {
+                    self.rust_member(file, &base, segment)
+                });
+        }
+        target
     }
 
     /// A sibling of an explicit suite can also be a target in its own right.
@@ -1344,6 +1455,9 @@ impl<'a> Index<'a> {
                     .iter()
                     .flat_map(|&symbol| self.members(symbol, name))
                     .collect();
+                if let (true, &[module]) = (found.is_empty(), symbols.as_slice()) {
+                    return self.rust_inline_reexport(module, name);
+                }
                 (!found.is_empty()).then_some(Target::Symbols(found))
             }
             Target::External(external) => {
@@ -1351,6 +1465,70 @@ impl<'a> Index<'a> {
                 Some(Target::External(external.clone()))
             }
         }
+    }
+
+    /// What `mod name { pub use super::rows::*; }` re-exports as `name`.
+    fn rust_inline_reexport(&self, module: u32, name: &str) -> Option<Target> {
+        let block = &self.symbols[module as usize];
+        if block.kind != SymKind::Mod || block.flags & FLAG_DECLARATION != 0 {
+            return None;
+        }
+        let _guard = DepthGuard::enter()?;
+        let file = block.file;
+        let facts = self.facts(file)?;
+        let inner = |line: u32| {
+            facts.symbols.iter().any(|other| {
+                other.kind() == SymKind::Mod
+                    && other.line > block.line
+                    && other.line <= line
+                    && line <= other.end_line
+            })
+        };
+        let around = std::iter::successors(Some(module), |&id| {
+            Some(self.symbols[id as usize].parent).filter(|&parent| parent != NONE)
+        });
+        let depth = around.count();
+        let lines = facts.imports.iter().filter(|import| {
+            import.reexport
+                && (block.line..=block.end_line).contains(&import.line)
+                && !inner(import.line)
+        });
+        let mut found = [None, None];
+        for import in lines {
+            let Some(imported) = import.names.first() else {
+                continue;
+            };
+            let glob = imported == "*";
+            if !glob && import.alias.as_ref().unwrap_or(imported) != name {
+                continue;
+            }
+            let segments: Vec<&str> = import.spec.split("::").filter(|s| !s.is_empty()).collect();
+            // The modules inside of the file are levels in front of the one of the file.
+            let up = segments.iter().take_while(|it| **it == "super").count();
+            let target = if up > 0 && up < depth {
+                None
+            } else if up > 0 {
+                let mut path = vec!["super"; up - depth];
+                if path.is_empty() {
+                    path.push("self");
+                }
+                path.extend(&segments[up..]);
+                self.rust_path(file, &path)
+            } else {
+                self.rust_path(file, &segments)
+            };
+            let member = target
+                .filter(|base| !matches!(base, Target::External(_)))
+                .and_then(|base| {
+                    self.rust_value_member(file, &base, if glob { name } else { imported })
+                });
+            let place = &mut found[usize::from(glob)];
+            if place.is_none() {
+                *place = member;
+            }
+        }
+        let [named, open] = found;
+        named.or(open)
     }
 
     /// What a plain `use` line of `module` names `name`: visible in the module and below it.

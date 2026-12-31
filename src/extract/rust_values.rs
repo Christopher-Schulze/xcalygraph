@@ -14,6 +14,7 @@ use crate::domain::facts::{
     self, Binding, Facts, RefKind, RustValueKind, SourceIdentity, SourceIdentityKind, SymKind,
 };
 use crate::domain::hash::{FastMap, FastSet};
+use crate::domain::name::Name;
 use std::ops::Range;
 
 /// Characters of a value or pattern that is kept.
@@ -34,6 +35,8 @@ struct Reader<'t> {
     /// The bracket around each open one, by nesting; filled while the file is read.
     around: Vec<usize>,
     lines: Vec<Line>,
+    /// Methods that the file declares more than once: the argument of a call tells them apart.
+    repeated: FastSet<Name>,
 }
 
 /// Adds the lines of a file whose words are `tokens`: the fast reader has them at hand.
@@ -58,6 +61,7 @@ pub(super) fn add(text: &str, tokens: impl Iterator<Item = Token>, parsed: &mut 
             code,
             around: Vec::new(),
             lines: Vec::new(),
+            repeated: repeated_methods(facts),
         };
         reader.read();
         locals = reader.kept(read, facts);
@@ -81,6 +85,76 @@ pub(super) fn add(text: &str, tokens: impl Iterator<Item = Token>, parsed: &mut 
     }
     identities.sort_by_key(|identity| (identity.kind, identity.index));
     facts.source_identities = (!identities.is_empty()).then(|| identities.into_boxed_slice());
+}
+
+/// Keeps the header of each function whose signature had to do without the types of its parameters.
+pub(super) fn add_headers(text: &str, spans: &Spans, facts: &mut Facts) {
+    const SIGNATURE: usize = 160;
+    const LONGEST_HEADER: usize = 2048;
+    let mut added = Vec::new();
+    for (index, (symbol, &(start, end))) in facts.symbols.iter().zip(spans).enumerate() {
+        let Some(source) = text
+            .get(start..end)
+            .filter(|source| source.len() > SIGNATURE && symbol.kind().is_callable())
+        else {
+            continue;
+        };
+        let Some(length) =
+            header_length(source).filter(|&at| (SIGNATURE..LONGEST_HEADER).contains(&at))
+        else {
+            continue;
+        };
+        let header = facts::normalize_space(&source[..length]);
+        // Comments and attributes between the parameters are no part of a type.
+        if header.contains("//") || header.contains("/*") || header.contains("#[") {
+            continue;
+        }
+        let header = super::engine::tidy_brackets(&header);
+        if header.trim_end() != symbol.signature.trim_end()
+            && let Ok(index) = u32::try_from(index)
+        {
+            added.push(SourceIdentity {
+                kind: SourceIdentityKind::Parameters,
+                index,
+                identity: header.trim_end().to_owned(),
+            });
+        }
+    }
+    if added.is_empty() {
+        return;
+    }
+    let known = facts.source_identities.take();
+    let mut identities = known.unwrap_or_default().into_vec();
+    identities.extend(added);
+    identities.sort_by_key(|identity| (identity.kind, identity.index));
+    facts.source_identities = Some(identities.into_boxed_slice());
+}
+
+/// The place of the `{` or `;` behind the header of a function.
+fn header_length(source: &str) -> Option<usize> {
+    let mut depth = 0_i32;
+    for (at, byte) in source.bytes().enumerate() {
+        match byte {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth -= 1,
+            b'{' | b';' if depth == 0 => return Some(at),
+            b'"' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn repeated_methods(facts: &Facts) -> FastSet<Name> {
+    let methods = facts.symbols.iter();
+    let methods = methods.filter(|symbol| symbol.kind() == SymKind::Method);
+    let mut names: Vec<Name> = methods.map(|symbol| symbol.name).collect();
+    names.sort_unstable();
+    names
+        .windows(2)
+        .filter(|pair| pair[0] == pair[1])
+        .map(|pair| pair[0])
+        .collect()
 }
 
 fn words(text: &str) -> impl Iterator<Item = &str> {
@@ -452,12 +526,12 @@ impl<'t> Reader<'t> {
     fn given(&mut self, open: usize) {
         const LONGEST_ARGUMENT: usize = 24;
         let name = self.code.before(open, 1);
-        if open < 4
-            || !self.code.is_word(open - 1)
-            || self.code.before(open, 2) != ":"
-            || self.code.before(open, 3) != ":"
-            || matches!(name, "new" | "clone" | "with_capacity" | "drop")
-        {
+        if open < 4 || !self.code.is_word(open - 1) {
+            return;
+        }
+        let member = self.code.before(open, 2) == "." && self.repeated.contains(&Name::new(name));
+        let path = self.code.before(open, 2) == ":" && self.code.before(open, 3) == ":";
+        if !member && !path || matches!(name, "new" | "clone" | "with_capacity" | "drop") {
             return;
         }
         let head = self.code.before(open, 4);
@@ -478,7 +552,8 @@ impl<'t> Reader<'t> {
         }
         if first.is_empty()
             || first.len() > LONGEST_ARGUMENT
-            || !(head == ">"
+            || !(member
+                || head == ">"
                 || head.starts_with(|ch: char| ch.is_ascii_uppercase() || ch.is_ascii_lowercase()))
         {
             return;
@@ -487,7 +562,8 @@ impl<'t> Reader<'t> {
             at: self.code.start(at),
             holds: at..at,
             kind: RustValueKind::Given,
-            pattern: at..at,
+            // The dot tells a call of a member from one through a path.
+            pattern: if member { at - 1..at } else { at..at },
             value: first,
         });
     }
@@ -917,6 +993,7 @@ mod tests {
             code: Paired::new(text, Lexer::new_rs(text.as_bytes())),
             around: Vec::new(),
             lines: Vec::new(),
+            repeated: FastSet::default(),
         };
         reader.read();
         let read = words(text).collect();

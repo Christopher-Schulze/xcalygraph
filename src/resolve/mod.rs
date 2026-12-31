@@ -164,7 +164,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 355;
+pub const RESOLVE_VERSION: u32 = 356;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -3649,7 +3649,15 @@ impl<'a> Index<'a> {
             let module = imports
                 .and_then(|imports| imports.names.get(qualifier).cloned())
                 .or_else(|| self.rust_path(file, &[qualifier]));
-            if let Some(module @ Target::Module(_)) = module
+            let is_module = |target: &Target| match target {
+                Target::Module(_) => true,
+                // `mod index { pub use super::rows::*; }`
+                Target::Symbols(found) => {
+                    matches!(found.as_slice(), &[one] if self.symbols[one as usize].kind == SymKind::Mod)
+                }
+                Target::External(_) => false,
+            };
+            if let Some(module) = module.filter(is_module)
                 && let Some(Target::Symbols(symbols)) = self.rust_value_member(file, &module, name)
             {
                 return Some(symbols);
@@ -4692,7 +4700,9 @@ impl<'a> Index<'a> {
             } else if let Some(flow) = &rust_flow
                 && reference.kind == RefKind::Call
                 && reference.qualifier.is_some()
-                && (!matches!(outcome, Outcome::Targets(..)) || flow.is_newer(reference))
+                && (!matches!(outcome, Outcome::Targets(..))
+                    || flow.is_newer(reference)
+                    || rust::is_pinned(reference))
                 && let Some(found) = flow.outcome(reference)
             {
                 outcome = found;

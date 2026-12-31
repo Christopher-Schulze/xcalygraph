@@ -203,6 +203,24 @@ fn push_chain(shape: &mut String, chain: &str) -> Option<()> {
     Some(())
 }
 
+/// `Row<T>` of `type Item<T> = Row<T>;`; none for `type Sampler: Sample<X = Self>;`.
+pub fn aliased(signature: &str) -> Option<&str> {
+    let (mut depth, mut before) = (0_i32, 0);
+    for (at, byte) in signature.bytes().enumerate() {
+        match byte {
+            b'<' | b'(' | b'[' => depth += 1,
+            b'>' if before != b'-' => depth -= 1,
+            b')' | b']' => depth -= 1,
+            b'=' if depth == 0 => {
+                return Some(signature[at + 1..].trim().trim_end_matches(';').trim_end());
+            }
+            _ => {}
+        }
+        before = byte;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

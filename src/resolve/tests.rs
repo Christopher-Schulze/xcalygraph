@@ -212,6 +212,7 @@ fn marked_calls_go_to_their_overloads() -> Result<(), Box<dyn std::error::Error>
         ("c-platform-forms", 8),
         ("java-nested-and-generic", 60),
         ("rust-operators-and-paths", 20),
+        ("rust-macros-and-bounds", 55),
         ("shell-loaded-scripts", 12),
         ("ts-expected-objects", 34),
     ] {

@@ -302,7 +302,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 416;
+const EXTRACTION_VERSION: u32 = 417;
 
 /// Keeps the whole parameter lists of functions whose signature is cut. A build with none of the
 /// languages that read arguments leaves them out.
@@ -685,6 +685,17 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     } else {
         content
     };
+    #[cfg(feature = "lang-rust")]
+    let unwrapped;
+    #[cfg(feature = "lang-rust")]
+    let content = if record.file_type == Some(FileType::Rust)
+        && let Some(rewritten) = fast::rust::unwrapped_items(content, &lang::rust::PACK.hooks)
+    {
+        unwrapped = rewritten;
+        unwrapped.as_slice()
+    } else {
+        content
+    };
     // World of Warcraft `.toc` files list the addon's files; they are no Lua source.
     let toc = record.path.ends_with(".toc");
     let grammar = record
@@ -971,6 +982,10 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     #[cfg(feature = "lang-typescript")]
     if record.file_type == Some(FileType::TypeScript) {
         whole_parameters(content, &spans, &mut facts);
+    }
+    #[cfg(feature = "lang-rust")]
+    if record.file_type == Some(FileType::Rust) {
+        rust_values::add_headers(&String::from_utf8_lossy(content), &spans, &mut facts);
     }
     #[cfg(feature = "lang-cpp")]
     if record.file_type == Some(FileType::Cpp) {

@@ -3606,7 +3606,7 @@ macro_rules! build {
                 "4 Call |edge",
                 "4 Call store|get",
                 "4 Type |io",
-                "4 Call silphscope:chain:store,get()|name",
+                "4 Call store.get(1)|name",
                 "4 Call io::Error|new",
                 "5 Type |Low",
                 "5 Call self::|go",

@@ -3938,6 +3938,12 @@ fn assemble(assembly: Assembly) -> Parsed {
                 return None;
             }
             let builtin = raw.qualifier.is_none() && (hooks.builtin)(&raw.name);
+            // `char('+')`: a type of the language is never called.
+            #[cfg(feature = "lang-rust")]
+            let builtin = builtin
+                && !(kind == RefKind::Call
+                    && path.ends_with(".rs")
+                    && super::fast::rust::is_primitive(&raw.name));
             #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
             let builtin = builtin && !own_names.contains(raw.name.as_str());
             let local_function = local_functions.contains(&(
@@ -4295,7 +4301,12 @@ fn assemble(assembly: Assembly) -> Parsed {
                 reference: Ref {
                     kind: RefKind::Implement,
                     name: Name::new(trait_name),
-                    qualifier: Some(Name::new(target)),
+                    qualifier: Some(match impl_node.child_by_field_name("type") {
+                        Some(written) if path.ends_with(".rs") && target.is_empty() => {
+                            Name::from(impl_target(written.utf8_text(source).unwrap_or_default()))
+                        }
+                        _ => Name::new(target),
+                    }),
                     scope: None,
                     line: row(*impl_node),
                     byte: u32::try_from(impl_node.start_byte()).unwrap_or(facts::NO_BYTE),
@@ -6127,6 +6138,32 @@ pub fn impl_owner(text: &str) -> String {
         .map_or_else(|| type_name(text), str::to_owned)
 }
 
+/// The type a Rust `impl` block of a trait is for: its owner, `[u8]` for the list that has none.
+pub fn impl_target(text: &str) -> String {
+    let owner = impl_owner(text);
+    if !owner.is_empty() {
+        return owner;
+    }
+    let mut list = text.trim();
+    loop {
+        let tail = list.strip_prefix('&').unwrap_or(list).trim_start();
+        let tail = tail.strip_prefix("mut ").unwrap_or(tail).trim_start();
+        let tail = match tail.strip_prefix('\'') {
+            Some(rest) => rest.split_once(' ').map_or("", |(_, tail)| tail),
+            None => tail,
+        };
+        if tail == list {
+            break;
+        }
+        list = tail;
+    }
+    if list.starts_with('[') {
+        facts::normalize_space(list).to_string()
+    } else {
+        owner
+    }
+}
+
 /// The impl type or trait around a Rust `type` item: such a type is reachable through its owner only.
 fn rust_associated_type_owner(node: Node, path: &str, source: &[u8]) -> Option<String> {
     if !path.ends_with(".rs") || !matches!(node.kind(), "type_item" | "associated_type") {
@@ -6614,6 +6651,7 @@ fn signature(node: Node, source: &[u8], kind: SymKind, path: &str) -> String {
         _ if kind == SymKind::Method && raw.starts_with(['-', '+']) => &method_header(&raw),
         Some(_) => raw.as_ref(),
         None if kind.is_callable() && is_c_family_path(path) => prototype_header(&raw),
+        None if path.ends_with(".rs") => rust_header(&raw),
         None if declares_without_body(path) => first_header(&raw),
         None => raw.split(['{', '\n']).next().unwrap_or_default(),
     };
@@ -6671,6 +6709,15 @@ pub(in crate::extract) fn prototype_header(text: &str) -> &str {
         _ => return header,
     };
     &text[..open + first_header(&text[open..]).len()]
+}
+
+/// The header of an item of Rust without a body. `type Rows<T> =` goes on in the next line.
+pub(in crate::extract) fn rust_header(text: &str) -> &str {
+    let header = first_header(text);
+    if header.trim_end().ends_with('=') && !text.contains('{') {
+        return text;
+    }
+    header
 }
 
 /// The header of a declaration without a body: its annotations and the line behind them, up to a
@@ -7417,7 +7464,7 @@ fn shrink_list(signature: &str, open: usize, shrink: fn(&str) -> String) -> Stri
             }
             continue;
         }
-        if ch == '"' || ch == '\'' {
+        if ch == '"' || ch == '\'' && !is_lifetime(signature, index) {
             quote = Some(ch);
             continue;
         }
@@ -7456,6 +7503,19 @@ fn shrink_list(signature: &str, open: usize, shrink: fn(&str) -> String) -> Stri
         }
     }
     short + &signature[close..]
+}
+
+/// Whether the `'` at `at` begins a lifetime of Rust: `&'a Row`, `Input<'_>`, `dyn Row + 'static`.
+fn is_lifetime(signature: &str, at: usize) -> bool {
+    let word = signature[at + 1..]
+        .bytes()
+        .take_while(|&byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        .count();
+    let before = signature[..at].trim_end();
+    word > 0
+        && !signature[at + 1 + word..].starts_with('\'')
+        && before.ends_with(['&', '<', '+', ','])
+        && signature.contains("fn ")
 }
 
 /// Byte offset of `wanted` outside brackets and string quotes.
@@ -7795,6 +7855,11 @@ mod tests {
         assert_eq!(
             compact_parameters(pascal, "Add", 60),
             "class function TCore.Add(const Kind; const Path, Name; Size = …): TCore"
+        );
+        let lifetimes = "pub(crate) fn on_key<'s>(event: &'s Event, input: &mut Input<'_>, source: Source<'_>, errors: &mut dyn Sink) -> Key";
+        assert_eq!(
+            compact_parameters(lifetimes, "on_key", 60),
+            "pub(crate) fn on_key<'s>(event, input, source, errors) -> Key"
         );
         // Short signatures stay as written.
         assert_eq!(compact_parameters("fn f(a: u8)", "f", 160), "fn f(a: u8)");

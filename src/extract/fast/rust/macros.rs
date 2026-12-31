@@ -22,6 +22,15 @@ type Span = (usize, usize);
 struct Rule {
     matcher: Span,
     functions: Vec<Template>,
+    calls: Vec<Invocation>,
+}
+
+/// `handler!($name, GET);` among the items of an expansion.
+struct Invocation {
+    /// Enclosing `$( .. )` repetitions.
+    depth: usize,
+    name: usize,
+    arguments: Span,
 }
 
 /// `fn $name` in the expansion of a rule.
@@ -41,6 +50,13 @@ struct Template {
 struct Captures<'t> {
     variables: Vec<(&'t str, Span)>,
     repeats: Vec<Captures<'t>>,
+}
+
+/// The captures that the variables of an expansion stand for: those of the enclosing repetitions,
+/// and of the rule that handed the arguments on.
+struct Scopes<'e, 't> {
+    captures: Vec<&'e Captures<'t>>,
+    outer: Option<&'e Scopes<'e, 't>>,
 }
 
 enum Failure {
@@ -63,6 +79,10 @@ struct Repetition {
 
 /// Nesting of groups and repetitions a matcher may have.
 const MAX_MATCHER_DEPTH: usize = 8;
+/// Rules that hand their arguments on to the next one.
+const MAX_INVOCATION_DEPTH: usize = 6;
+/// Rules that the invocations of one file run in all: each can hand on to several others.
+const MAX_INVOCATIONS: usize = 4096;
 
 impl Parser<'_> {
     /// Functions declared by the invocations whose argument groups open at the given tokens.
@@ -72,28 +92,12 @@ impl Parser<'_> {
             return functions;
         }
         let macros = self.function_macros();
+        let left = std::cell::Cell::new(MAX_INVOCATIONS);
         for &open in invocations {
-            let rules = self
-                .prev_code(open)
-                .and_then(|bang| self.prev_code(bang))
-                .and_then(|name| macros.get(self.tok_text(name))?.as_ref());
-            let (Some(rules), Some(close)) = (rules, self.group_close(open, self.toks.len()))
-            else {
-                continue;
-            };
-            for rule in rules {
-                let mut captures = Captures::default();
-                let end = Some(Vec::new());
-                match self.capture(rule.matcher, (open + 1, close), &end, &mut captures, 0) {
-                    Ok(at) if self.code_before(at, close).is_none() => {
-                        for function in &rule.functions {
-                            self.declare(function, &mut vec![&captures], &mut functions);
-                        }
-                        break;
-                    }
-                    Ok(_) | Err(Failure::Mismatch) => {}
-                    Err(Failure::Unknown) => break,
-                }
+            let name = self.prev_code(open).and_then(|bang| self.prev_code(bang));
+            if let (Some(name), Some(close)) = (name, self.group_close(open, self.toks.len())) {
+                let arguments = (open + 1, close);
+                self.invoke((&macros, &left), name, arguments, None, 0, &mut functions);
             }
         }
         // `cfg` siblings in one rule declare the same name once.
@@ -102,6 +106,80 @@ impl Parser<'_> {
         functions.retain(|function| declared.insert(function.start));
         functions.reverse();
         functions
+    }
+
+    /// Declares what the first rule that takes the arguments declares.
+    fn invoke(
+        &self,
+        (macros, left): (&HashMap<&str, Option<Vec<Rule>>>, &std::cell::Cell<usize>),
+        name: usize,
+        arguments: Span,
+        outer: Option<&Scopes<'_, '_>>,
+        depth: usize,
+        functions: &mut Vec<GeneratedFunction>,
+    ) {
+        let Some(Some(rules)) = macros.get(self.tok_text(name)) else {
+            return;
+        };
+        if depth > MAX_INVOCATION_DEPTH || left.get() == 0 {
+            return;
+        }
+        left.set(left.get() - 1);
+        for rule in rules {
+            let mut captures = Captures::default();
+            let end = Some(Vec::new());
+            match self.capture(rule.matcher, arguments, &end, &mut captures, 0) {
+                Ok(at) if self.code_before(at, arguments.1).is_none() => {
+                    let mut scopes = Scopes {
+                        captures: vec![&captures],
+                        outer,
+                    };
+                    for function in &rule.functions {
+                        self.each_repeat(function.depth, &mut scopes, &mut |scopes| {
+                            self.declare(function, scopes, functions);
+                        });
+                    }
+                    for call in &rule.calls {
+                        self.each_repeat(call.depth, &mut scopes, &mut |scopes| {
+                            let (name, given) = (call.name, call.arguments);
+                            self.invoke(
+                                (macros, left),
+                                name,
+                                given,
+                                Some(scopes),
+                                depth + 1,
+                                functions,
+                            );
+                        });
+                    }
+                    return;
+                }
+                Ok(_) | Err(Failure::Mismatch) => {}
+                Err(Failure::Unknown) => return,
+            }
+        }
+    }
+
+    /// Runs `found` once for every set of arguments of the repetitions around a template.
+    #[allow(clippy::only_used_in_recursion)]
+    fn each_repeat<'e, 't>(
+        &self,
+        depth: usize,
+        scopes: &mut Scopes<'e, 't>,
+        found: &mut dyn FnMut(&Scopes<'e, 't>),
+    ) {
+        if scopes.captures.len() > depth {
+            found(scopes);
+            return;
+        }
+        let Some(&captures) = scopes.captures.last() else {
+            return;
+        };
+        for repeat in &captures.repeats {
+            scopes.captures.push(repeat);
+            self.each_repeat(depth, scopes, found);
+            scopes.captures.pop();
+        }
     }
 
     /// Rules of every macro of the file that declares functions named by an argument. A name with
@@ -130,9 +208,10 @@ impl Parser<'_> {
                 .or_insert(rules);
         }
         macros.retain(|_, rules| {
-            rules
-                .as_ref()
-                .is_some_and(|rules| rules.iter().any(|rule| !rule.functions.is_empty()))
+            rules.as_ref().is_some_and(|rules| {
+                let declares = |rule: &Rule| !rule.functions.is_empty() || !rule.calls.is_empty();
+                rules.iter().any(declares)
+            })
         });
         macros
     }
@@ -151,11 +230,13 @@ impl Parser<'_> {
                 return None;
             }
             let body_close = self.group_close(body, last_excl)?;
-            let mut functions = Vec::new();
-            self.function_templates((body + 1, body_close), 0, &mut functions)?;
+            let (mut functions, mut calls) = (Vec::new(), Vec::new());
+            let found = (&mut functions, &mut calls);
+            self.function_templates((body + 1, body_close), 0, found)?;
             rules.push(Rule {
                 matcher: (matcher + 1, close),
                 functions,
+                calls,
             });
             at = self
                 .code_before(body_close + 1, last_excl)
@@ -169,7 +250,7 @@ impl Parser<'_> {
         &self,
         span: Span,
         depth: usize,
-        found: &mut Vec<Template>,
+        (found, calls): (&mut Vec<Template>, &mut Vec<Invocation>),
     ) -> Option<()> {
         let mut item = span.0;
         let mut declaration = None;
@@ -182,7 +263,7 @@ impl Parser<'_> {
                     .code_before(repetition.body.0, repetition.body.1)
                     .is_some_and(|first| self.is_punct(first, b'#'))
                 {
-                    self.function_templates(repetition.body, depth + 1, found)?;
+                    self.function_templates(repetition.body, depth + 1, (found, calls))?;
                     item = repetition.after;
                     declaration = None;
                 }
@@ -208,6 +289,15 @@ impl Parser<'_> {
                     });
                 }
                 at = end;
+            } else if let Some((arguments, end)) = self.invocation(tok, span.1) {
+                calls.push(Invocation {
+                    depth,
+                    name: tok,
+                    arguments,
+                });
+                item = end;
+                declaration = None;
+                at = end;
             } else if self.opens(tok) {
                 at = self.group_close(tok, span.1)? + 1;
                 if self.is_punct(tok, b'{') {
@@ -225,6 +315,21 @@ impl Parser<'_> {
             }
         }
         Some(())
+    }
+
+    /// The arguments of `name!(..)` at a name, and the token behind them.
+    fn invocation(&self, name: usize, limit: usize) -> Option<(Span, usize)> {
+        if self.toks[name].kind != Tok::Word || self.is_word(name, "macro_rules") {
+            return None;
+        }
+        let bang = self
+            .code_before(name + 1, limit)
+            .filter(|&at| self.is_punct(at, b'!'))?;
+        let open = self
+            .code_before(bang + 1, limit)
+            .filter(|&at| self.opens(at))?;
+        let close = self.group_close(open, limit)?;
+        Some(((open + 1, close), close + 1))
     }
 
     /// The `{` or `;` behind a function declaration.
@@ -268,36 +373,40 @@ impl Parser<'_> {
         start.map(|start| (start, end))
     }
 
-    /// Adds the function once for every set of arguments that names it.
-    fn declare<'c, 't>(
+    /// The tokens that a variable stands for, through the rules that handed it on.
+    fn given<'e, 't>(
+        &self,
+        name: &str,
+        scopes: &'e Scopes<'e, 't>,
+    ) -> Option<(Span, Option<&'e Scopes<'e, 't>>)> {
+        let innermost = scopes.captures.iter().rev();
+        let span = innermost
+            .flat_map(|captures| &captures.variables)
+            .find_map(|(known, span)| (*known == name).then_some(*span))?;
+        match (self.variable(span.0), scopes.outer) {
+            (Some(variable), Some(outer)) if span.1 == variable + 1 => {
+                self.given(self.tok_text(variable), outer)
+            }
+            _ => Some((span, scopes.outer)),
+        }
+    }
+
+    /// Adds the function that the arguments name.
+    fn declare(
         &self,
         template: &Template,
-        scopes: &mut Vec<&'c Captures<'t>>,
+        scopes: &Scopes<'_, '_>,
         functions: &mut Vec<GeneratedFunction>,
     ) {
-        let Some(&captures) = scopes.last() else {
-            return;
-        };
-        if scopes.len() <= template.depth {
-            for repeat in &captures.repeats {
-                scopes.push(repeat);
-                self.declare(template, scopes, functions);
-                scopes.pop();
-            }
-            return;
-        }
-        let name = self.tok_text(template.name);
-        let Some(&(_, (first, last_excl))) =
-            captures.variables.iter().find(|(known, _)| *known == name)
-        else {
+        let Some(((first, last_excl), _)) = self.given(self.tok_text(template.name), scopes) else {
             return;
         };
         if last_excl != first + 1 || self.toks[first].kind != Tok::Word {
             return;
         }
         if let (Some(signature), Some(attributes)) = (
-            self.expand(template.declaration, scopes),
-            self.expand(template.attributes, scopes),
+            self.expand(template.declaration, scopes, 0),
+            self.expand(template.attributes, scopes, 0),
         ) {
             functions.push(GeneratedFunction {
                 start: self.byte_of(first),
@@ -307,7 +416,7 @@ impl Parser<'_> {
                     .to_owned(),
                 result: template
                     .result
-                    .and_then(|span| self.expand(span, scopes))
+                    .and_then(|span| self.expand(span, scopes, 0))
                     .map(|result| normalize_space(&result)),
                 attributes: normalize_space(&attributes),
             });
@@ -315,7 +424,10 @@ impl Parser<'_> {
     }
 
     /// Text of an expansion with the arguments filled in.
-    fn expand(&self, span: Span, scopes: &[&Captures<'_>]) -> Option<String> {
+    fn expand(&self, span: Span, scopes: &Scopes<'_, '_>, depth: usize) -> Option<String> {
+        if depth > MAX_INVOCATION_DEPTH {
+            return None;
+        }
         let mut text = String::new();
         let mut at = span.0;
         while let Some(tok) = self.code_before(at, span.1) {
@@ -328,14 +440,18 @@ impl Parser<'_> {
                 continue;
             }
             if let Some(repetition) = self.repetition(tok, span.1) {
-                let captures = scopes.last()?;
+                let captures = scopes.captures.last()?;
                 let used = self.variables_in(repetition.body);
                 let mut parts = Vec::new();
                 for repeat in &captures.repeats {
                     if repeat.variables.iter().any(|(name, _)| used.contains(name)) {
-                        let mut inner = scopes.to_vec();
+                        let mut inner = scopes.captures.clone();
                         inner.push(repeat);
-                        parts.push(self.expand(repetition.body, &inner)?);
+                        let inner = Scopes {
+                            captures: inner,
+                            outer: scopes.outer,
+                        };
+                        parts.push(self.expand(repetition.body, &inner, depth)?);
                     }
                 }
                 let separator = repetition.separator.map_or("", |tok| self.tok_text(tok));
@@ -348,12 +464,13 @@ impl Parser<'_> {
             if name == "crate" {
                 text.push_str(name);
             } else {
-                let (first, last_excl) = scopes
-                    .iter()
-                    .rev()
-                    .flat_map(|captures| &captures.variables)
-                    .find_map(|(known, span)| (*known == name).then_some(*span))?;
-                text.push_str(&self.tok_range_text(first, last_excl));
+                match self.given(name, scopes)? {
+                    // Arguments that an outer rule wrote around its own variables.
+                    (given, Some(outer)) => text.push_str(&self.expand(given, outer, depth + 1)?),
+                    ((first, last_excl), None) => {
+                        text.push_str(&self.tok_range_text(first, last_excl));
+                    }
+                }
             }
             at = variable + 1;
         }
@@ -395,6 +512,9 @@ impl Parser<'_> {
                     at = repetition.after;
                     continue;
                 }
+                if self.documented(argument, arguments.1) {
+                    return Err(Failure::Mismatch);
+                }
                 let name = self.variable(tok).ok_or(Failure::Unknown)?;
                 let fragment = self
                     .code_before(name + 1, matcher.1)
@@ -414,6 +534,9 @@ impl Parser<'_> {
                 argument = end;
                 at = fragment + 1;
                 continue;
+            }
+            if self.documented(argument, arguments.1) {
+                return Err(Failure::Mismatch);
             }
             let found = self
                 .code_before(argument, arguments.1)
@@ -459,19 +582,26 @@ impl Parser<'_> {
         let follow = next
             .zip(self.follow(repetition.after, matcher_end, outer))
             .map(|(next, after)| [next, after].concat());
+        let attributes = self
+            .code_before(repetition.body.0, repetition.body.1)
+            .is_some_and(|first| self.is_punct(first, b'#'));
         let mut argument = arguments.0;
         let mut count = 0usize;
         while !(repetition.operator == b'?' && count == 1) {
-            let Some(mut first) = self.code_before(argument, arguments.1) else {
+            let Some(next) = self.code_before(argument, arguments.1) else {
                 break;
             };
+            let mut first = argument;
             if count > 0
                 && let Some(separator) = repetition.separator
             {
-                if self.tok_text(first) != self.tok_text(separator) {
+                if self.tok_text(next) != self.tok_text(separator) {
                     break;
                 }
-                first += 1;
+                first = next + 1;
+            }
+            if attributes {
+                first = self.code_before(first, arguments.1).unwrap_or(first);
             }
             let mut set = Captures::default();
             match self.capture(
@@ -490,10 +620,27 @@ impl Parser<'_> {
                 Err(Failure::Unknown) => return Err(Failure::Unknown),
             }
         }
+        // `/// Text` is the attribute `#[doc = " Text"]` to a macro; it is kept as a comment here.
+        if attributes && self.documented(argument, arguments.1) {
+            argument = self
+                .next_code(argument)
+                .unwrap_or(arguments.1)
+                .min(arguments.1);
+            count += 1;
+        }
         if repetition.operator == b'+' && count == 0 {
             return Err(Failure::Mismatch);
         }
         Ok(argument)
+    }
+
+    /// Whether a documentation comment stands in front of the next token.
+    fn documented(&self, from: usize, limit: usize) -> bool {
+        let next = self.next_code(from).unwrap_or(limit).min(limit);
+        (from..next).any(|at| {
+            let text = self.tok_text(at);
+            text.starts_with("///") && !text.starts_with("////") || text.starts_with("/**")
+        })
     }
 
     /// First tokens a matcher accepts at `at`.
@@ -525,6 +672,13 @@ impl Parser<'_> {
         }
         if first >= last_excl {
             return Err(Failure::Mismatch);
+        }
+        // `handler!($name, GET)`: a variable that the rule around hands on.
+        if let Some(variable) = self.variable(first)
+            && variable < last_excl
+            && matches!(fragment, "ident" | "tt" | "literal" | "lifetime" | "block")
+        {
+            return Ok(variable + 1);
         }
         let word = self.toks[first].kind == Tok::Word;
         let taken = match fragment {
