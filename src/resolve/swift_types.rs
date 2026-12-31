@@ -40,9 +40,12 @@ const INTEGERS: &[&str] = &[
 #[derive(Clone)]
 pub(super) struct Written {
     pub text: String,
-    file: u32,
-    scope: Option<u32>,
+    pub(super) file: u32,
+    pub(super) scope: Option<u32>,
 }
+
+/// A property that an extension adds: the file, the extended type and the written type.
+pub(super) type Property<'t> = (u32, &'t str, &'t str);
 
 impl Index<'_> {
     /// The method of `index.moved(in: x)` with `extension Int`, `rows[0].show()` and `show()` in
@@ -76,10 +79,28 @@ impl Index<'_> {
                 self.swift_own(file, reference)?
             }
         };
-        let mut found = self.swift_methods(&value, &reference.name);
+        let bound = self.swift_constrained(file, reference, &value);
+        let mut found = match &bound {
+            Some(bounds) => bounds
+                .iter()
+                .flat_map(|bound| self.swift_methods(bound, &reference.name))
+                .collect(),
+            None => self.swift_methods(&value, &reference.name),
+        };
         if let Some(identity) = identity {
-            // Other labels name another method.
-            found.retain(|&mut symbol| self.source_identity_matches(symbol, reference, identity));
+            // Other labels name another method, here or in a class above.
+            let named = |symbol: u32| self.source_identity_matches(symbol, reference, identity);
+            found.retain(|&mut symbol| named(symbol));
+            if found.is_empty()
+                && let Some(types) = self.swift_written_types(&value)
+            {
+                let above = types.iter().flat_map(|&class| self.declaring_types(class));
+                let mut above = above.map(|class| -> Ids {
+                    let own = self.members_direct(class, reference.name.as_str());
+                    own.iter().copied().filter(|&one| named(one)).collect()
+                });
+                found = above.find(|own| !own.is_empty()).unwrap_or_default();
+            }
         }
         if found.is_empty() && *reference.name == *"init" {
             // `self.init(base: 1)` of the initializer that the compiler writes.
@@ -93,8 +114,91 @@ impl Index<'_> {
             };
             return (!made.is_empty()).then(|| super::pick(&made, confidence));
         }
+        // What an extension gives by default stands behind the protocol itself.
+        if found.len() > 1 {
+            let all = found.clone();
+            found.retain(|&mut member| {
+                let asked = self.swift_requirement(member);
+                asked.is_none_or(|asked| !all.contains(&asked))
+            });
+        }
         (!found.is_empty())
             .then(|| super::pick_members(self, found, Confidence::Inferred, reference.arity))
+    }
+
+    /// The type that `where Self == Plain` of a function or extension around a reference names.
+    pub(super) fn swift_equal(&self, file: u32, reference: &Ref, name: &str) -> Option<Ids> {
+        let base = self.base[file as usize];
+        let own = scope_chain(self.facts(file)?, reference.scope)
+            .find_map(|local| self.swift_constraint(base + local, facts::SWIFT_WHERE, name));
+        let name = format!("{}{name}", facts::SWIFT_WHERE);
+        let bound =
+            own.or_else(|| self.binding(file, None, &name, reference.line, reference.byte))?;
+        let (types, _) = self.resolve_type(file, None, None, &bound.type_name)?;
+        let one = |&class: &u32| self.symbols[class as usize].kind != SymKind::Iface;
+        types.iter().all(one).then_some(types)
+    }
+
+    /// What an extension around a reference asks of a type parameter that a value has: `Row` for
+    /// `P` in `extension Pair where P: Row`.
+    fn swift_constrained(
+        &self,
+        file: u32,
+        reference: &Ref,
+        value: &Written,
+    ) -> Option<Vec<Written>> {
+        let (text, _) = plain_type(&value.text);
+        if !text.starts_with(char::is_uppercase) || !text.split('.').all(is_identifier) {
+            return None;
+        }
+        let name = format!("{}{text}", facts::SWIFT_WHERE);
+        let bound = self.binding(file, None, &name, reference.line, reference.byte)?;
+        let bounds = bound.type_name.split('&').map(|one| Written {
+            text: one.trim().to_owned(),
+            file,
+            scope: None,
+        });
+        Some(bounds.collect())
+    }
+
+    /// Puts the requirement of a protocol in front of the method of an extension that fills it by
+    /// default, where the receiver is a value of the protocol: `self` in another extension of it,
+    /// a value of `any Shape` or of `T: Shape`.
+    pub(super) fn swift_dispatch(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        targets: &mut super::Targets,
+    ) {
+        let [(target, confidence)] = targets.as_slice() else {
+            return;
+        };
+        let (target, confidence) = (*target, *confidence);
+        let Some(requirement) = self.swift_requirement(target) else {
+            return;
+        };
+        let value = match reference.qualifier.as_deref() {
+            None => self.swift_own(file, reference),
+            Some(qualifier) => indexed_steps(qualifier)
+                .and_then(|steps| self.swift_written(file, imports, reference, &steps)),
+        };
+        let open = value.is_some_and(|value| {
+            let (text, _) = plain_type(&value.text);
+            let variable = value.scope.is_some()
+                && self
+                    .swift_bounds(value.file, value.scope, base(text).as_ref())
+                    .is_some();
+            variable
+                || self.swift_written_types(&value).is_some_and(|types| {
+                    let all = |&class: &u32| self.symbols[class as usize].kind == SymKind::Iface;
+                    !types.is_empty() && types.iter().all(all)
+                })
+        });
+        if open {
+            *targets =
+                smallvec::smallvec![(requirement, confidence), (target, Confidence::Inferred)];
+        }
     }
 
     /// Whether the compiler gives a struct its initializer: its body declares none, whatever
@@ -298,7 +402,7 @@ impl Index<'_> {
                 .map(|binding| bound(&binding.type_name));
         }
         let signature = record.signature.as_str();
-        if !signature.contains('<') {
+        if !signature.contains('<') && !name.contains('.') {
             return None;
         }
         // `T` or `T: Row & Cell`
@@ -306,9 +410,15 @@ impl Index<'_> {
             let (one, written) = part.split_once(':').unwrap_or((part, ""));
             (one.trim() == name).then(|| bound(written))
         };
-        let mut bounds = type_variables(signature, &record.name)
-            .split(',')
-            .find_map(named)?;
+        // `P.Item` stands in the `where` clause alone.
+        let path = name.contains('.');
+        let mut bounds = if path {
+            Vec::new()
+        } else {
+            type_variables(signature, &record.name)
+                .split(',')
+                .find_map(named)?
+        };
         if signature.ends_with('…') {
             let clause = self.swift_constraint(symbol, facts::SWIFT_WHERE, name);
             bounds.extend(
@@ -316,13 +426,13 @@ impl Index<'_> {
                     .into_iter()
                     .flat_map(|clause| bound(&clause.type_name)),
             );
-            return Some(bounds);
+            return (!path || !bounds.is_empty()).then_some(bounds);
         }
         let clause = signature
             .rsplit_once(" where ")
             .map_or("", |(_, clause)| clause);
         bounds.extend(clause.split(',').filter_map(named).flatten());
-        Some(bounds)
+        (!path || !bounds.is_empty()).then_some(bounds)
     }
 
     /// `format(1)` inside of a type nested in `Math`: a static method that a type around it has.
@@ -514,13 +624,15 @@ impl Index<'_> {
     pub(super) fn swift_written_types(&self, value: &Written) -> Option<Ids> {
         let (text, _) = plain_type(&value.text);
         let name = base(text);
+        // `Row.Type` has the initializers and static members of `Row`.
+        let name = name.strip_suffix(".Type").unwrap_or(&name);
         let variable = value.scope.is_some_and(|scope| {
-            self.swift_associated(&name, scope + self.base[value.file as usize])
+            self.swift_associated(name, scope + self.base[value.file as usize])
         });
         if variable {
             return None;
         }
-        self.resolve_type(value.file, None, value.scope, &name)
+        self.resolve_type(value.file, None, value.scope, name)
             .map(|(types, _)| types)
     }
 
@@ -574,7 +686,8 @@ impl Index<'_> {
     /// that number.
     pub(super) fn swift_parameter(&self, taker: u32, label: &str) -> Option<Written> {
         let record = self.symbols.get(taker as usize)?;
-        let parameters = parameters(&record.signature, &record.name, false)?;
+        let case = record.kind == SymKind::Const;
+        let parameters = parameters(&record.signature, &record.name, case)?;
         let parameter = match label.parse::<usize>() {
             // Only a parameter without a label takes an argument without one.
             Ok(number) => parameters
@@ -641,6 +754,12 @@ impl Index<'_> {
         if matches!(name, "self" | "Self") {
             return self.swift_own(file, reference);
         }
+        if name == "super" {
+            let own = self.swift_written_types(&self.swift_own(file, reference)?)?;
+            let above = own.iter().filter_map(|class| self.supertypes.get(class));
+            let class = |class: &&u32| self.symbols[**class as usize].kind == SymKind::Class;
+            return self.swift_named(*above.flatten().find(class)?);
+        }
         if name.starts_with(char::is_uppercase) {
             // `Value.name(for: value)` in `extension Flag where Value: Flagged`
             let constrained = format!("{}{name}", facts::SWIFT_WHERE);
@@ -680,6 +799,18 @@ impl Index<'_> {
             if let Some((types, _)) = self.binding_type(file, imports, scope, binding) {
                 return self.swift_named(*types.first()?);
             }
+            // `$0` of a closure that takes a `String`
+            if written.starts_with(facts::CHAIN_QUALIFIER_PREFIX) {
+                let texts = self.swift_closure_texts(file, imports, scope, binding)?;
+                let (taker, text) = texts.first()?;
+                let same = texts.iter().all(|(_, other)| other == text);
+                let home = self.symbols[*taker as usize].file;
+                return same.then(|| Written {
+                    text: text.clone(),
+                    file: home,
+                    scope: Some(taker - self.base[home as usize]),
+                });
+            }
             // `let end = formatter.endOfScope(at: 1)`
             let path = written
                 .strip_prefix(facts::TYPEOF_PREFIX)
@@ -696,7 +827,10 @@ impl Index<'_> {
 
     /// The type around the reference. A computed property of an `extension` is no symbol: the
     /// name of the extension is bound over its body.
-    fn swift_own(&self, file: u32, reference: &Ref) -> Option<Written> {
+    pub(super) fn swift_own(&self, file: u32, reference: &Ref) -> Option<Written> {
+        if let Some(own) = self.swift_equal(file, reference, "Self") {
+            return self.swift_named(*own.first()?);
+        }
         let facts = self.facts(file)?;
         let around = scope_chain(facts, reference.scope)
             .find(|&local| facts.symbols[local as usize].kind().is_type());
@@ -734,8 +868,14 @@ impl Index<'_> {
             file: value.file,
             scope: value.scope,
         };
+        if let Some(real) = self.swift_aliased(value) {
+            return self.swift_step(&real, step);
+        }
         if step.name == facts::STEP_INDEX {
             return Some(same(list_element(text)?.to_owned()));
+        }
+        if matches!(step.name, "bigEndian" | "littleEndian" | "byteSwapped") {
+            return Some(value.clone());
         }
         // A dictionary gives pairs of a key and a value.
         let pairs = text.starts_with('[') && element(text).is_none();
@@ -751,7 +891,13 @@ impl Index<'_> {
         {
             return Some(result);
         }
-        let types = self.swift_written_types(value)?;
+        let types = self.swift_written_types(value);
+        if !step.call
+            && let Some(added) = self.swift_property(value, types.as_deref(), step.name)
+        {
+            return Some(added);
+        }
+        let types = types?;
         // `Row.Cell(1)`, `Row.Cell.first`
         if let Some(&nested) = self.swift_nested(&types, step.name).first() {
             return self.swift_named(nested);
@@ -774,6 +920,83 @@ impl Index<'_> {
         // `Rule.first` of `extension Rule { static let first = Rule(1) }`
         let constant = *self.swift_type_members(&types, step.name).first()?;
         self.swift_constant(constant)
+    }
+
+    /// What an alias of a standard type stands for: `UInt` of `typealias Word = UInt`.
+    fn swift_aliased(&self, value: &Written) -> Option<Written> {
+        let types = self.swift_written_types(value)?;
+        let &[alias] = types.as_slice() else {
+            return None;
+        };
+        let record = &self.symbols[alias as usize];
+        if record.kind != SymKind::Alias || !self.swift_alias_targets(alias).is_empty() {
+            return None;
+        }
+        let (_, written) = record.signature.split_once('=')?;
+        let written = written.split(" where ").next()?.trim();
+        (written != value.text && !written.ends_with('…')).then(|| Written {
+            text: written.to_owned(),
+            file: record.file,
+            scope: (record.parent != NONE).then(|| record.parent - self.base[record.file as usize]),
+        })
+    }
+
+    /// The type of a property that an extension adds to the type of a value.
+    fn swift_property(
+        &self,
+        value: &Written,
+        types: Option<&[u32]>,
+        name: &str,
+    ) -> Option<Written> {
+        let properties = self.swift_properties.get_or_init(|| {
+            let mut added: super::HashMap<_, Vec<_>> = super::HashMap::default();
+            for file in 0..self.input.files.len() as u32 {
+                if self.file_type(file) != Some(FileType::Swift) {
+                    continue;
+                }
+                let bindings = self.facts(file).map_or(&[][..], |facts| &facts.bindings);
+                for binding in bindings {
+                    if let Some(path) = binding.name.strip_prefix(facts::SWIFT_PROPERTY)
+                        && let Some((extended, name)) = path.rsplit_once('.')
+                    {
+                        let written = (file, extended, binding.type_name.as_str());
+                        added.entry(name).or_default().push(written);
+                    }
+                }
+            }
+            added
+        });
+        let (text, _) = plain_type(&value.text);
+        let mut fitting = properties.get(name)?.iter().filter(|(_, extended, _)| {
+            types.map_or_else(
+                || *extended == base(text) || protocols(text).contains(extended),
+                |types| {
+                    let owners = types.iter().flat_map(|&class| self.declaring_types(class));
+                    owners
+                        .into_iter()
+                        .any(|owner| self.swift_named_by(owner, extended))
+                },
+            )
+        });
+        let &(file, _, written) = fitting.next()?;
+        if fitting.any(|&(_, _, other)| other != written) {
+            return None;
+        }
+        let written = written.strip_prefix(FULL_TYPE_PREFIX).unwrap_or(written);
+        if plain_type(written).0 == "Self" {
+            return Some(value.clone());
+        }
+        // `[Element]` of a list has the elements of that list.
+        let mut words = written.split(|ch: char| !(ch.is_alphanumeric() || ch == '_'));
+        if words.any(|word| word == "Element") {
+            let own = list_element(text)?;
+            return Some(self.swift_text(&written.replace("Element", own), value));
+        }
+        Some(Written {
+            text: written.to_owned(),
+            file,
+            scope: None,
+        })
     }
 
     /// The types `name` that types declare themselves, that they inherit, or that the type of an
@@ -804,9 +1027,6 @@ impl Index<'_> {
             return Ids::new();
         };
         let written = written.split(" where ").next().unwrap_or(written);
-        if written.contains("->") {
-            return Ids::new();
-        }
         let scope =
             (record.parent != NONE).then(|| record.parent - self.base[record.file as usize]);
         written
@@ -855,6 +1075,9 @@ impl Index<'_> {
     /// The methods `name` of a value: those of its type in the project, or what extensions add to
     /// a type of the standard library.
     fn swift_methods(&self, value: &Written, name: &str) -> Ids {
+        if let Some(real) = self.swift_aliased(value) {
+            return self.swift_methods(&real, name);
+        }
         let (text, _) = plain_type(&value.text);
         let mut found: Ids = match self.swift_written_types(value) {
             Some(types) => types

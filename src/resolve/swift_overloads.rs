@@ -2,10 +2,11 @@
 //! (`extract::swift_values`, `SourceIdentityKind::CallArguments`). An overload leaves when an
 //! argument cannot be passed to its parameter; what the text does not tell leaves nobody out.
 
-use super::{Ids, Imports, Index, Outcome, Targets, is_identifier};
+use super::{Ids, Imports, Index, NONE, Outcome, Targets, is_identifier};
 use crate::domain::facts::{Ref, SymKind};
 use crate::domain::filetype::FileType;
 use crate::domain::graph::Confidence;
+use std::borrow::Cow;
 
 /// How well an argument fits: the type itself, or nothing that speaks against it.
 const SAME: u8 = 2;
@@ -59,6 +60,8 @@ enum Value<'t> {
     Project(Ids),
     /// Any other type as it is written: `[Row]`, `ClosedRange<Int>`
     Written(String),
+    /// A value of a type parameter: `BinaryInteger` of `<T: BinaryInteger>`.
+    Open(Vec<String>),
 }
 
 /// One parameter of a signature.
@@ -105,7 +108,20 @@ impl Index<'_> {
                 .split(',')
                 .filter_map(|form| form.split_once(':'))
                 .map(|(label, _)| label);
-            assigned(labels, &parameters).is_some()
+            let closures = forms
+                .split(',')
+                .filter_map(|form| form.split_once(':'))
+                .map(|(_, form)| form == "->");
+            // A closure is no value of a class or of what a protocol asks for.
+            assigned(labels, &parameters).is_some_and(|(places, _)| {
+                places.iter().zip(closures).all(|(&place, closure)| {
+                    let written = parameters[place].written;
+                    !closure
+                        || self
+                            .swift_passes(&Value::Form("->"), written, target)
+                            .is_some()
+                })
+            })
         })
     }
 
@@ -219,6 +235,9 @@ impl Index<'_> {
         if path == "self" && in_static() {
             return Value::Unknown;
         }
+        if let Some(function) = self.swift_function_parameter(file, reference, path) {
+            return Value::Written(function);
+        }
         if let Some((types, _)) = self.swift_value_type(file, imports, reference, path) {
             return Value::Project(types);
         }
@@ -228,10 +247,119 @@ impl Index<'_> {
         let Some(value) = written else {
             return Value::Unknown;
         };
+        if let Some(bounds) = self.swift_bounds(value.file, value.scope, &value.text)
+            && bounds.iter().all(|(bound, _)| standard(bound).is_none())
+        {
+            return Value::Open(bounds.into_iter().map(|(bound, _)| bound).collect());
+        }
         match self.swift_written_types(&value) {
             Some(types) => Value::Project(types),
             None => Value::Written(value.text),
         }
+    }
+
+    /// The arguments of a call where a parameter around it that is a function counts as a closure.
+    pub(super) fn swift_closures<'t>(
+        &self,
+        file: u32,
+        reference: &Ref,
+        forms: &'t str,
+    ) -> Cow<'t, str> {
+        let function = |form: &str| {
+            let (_, path) = form.split_once(":@")?;
+            let written = self.swift_function_parameter(file, reference, path)?;
+            function_shape(&written).is_some().then_some(())
+        };
+        if !forms.split(',').any(|form| function(form).is_some()) {
+            return Cow::Borrowed(forms);
+        }
+        let forms = forms.split(',').map(|form| match form.split_once(':') {
+            Some((label, _)) if function(form).is_some() => format!("{label}:->"),
+            _ => form.to_owned(),
+        });
+        Cow::Owned(forms.collect::<Vec<_>>().join(","))
+    }
+
+    /// The type of a parameter around a call that is a function or takes any number:
+    /// `(A, B) throws -> ()`, `[Row]` of `Row...`.
+    fn swift_function_parameter(&self, file: u32, reference: &Ref, name: &str) -> Option<String> {
+        let around = reference.scope? + self.base[file as usize];
+        let symbol = &self.symbols[around as usize];
+        let list = parameters(self.header(around), &symbol.name, false)?;
+        let mut taken = list.into_iter().filter(|parameter| parameter.name == name);
+        let one = taken.next()?;
+        // `Row...` is a list inside.
+        if one.variadic {
+            return Some(format!("[{}]", one.written));
+        }
+        function_shape(one.written)
+            .is_some()
+            .then(|| one.written.to_owned())
+    }
+
+    /// The function or method above that takes the labels of a call where those of the class itself
+    /// do not: `copy(clone: node)` beside an own `copy(with:)`.
+    pub(super) fn swift_above(&self, forms: &str, targets: &Targets) -> Targets {
+        let mut found = Targets::new();
+        for &(target, confidence) in targets {
+            let record = &self.symbols[target as usize];
+            let mut owners = Ids::new();
+            if record.parent != NONE {
+                owners.push(record.parent);
+            } else {
+                let place = (record.file, Some(target - self.base[record.file as usize]));
+                owners.extend(self.swift_around(place.0, place.1));
+            }
+            let above = owners.iter().flat_map(|&owner| self.declaring_types(owner));
+            for class in above {
+                for member in self.members_direct(class, record.name.as_str()) {
+                    if self.swift_takes_labels(member, forms)
+                        && !found.iter().any(|&(known, _)| known == member)
+                    {
+                        found.push((member, confidence));
+                    }
+                }
+                if !found.is_empty() {
+                    break;
+                }
+            }
+        }
+        found
+    }
+
+    /// The requirement of a protocol that a method in an extension of it fills by default: a call
+    /// on a value of the protocol runs what the type of the value has.
+    pub(super) fn swift_requirement(&self, target: u32) -> Option<u32> {
+        let record = &self.symbols[target as usize];
+        if record.parent != NONE || !record.kind.is_callable() {
+            return None;
+        }
+        let place = Some(target - self.base[record.file as usize]);
+        let around = self.swift_around(record.file, place);
+        let &protocol = around.first()?;
+        if self.symbols[protocol as usize].kind != SymKind::Iface {
+            return None;
+        }
+        let labels = |method: u32| {
+            let name = &self.symbols[method as usize].name;
+            let list = parameters(self.header(method), name, false)?;
+            Some(
+                list.iter()
+                    .map(|it| it.label.to_owned())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let own = labels(target)?;
+        self.declaring_types(protocol)
+            .into_iter()
+            .filter(|&above| self.symbols[above as usize].kind == SymKind::Iface)
+            .flat_map(|above| {
+                let members = self.members_direct(above, record.name.as_str());
+                members
+                    .into_iter()
+                    .filter(move |&member| self.symbols[member as usize].parent == above)
+            })
+            .find(|&member| labels(member).as_ref() == Some(&own))
     }
 
     /// The parameters that take the arguments and how each fits; `None` where one cannot.
@@ -273,9 +401,22 @@ impl Index<'_> {
         if plain.is_empty()
             || matches!(value, Value::Unknown)
             || plain == "Self"
-            || self.swift_type_variable(plain, candidate)
+            || self.swift_associated(plain, candidate)
         {
             return Some(POSSIBLE);
+        }
+        let home = self.symbols[candidate as usize].file;
+        let scope = candidate - self.base[home as usize];
+        if let Some(bounds) = self.swift_bounds(home, Some(scope), plain) {
+            let mut asked = bounds.iter().map(|(bound, _)| bound.as_str());
+            return match value {
+                // A closure fills no protocol but the ones that every value fills.
+                Value::Form("->") => asked
+                    .all(|bound| matches!(bound, "Sendable" | "Escapable" | "Copyable"))
+                    .then_some(POSSIBLE),
+                Value::Open(given) if asked.eq(given.iter().map(String::as_str)) => Some(SAME),
+                _ => Some(POSSIBLE),
+            };
         }
         let function = plain.contains("->");
         let list = element(plain);
@@ -285,8 +426,6 @@ impl Index<'_> {
         let types: Ids = if function || list.is_some() || dictionary || known.is_some() {
             Ids::new()
         } else {
-            let home = self.symbols[candidate as usize].file;
-            let scope = candidate - self.base[home as usize];
             self.resolve_type(home, None, Some(scope), base)
                 .map(|(types, _)| types)
                 .unwrap_or_default()
@@ -299,13 +438,30 @@ impl Index<'_> {
         // An alias can stand for a function, an optional or a list.
         let project = !types.is_empty();
         let outside = !function && list.is_none() && !dictionary && known.is_none() && !project;
+        if let Value::Open(given) = value {
+            // Only its protocols take the value of a type parameter.
+            let protocol = kinds(&[SymKind::Iface, SymKind::Alias]);
+            let named = given.iter().any(|bound| bound == base);
+            let unknown = outside && !CONCRETE.iter().any(|end| base.ends_with(end));
+            return (protocol || named || unknown).then_some(POSSIBLE);
+        }
         if outside || kinds(&[SymKind::Alias]) {
             return Some(POSSIBLE);
         }
         match value {
+            Value::Open(_) => Some(POSSIBLE),
             Value::Unknown => Some(POSSIBLE),
             Value::Form("nil") => optional.then_some(POSSIBLE),
             Value::Form("->") => function.then_some(POSSIBLE),
+            // `(A, B) throws -> ()` takes as many values; one that waits is none that does not.
+            Value::Written(text) if function && function_shape(text).is_some() => {
+                let ((count, waits), (wanted, may_wait)) =
+                    (function_shape(text)?, function_shape(written)?);
+                if count != wanted || waits && !may_wait {
+                    return None;
+                }
+                Some(if waits == may_wait { SAME } else { POSSIBLE })
+            }
             _ if function => None,
             Value::Form("\"") => match known {
                 Some("String") => Some(SAME),
@@ -407,14 +563,6 @@ impl Index<'_> {
                     || symbol.signature.contains(&format!("`{name}`(")))
     }
 
-    /// `T` of `func show<T: Row>(_ row: T)`, `Element` in the members of a generic type.
-    fn swift_type_variable(&self, name: &str, candidate: u32) -> bool {
-        let file = self.symbols[candidate as usize].file;
-        let local = candidate - self.base[file as usize];
-        self.swift_associated(name, candidate)
-            || self.swift_bounds(file, Some(local), name).is_some()
-    }
-
     /// Whether the standard library says what a name is: `Element` in `extension Substring` or in
     /// a protocol that takes it from `Sequence`.
     pub(super) fn swift_associated(&self, name: &str, candidate: u32) -> bool {
@@ -431,6 +579,9 @@ impl Index<'_> {
             && self.swift_bounds(file, Some(local), name).is_none()
     }
 }
+
+/// How the names of structs and classes of the standard library end that are no protocols.
+const CONCRETE: [&str; 4] = ["Pointer", "Data", "Substring", "Range"];
 
 /// Whether `one` fits every argument at least as well and something better. An argument of
 /// unknown type tells nothing unless both take the same.
@@ -449,6 +600,35 @@ fn beats(values: &[Value<'_>], one: &Fitting<'_>, other: &Fitting<'_>) -> bool {
         better |= ours.1 > theirs.1;
     }
     better
+}
+
+/// The number of parameters of a function type and whether it waits: `@escaping (A) async -> B`.
+fn function_shape(written: &str) -> Option<(usize, bool)> {
+    let mut rest = written.trim();
+    while let Some(marked) = rest.strip_prefix('@') {
+        let end = marked.find(char::is_whitespace)?;
+        rest = marked[end..].trim_start();
+    }
+    // `((A) -> B)?`
+    let whole = rest.trim_end_matches(['?', '!']);
+    if whole.len() < rest.len() && whole.starts_with('(') {
+        rest = whole.strip_prefix('(')?.strip_suffix(')')?.trim();
+    }
+    let close = rest
+        .starts_with('(')
+        .then(|| super::chains::closing(rest.as_bytes(), 0, b'(', b')'))
+        .flatten()?;
+    let (effects, _) = rest[close + 1..].split_once("->")?;
+    let inside = rest[1..close].trim();
+    let count = if inside.is_empty() || inside == "Void" {
+        0
+    } else {
+        parts(inside).len()
+    };
+    Some((
+        count,
+        effects.split_whitespace().any(|word| word == "async"),
+    ))
 }
 
 /// Whether a function is declared `async`.
@@ -688,6 +868,8 @@ pub(super) fn type_variables<'t>(signature: &'t str, name: &str) -> &'t str {
     let Some(open) = signature
         .match_indices(name)
         .map(|(at, _)| at + name.len())
+        // `init?<T>(..)`
+        .map(|at| at + usize::from(signature[at..].starts_with(['?', '!'])))
         .find(|&at| signature[at..].starts_with('<'))
     else {
         return "";

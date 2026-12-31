@@ -162,7 +162,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 348;
+pub const RESOLVE_VERSION: u32 = 349;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -307,6 +307,8 @@ struct Index<'a> {
     /// Members that an extension of Swift adds to a type, by the name of the type and their own.
     #[cfg(feature = "lang-swift")]
     swift_added: std::sync::OnceLock<HashMap<(&'a str, &'a str), Ids>>,
+    /// Properties that Swift extensions add, by their name.
+    swift_properties: std::sync::OnceLock<HashMap<&'a str, Vec<swift_types::Property<'a>>>>,
     /// What the lists of the classes of PHP hold, by class and `rows` or `rows()`.
     php_items: std::sync::OnceLock<HashMap<(u32, &'a str), &'a str>>,
     /// Lua members that are functions of another name, per file and member.
@@ -1114,6 +1116,7 @@ impl<'a> Index<'a> {
             lua_methods: std::sync::OnceLock::new(),
             #[cfg(feature = "lang-swift")]
             swift_added: std::sync::OnceLock::new(),
+            swift_properties: std::sync::OnceLock::new(),
             php_items: std::sync::OnceLock::new(),
             lua_members: std::sync::OnceLock::new(),
             lua_tables: std::sync::OnceLock::new(),
@@ -4529,6 +4532,17 @@ impl<'a> Index<'a> {
                     }
                 }
             }
+            // `Self(1)` in `extension Store.Row` or where `Self == Row`.
+            if file_type == Some(FileType::Swift)
+                && reference.kind == RefKind::Call
+                && *reference.name == *"Self"
+                && reference.qualifier.is_none()
+                && matches!(outcome, Outcome::External | Outcome::Unresolved)
+                && let Some(own) = self.swift_own(file, reference)
+                && let Some(types) = self.swift_written_types(&own)
+            {
+                outcome = pick(&types, Confidence::Exact);
+            }
             // `index.moved(in: x)` of `extension Int`, `rows[0].show()`.
             if file_type == Some(FileType::Swift)
                 && reference.kind == RefKind::Call
@@ -4844,7 +4858,12 @@ impl<'a> Index<'a> {
                     .copied()
                     .or_else(|| (reference.arity == 0).then_some(""))
             {
-                targets.retain(|&mut (target, _)| self.swift_takes_labels(target, forms));
+                let all = targets.clone();
+                let given = self.swift_closures(file, reference, forms);
+                targets.retain(|&mut (target, _)| self.swift_takes_labels(target, &given));
+                if targets.is_empty() {
+                    *targets = self.swift_above(&given, &all);
+                }
                 if targets.is_empty() {
                     outcome = Outcome::Unresolved;
                 } else if targets.len() > 1
@@ -4852,6 +4871,9 @@ impl<'a> Index<'a> {
                         self.swift_overloads(file, imports, reference, forms, targets)
                 {
                     outcome = chosen;
+                }
+                if let Outcome::Targets(targets, _) = &mut outcome {
+                    self.swift_dispatch(file, imports, reference, targets);
                 }
             }
             #[cfg(any(
@@ -8686,6 +8708,34 @@ impl<'a> Index<'a> {
         };
         if let Some(outcome) = self.beam_qualified(file, imports, reference, qualifier) {
             return outcome;
+        }
+        // `Commander.command(run)` of Swift: a function of a module.
+        if self.file_type(file) == Some(FileType::Swift)
+            && reference.kind == RefKind::Call
+            && let Some(module) = self.modules.get(&format!("swift:{qualifier}"))
+            && self
+                .resolve_type(file, Some(imports), reference.scope, qualifier)
+                .is_none()
+        {
+            let named = self.by_name.get(name).into_iter().flatten().copied();
+            let functions: Ids = named
+                .filter(|&symbol| {
+                    let record = &self.symbols[symbol as usize];
+                    record.parent == NONE
+                        && record.kind.is_callable()
+                        && self.owner_name(symbol).is_empty()
+                        && self.module_of(record.file) == module
+                })
+                .collect();
+            if !functions.is_empty() {
+                let confidence = if functions.len() == 1 {
+                    Confidence::Exact
+                } else {
+                    Confidence::Inferred
+                };
+                let targets = functions.iter().map(|&symbol| (symbol, confidence));
+                return Outcome::Targets(targets.collect(), confidence);
+            }
         }
         if let Some(outcome) = self.module_qualified(file, imports, reference, qualifier) {
             return outcome;

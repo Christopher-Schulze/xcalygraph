@@ -38,7 +38,7 @@ const EACH: &[&str] = &[
 ];
 
 /// More arguments than any overload needs to be told apart.
-const ARGUMENTS: u8 = 12;
+const ARGUMENTS: u8 = 64;
 
 struct Words<'t> {
     inner: TokenText<'t>,
@@ -56,9 +56,13 @@ impl<'t> std::ops::Deref for Words<'t> {
     }
 }
 
+/// Open brackets around an implicit member whose outer calls are read.
+const DEEPEST: usize = 48;
+
 /// An open bracket: the call it belongs to, or the value of a `switch`.
 struct Open {
     callee: Option<String>,
+    at: usize,
     argument: usize,
     subject: Option<String>,
     /// The bracket holds the parameters of a declaration.
@@ -213,6 +217,8 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
         .filter(|&at| words.at(at) == "$1")
         .collect();
     let mut subject = None;
+    // The blocks behind `else`.
+    let mut blocks: Vec<std::ops::Range<u32>> = Vec::new();
     let mut extends = None;
     let mut constraints = None;
     // How many brackets are open around the `func` or `init` whose body did not begin yet, and
@@ -222,6 +228,7 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     for at in 0..words.tokens.len() {
         match words.at(at) {
             "(" | "[" => open.push(Open {
+                at,
                 callee: (words.at(at) == "(").then(|| words.callee(at)).flatten(),
                 argument: 0,
                 subject: None,
@@ -276,12 +283,15 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
                 let constraints = constraints.take().filter(|_| extends.is_some());
                 if let Some(start) = constraints {
                     let body = words.closure(at);
-                    bindings.extend(words.constraints(start..at).map(|(name, written)| Binding {
-                        name: format!("{}{}", facts::SWIFT_WHERE, words.at(name)).into(),
-                        ..words.binding(&scopes, name, written, true, Some(body.clone()))
+                    bindings.extend(words.constraints(start..at).map(|(name, path, written)| {
+                        Binding {
+                            name: format!("{}{path}", facts::SWIFT_WHERE).into(),
+                            ..words.binding(&scopes, name, written, true, Some(body.clone()))
+                        }
                     }));
                 }
                 open.push(Open {
+                    at,
                     callee: None,
                     argument: 0,
                     subject: subject.take(),
@@ -304,6 +314,43 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
             }
             "switch" => {
                 subject = words.path(at + 1).map(|(path, _)| path);
+            }
+            "var" | "let"
+                if words.is_word(at + 1)
+                    && let Some(extended) = open.last().and_then(|open| open.extends.as_ref()) =>
+            {
+                if let Some(written) = words.property_type(at) {
+                    let name = words.at(at + 1).trim_matches('`');
+                    let added = format!("{}{}.{name}", facts::SWIFT_PROPERTY, extended.type_name);
+                    bindings.push(Binding {
+                        name: added.into(),
+                        scope: None,
+                        ..words.binding(&scopes, at + 1, written, true, None)
+                    });
+                }
+            }
+            // `Self(1)` makes a value of the type around it; the readers leave the name out.
+            "Self" if words.at(at + 1) == "(" && words.joined(at) => {
+                let token = words.tokens[at];
+                members.push(Ref {
+                    kind: RefKind::Call,
+                    name: "Self".into(),
+                    qualifier: None,
+                    scope: scopes.at(token.start as usize),
+                    line: token.line,
+                    byte: token.start,
+                    arity: words.arity(at + 1),
+                });
+            }
+            "else" if words.at(at + 1) == "{" => blocks.push(words.closure(at + 1)),
+            "case" => bindings.extend(words.payloads(at, &scopes, &open)),
+            "_exported" if at > 0 && words.at(at - 1) == "@" && words.at(at + 1) == "import" => {
+                let line = words.tokens[at + 1].line;
+                let lines = words.tokens[at].line..=line;
+                let brought = facts.imports.iter_mut();
+                for import in brought.filter(|import| lines.contains(&import.line)) {
+                    import.reexport = true;
+                }
             }
             "let" | "var" if words.is_word(at + 1) && words.assigns(at + 2) => {
                 let made = words.made(at + 3).map(|made| (made, true));
@@ -353,6 +400,19 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
                 let mut name = at + 1;
                 while matches!(words.at(name), "try" | "await" | "var") {
                     name += 1;
+                }
+                // `for row: Row in rows {`
+                if words.is_word(name)
+                    && words.at(name + 1) == ":"
+                    && let Some(written) = words.written_type(name + 2)
+                    && let Some(within) = (name + 3..words.tokens.len().min(name + 32))
+                        .find(|&at| matches!(words.at(at), "in" | "{" | ";"))
+                    && words.at(within) == "in"
+                    && let Some((_, end)) = words.path(within + 1)
+                    && let Some(end) = words.loop_body(end)
+                {
+                    let body = Some(words.closure(end));
+                    bindings.push(words.binding(&scopes, name, type_name(written), true, body));
                 }
                 if words.is_word(name)
                     && words.at(name + 1) == "in"
@@ -420,13 +480,13 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
                 let cut = scopes
                     .at(words.tokens[at].start as usize)
                     .is_some_and(|owner| facts.symbols[owner as usize].signature.ends_with('…'));
-                if cut {
-                    let clause = words.constraints(at..end);
-                    bindings.extend(clause.map(|(name, written)| Binding {
-                        name: format!("{}{}", facts::SWIFT_WHERE, words.at(name)).into(),
-                        ..words.binding(&scopes, name, written, true, None)
-                    }));
-                }
+                let clause = words.constraints(at..end);
+                // `where Self == Plain` says what the type is.
+                let clause = clause.filter(|&(name, ..)| cut || words.at(name + 1) == "=");
+                bindings.extend(clause.map(|(name, path, written)| Binding {
+                    name: format!("{}{path}", facts::SWIFT_WHERE).into(),
+                    ..words.binding(&scopes, name, written, true, None)
+                }));
             }
             "associatedtype" if words.is_word(at + 1) => {
                 let written = (words.at(at + 2) == ":").then(|| words.bounds(at + 3));
@@ -487,6 +547,16 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     let mut known: FastSet<_> = facts.bindings.iter().map(place).collect();
     bindings.retain(|binding| known.insert(place(binding)));
     facts.bindings.extend(bindings);
+    // `guard let row = load() else { let row = make(); .. }` hides the outer `row` in its block.
+    for binding in &mut facts.bindings {
+        if binding.visibility.is_none() && !binding.declared && !blocks.is_empty() {
+            let behind = blocks.partition_point(|block| block.start <= binding.value_byte);
+            let block = behind.checked_sub(1).map(|at| &blocks[at]);
+            binding.visibility = block
+                .filter(|block| binding.value_byte < block.end)
+                .cloned();
+        }
+    }
     // The resolver finds what a constant binds by its line.
     facts.bindings.sort_by_key(|binding| binding.line);
     let known: FastSet<u32> = facts.refs.iter().map(|reference| reference.byte).collect();
@@ -689,6 +759,107 @@ impl<'t> Words<'t> {
         }
     }
 
+    /// The names of `case .pair(let row, at: let place)` and `case let .pair(row, _)` with what
+    /// the case holds: in the branch of a `switch`, in the body of `if case .. = value {` and
+    /// behind `guard case .. = value`.
+    fn payloads(&self, at: usize, scopes: &Scopes<'_>, open: &[Open]) -> Vec<Binding> {
+        let named = |at: usize| matches!(self.at(at), "let" | "var");
+        let all = named(at + 1);
+        let mut dot = at + 1 + usize::from(all);
+        while self.is_word(dot) && self.at(dot + 1) == "." {
+            dot += 1;
+            if self.is_word(dot + 1) && self.at(dot + 2) == "." {
+                dot += 1;
+            }
+        }
+        let list = dot + 2;
+        if self.at(dot) != "." || !self.is_word(dot + 1) || self.at(list) != "(" {
+            return Vec::new();
+        }
+        let Some(end) = self.behind(list) else {
+            return Vec::new();
+        };
+        let around = open.last();
+        let block = around.and_then(|open| self.partner(open.at));
+        let last = block.unwrap_or(self.tokens.len() - 1);
+        let before = at.checked_sub(1).map_or("", |before| self.at(before));
+        let (subject, until) = if matches!(before, "if" | "guard" | "while" | ",") {
+            let value = (self.at(end) == "=").then(|| self.path(end + 1)).flatten();
+            let Some((path, mut behind)) = value else {
+                return Vec::new();
+            };
+            for _ in 0..16 {
+                behind = self.value_end(behind, true);
+                if !matches!(self.at(behind), "," | "let" | "var") {
+                    break;
+                }
+                behind += 1;
+            }
+            let body = (self.at(behind) == "{").then(|| self.partner(behind));
+            (path, body.flatten().unwrap_or(last))
+        } else {
+            let Some(path) = around.and_then(|open| open.subject.clone()) else {
+                return Vec::new();
+            };
+            let mut index = end;
+            while index < last {
+                let next = match self.at(index) {
+                    "(" | "[" | "{" => self.behind(index),
+                    "default" if self.at(index + 1) == ":" => break,
+                    "case"
+                        if !matches!(self.at(index - 1), "if" | "guard" | "while" | "," | ".") =>
+                    {
+                        break;
+                    }
+                    _ => None,
+                };
+                index = next.unwrap_or(index + 1);
+            }
+            (path, index)
+        };
+        let range = self.tokens[end - 1].start..self.tokens[until.min(self.tokens.len() - 1)].start;
+        let mut found = Vec::new();
+        let (mut from, mut index, mut number) = (list + 1, list + 1, 0_usize);
+        while index < end {
+            match self.at(index) {
+                "(" | "[" | "{" => {
+                    index = self.behind(index).unwrap_or(end);
+                    continue;
+                }
+                "," | ")" => {
+                    let labeled = self.is_word(from) && self.at(from + 1) == ":";
+                    let start = from + if labeled { 2 } else { 0 };
+                    let name = start + usize::from(named(start));
+                    if (all || name > start)
+                        && name + 1 == index
+                        && self.is_word(name)
+                        && self.at(name) != "_"
+                    {
+                        let label = if labeled {
+                            self.at(from).to_owned()
+                        } else {
+                            number.to_string()
+                        };
+                        let written = format!(
+                            "{}{},{}case.{}.{label}x0",
+                            facts::CHAIN_QUALIFIER_PREFIX,
+                            subject.replace('.', ","),
+                            facts::STEP_CLOSURE_PARAMETER,
+                            self.at(dot + 1),
+                        );
+                        let range = Some(range.clone());
+                        found.push(self.binding(scopes, name, written, false, range));
+                    }
+                    from = index + 1;
+                    number += 1;
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        found
+    }
+
     /// `guard let row = load(1) else`, `if let row = Row(1) {`: a plain call in a condition, which
     /// the readers leave out.
     fn condition_value(&self, at: usize, scopes: &Scopes<'_>) -> Option<Binding> {
@@ -823,6 +994,14 @@ impl<'t> Words<'t> {
         let mut forms: Vec<String> = Vec::with_capacity(arity);
         if self.at(at) == "(" && self.joined(at - 1) {
             let end = self.behind(at)?;
+            // `Disposables.create(with:)` names a function by its labels.
+            let named: Vec<usize> = (at + 1..end - 1).step_by(2).collect();
+            let label = |&at: &usize| self.is_word(at) && self.at(at + 1) == ":";
+            if !named.is_empty() && self.at(end - 2) == ":" && named.iter().all(label) {
+                let labels = named.iter().map(|&at| self.at(at).trim_matches('`'));
+                let forms: Vec<String> = labels.map(|label| format!("{label}:?")).collect();
+                return Some(forms.join(","));
+            }
             let (mut from, mut index) = (at + 1, at + 1);
             while index < end {
                 match self.at(index) {
@@ -855,7 +1034,7 @@ impl<'t> Words<'t> {
             forms.push(format!("{label}:->"));
             at = self.behind(at)?;
         }
-        let telling = forms.iter().any(|form| !form.ends_with(":?"));
+        let telling = forms.iter().any(|form| form != "_:?");
         (forms.len() == arity && telling).then(|| forms.join(","))
     }
 
@@ -1033,6 +1212,37 @@ impl<'t> Words<'t> {
         Some(found)
     }
 
+    /// The type of the property whose `var` or `let` is at `at`, written or created.
+    fn property_type(&self, at: usize) -> Option<String> {
+        let list = (self.at(at + 2) == ":")
+            .then(|| self.list_type(at + 3))
+            .flatten();
+        let written = if self.at(at + 2) == ":" {
+            self.written_type(at + 3)
+        } else if self.assigns(at + 2)
+            && self.is_word(at + 3)
+            && self
+                .at(at + 3)
+                .starts_with(|ch: char| ch.is_ascii_uppercase())
+        {
+            let mut end = at + 4;
+            while self.at(end) == "." && self.is_word(end + 1) {
+                end += 2;
+            }
+            // `Row(1)` or `Row<Cell>()`, no `Row.shared`.
+            let made = self.at(end) == "("
+                || self.at(end) == "<"
+                    && self
+                        .behind_types(end)
+                        .is_some_and(|end| self.at(end) == "(");
+            made.then(|| self.spelled(at + 3, end)).flatten()
+        } else {
+            None
+        };
+        list.or_else(|| written.map(type_name))
+            .filter(|name| !name.is_empty())
+    }
+
     /// Stored and computed properties with their type: `var split: Split`, `let tree = Tree()`.
     fn properties(&self, scopes: &Scopes<'_>, facts: &mut Facts) {
         for at in 0..self.tokens.len() {
@@ -1047,35 +1257,7 @@ impl<'t> Words<'t> {
                 continue;
             };
             let name = self.at(at + 1);
-            let list = (self.at(at + 2) == ":")
-                .then(|| self.list_type(at + 3))
-                .flatten();
-            let written = if self.at(at + 2) == ":" {
-                self.written_type(at + 3)
-            } else if self.assigns(at + 2)
-                && self.is_word(at + 3)
-                && self
-                    .at(at + 3)
-                    .starts_with(|ch: char| ch.is_ascii_uppercase())
-            {
-                let mut end = at + 4;
-                while self.at(end) == "." && self.is_word(end + 1) {
-                    end += 2;
-                }
-                // `Row(1)` or `Row<Cell>()`, no `Row.shared`.
-                let made = self.at(end) == "("
-                    || self.at(end) == "<"
-                        && self
-                            .behind_types(end)
-                            .is_some_and(|end| self.at(end) == "(");
-                made.then(|| self.spelled(at + 3, end)).flatten()
-            } else {
-                None
-            };
-            let Some(written) = list
-                .or_else(|| written.map(type_name))
-                .filter(|name| !name.is_empty())
-            else {
+            let Some(written) = self.property_type(at) else {
                 continue;
             };
             let group = match facts.fields.iter_mut().find(|group| group.owner == owner) {
@@ -1197,15 +1379,28 @@ impl<'t> Words<'t> {
         }
     }
 
-    /// The names of `where Value: Flagged, Key: Row & Cell` with what each has to be.
-    fn constraints(&self, clause: std::ops::Range<usize>) -> impl Iterator<Item = (usize, String)> {
+    /// The names of `where Value: Flagged, Rows.Item: Row & Cell, Self == Page` with what each
+    /// has to be, behind the place of the name.
+    fn constraints(
+        &self,
+        clause: std::ops::Range<usize>,
+    ) -> impl Iterator<Item = (usize, String, String)> {
         clause
-            .filter(|&at| {
-                matches!(self.at(at), "where" | ",")
-                    && self.is_word(at + 1)
-                    && self.at(at + 2) == ":"
+            .filter(|&at| matches!(self.at(at), "where" | ",") && self.is_word(at + 1))
+            .filter_map(|at| {
+                // `Item` or `Rows.Item`
+                let mut end = at + 2;
+                while self.at(end) == "." && self.is_word(end + 1) {
+                    end += 2;
+                }
+                let written = match (self.at(end), self.at(end + 1)) {
+                    (":", _) => end + 1,
+                    ("=", "=") => end + 2,
+                    _ => return None,
+                };
+                let name = self.spelled(at + 1, end)?;
+                Some((at + 1, name.to_owned(), self.bounds(written)))
             })
-            .map(|at| (at + 1, self.bounds(at + 3)))
     }
 
     /// `Row&Cell` of the constraint `Row & Cell` at `start`.
@@ -1307,7 +1502,18 @@ impl<'t> Words<'t> {
         }
     }
 
-    /// `type:Row`, `of:self.name`, `argument:show#label` or `result`.
+    /// The dot of `.named(` whose bracket is at `open`, where no value stands in front.
+    fn implicit_call(&self, open: usize) -> Option<usize> {
+        let dot = open.checked_sub(2)?;
+        let value = |at: usize| self.is_word(at) || matches!(self.at(at), ")" | "]" | "?" | "!");
+        let alone = dot
+            .checked_sub(1)
+            .is_none_or(|before| !value(before) || !self.joined(before));
+        (self.at(dot) == "." && self.is_word(dot + 1) && alone).then_some(dot)
+    }
+
+    /// `type:Row`, `of:self.name`, `argument:show#label`, `within:named#0;result` for an argument
+    /// of `.named(..)` that stands at another place, or `result`.
     fn place(&self, dot: usize, open: &[Open]) -> String {
         let before = self.choice(dot - 1).unwrap_or(dot - 1);
         let last = open.last();
@@ -1364,6 +1570,21 @@ impl<'t> Words<'t> {
                 argument.to_string()
             };
             return format!("argument:{callee}#{label}");
+        }
+        if let Some(outer) = last.and_then(|last| self.implicit_call(last.at))
+            && open.len() > 1
+            && open.len() < DEEPEST
+        {
+            let argument = last.map_or(0, |last| last.argument);
+            let label = if self.at(before) == ":" && before > 0 && self.is_word(before - 1) {
+                self.at(before - 1).to_owned()
+            } else {
+                argument.to_string()
+            };
+            let around = self.place(outer, &open[..open.len() - 1]);
+            if !around.is_empty() {
+                return format!("within:{}#{label};{around}", self.at(outer + 1));
+            }
         }
         if self.at(before) == ","
             && let Some(subject) = last.and_then(|open| open.subject.as_ref())
@@ -2163,7 +2384,12 @@ mod tests {
             ),
             (
                 "extension Box where Value: Row & Cell, Key.Part: Row, Key: Hold { }",
-                &["where Value Row&Cell", "where Key Hold", "extension Box"],
+                &[
+                    "where Value Row&Cell",
+                    "where Key.Part Row",
+                    "where Key Hold",
+                    "extension Box",
+                ],
             ),
             ("guard let a = b.c as? Row else { }", &["a Row"]),
             (

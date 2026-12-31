@@ -161,6 +161,30 @@ impl Index<'_> {
         scope: Option<u32>,
         binding: &Binding,
     ) -> Option<(Ids, Confidence)> {
+        let mut found: Option<Ids> = None;
+        for (taker, written) in self.swift_closure_texts(file, imports, scope, binding)? {
+            if self.swift_associated(&written, taker) {
+                return None;
+            }
+            let holder = self.symbols[taker as usize].file;
+            let own = taker - self.base[holder as usize];
+            let (types, _) = self.resolve_type(holder, None, Some(own), &written)?;
+            if found.as_ref().is_some_and(|known| *known != types) {
+                return None;
+            }
+            found = Some(types);
+        }
+        Some((found?, Confidence::Inferred))
+    }
+
+    /// The parameter of a closure as each function that can take the closure writes it.
+    pub(super) fn swift_closure_texts(
+        &self,
+        file: u32,
+        imports: &Imports,
+        scope: Option<u32>,
+        binding: &Binding,
+    ) -> Option<Vec<(u32, String)>> {
         let payload = binding
             .type_name
             .strip_prefix(facts::CHAIN_QUALIFIER_PREFIX)?;
@@ -168,6 +192,21 @@ impl Index<'_> {
             payload.rsplit_once(&format!(",{}", facts::STEP_CLOSURE_PARAMETER))?;
         let (label, position) = places.rsplit_once('x')?;
         let position: usize = position.parse().ok()?;
+        // `case .first(let row)` of a value
+        if let Some(held) = label.strip_prefix("case.") {
+            let (name, label) = held.split_once('.')?;
+            let types = if callee == "self" {
+                self.owner_type(file, scope)?
+            } else {
+                let value = super::receiver_call(callee, scope, binding.line, binding.value_byte);
+                let path = callee.replace(',', ".");
+                self.swift_value_type(file, imports, &value, &path)?.0
+            };
+            let cases = self.swift_type_members(&types, name).into_iter();
+            let taken =
+                cases.filter_map(|case| Some((case, self.swift_parameter(case, label)?.text)));
+            return Some(taken.collect());
+        }
         let call = super::receiver_call(
             &callee.replace(',', "."),
             scope,
@@ -177,7 +216,7 @@ impl Index<'_> {
         let Outcome::Targets(targets, _) = self.resolve_ref(file, imports, &call) else {
             return None;
         };
-        let mut found: Option<Ids> = None;
+        let mut found = Vec::new();
         for (target, _) in targets {
             let takers = if self.symbols[target as usize].kind.is_type() {
                 self.members(target, "init").to_vec()
@@ -189,19 +228,10 @@ impl Index<'_> {
                     continue;
                 };
                 let written = types.split(',').nth(position).filter(|name| *name != "?")?;
-                if self.swift_associated(written, taker) {
-                    return None;
-                }
-                let holder = self.symbols[taker as usize].file;
-                let own = taker - self.base[holder as usize];
-                let (types, _) = self.resolve_type(holder, None, Some(own), written)?;
-                if found.as_ref().is_some_and(|known| *known != types) {
-                    return None;
-                }
-                found = Some(types);
+                found.push((taker, written.to_owned()));
             }
         }
-        Some((found?, Confidence::Inferred))
+        Some(found)
     }
 
     /// The parameter types of the closure that a function takes under a label, or as the first
@@ -292,6 +322,20 @@ impl Index<'_> {
         place: &str,
     ) -> Option<(Ids, Confidence)> {
         let scope = reference.scope;
+        // `extension Style where Self == Plain { static var plain: Self { .init() } }`
+        if matches!(place, "result" | "type:Self" | "of:self" | "of:Self")
+            && let Some(own) = self.swift_equal(file, reference, "Self")
+        {
+            let facts = self.facts(file)?;
+            let around = super::scope_chain(facts, scope).next();
+            let around = around.map(|local| local + self.base[file as usize]);
+            let result = around
+                .filter(|&symbol| self.symbols[symbol as usize].kind.is_callable())
+                .and_then(|symbol| self.swift_result(symbol));
+            if place != "result" || result.is_none_or(|result| result.text == "Self") {
+                return Some((own, Confidence::Exact));
+            }
+        }
         if place == "result" {
             let facts = self.facts(file)?;
             let written = super::scope_chain(facts, scope).find_map(|local| {
@@ -317,10 +361,20 @@ impl Index<'_> {
                 {
                     return Some((types, Confidence::Exact));
                 }
+                let value = || {
+                    let steps = indexed_steps(written)?;
+                    self.swift_written(file, imports, reference, &steps)
+                };
+                // `init() where Style == Plain { self.style = .init() }`
+                if let Some(value) = value()
+                    && is_identifier(&value.text)
+                    && let Some(types) = self.swift_equal(file, reference, &value.text)
+                {
+                    return Some((types, Confidence::Exact));
+                }
                 self.swift_value_type(file, imports, reference, written)
                     .or_else(|| {
-                        let steps = indexed_steps(written)?;
-                        let value = self.swift_written(file, imports, reference, &steps)?;
+                        let value = value()?;
                         Some((self.swift_written_types(&value)?, Confidence::Inferred))
                     })
             }
@@ -339,34 +393,53 @@ impl Index<'_> {
                 let (callee, label) = written.rsplit_once('#')?;
                 let mut call = super::receiver_call(callee, scope, reference.line, reference.byte);
                 call.arity = facts::NO_ARITY;
-                let Outcome::Targets(targets, _) = self.resolve_ref(file, imports, &call) else {
+                let mut called = self.resolve_ref(file, imports, &call);
+                if !matches!(called, Outcome::Targets(..))
+                    && let Some(added) = self.swift_value_member(file, imports, &call, None)
+                {
+                    // A function that an extension adds to a standard type.
+                    called = added;
+                }
+                let Outcome::Targets(targets, _) = called else {
                     return self.swift_list_argument(file, imports, reference, callee, label);
                 };
-                let mut found: Option<Ids> = None;
-                for (target, _) in targets {
-                    for (taker, taken) in self.swift_parameter_types(target, label) {
-                        if self.swift_associated(&taken, taker) {
-                            continue;
-                        }
-                        let holder = self.symbols[taker as usize].file;
-                        let own = taker - self.base[holder as usize];
-                        let Some((types, _)) = self.resolve_type(holder, None, Some(own), &taken)
-                        else {
-                            continue;
-                        };
-                        // Overloads take several types: the member tells which one is meant.
-                        let known = found.get_or_insert_default();
-                        for symbol in types {
-                            if !known.contains(&symbol) {
-                                known.push(symbol);
-                            }
-                        }
-                    }
-                }
-                found.map(|types| (types, Confidence::Inferred))
+                let targets: Ids = targets.iter().map(|&(target, _)| target).collect();
+                self.swift_taken(&targets, label)
+            }
+            "within" => {
+                let (member, around) = written.split_once(';')?;
+                let (name, label) = member.rsplit_once('#')?;
+                let _guard = super::DepthGuard::enter()?;
+                let (types, _) = self.swift_place_type(file, imports, reference, around)?;
+                self.swift_taken(&self.swift_type_members(&types, name), label)
             }
             _ => None,
         }
+    }
+
+    /// The types that functions, cases or initializers take under a label.
+    fn swift_taken(&self, targets: &[u32], label: &str) -> Option<(Ids, Confidence)> {
+        let mut found: Option<Ids> = None;
+        for &target in targets {
+            for (taker, taken) in self.swift_parameter_types(target, label) {
+                if self.swift_associated(&taken, taker) {
+                    continue;
+                }
+                let holder = self.symbols[taker as usize].file;
+                let own = taker - self.base[holder as usize];
+                let Some((types, _)) = self.resolve_type(holder, None, Some(own), &taken) else {
+                    continue;
+                };
+                // Overloads take several types: the member tells which one is meant.
+                let known = found.get_or_insert_default();
+                for symbol in types {
+                    if !known.contains(&symbol) {
+                        known.push(symbol);
+                    }
+                }
+            }
+        }
+        found.map(|types| (types, Confidence::Inferred))
     }
 
     /// The type of `row.name` or `load().name`.

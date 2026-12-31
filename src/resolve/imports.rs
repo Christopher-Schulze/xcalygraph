@@ -1195,12 +1195,26 @@ impl<'a> Index<'a> {
     /// `import Module`: a SwiftPM target of the root becomes visible; platform modules are
     /// dropped, other modules are external dependencies.
     pub(super) fn swift_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
+        let own = self.module_of(file);
+        let path = self.input.files[file as usize].path.as_str();
+        let beside = self.modules.swift_beside(path).iter();
+        for &module in beside.filter(|&&module| module != own) {
+            imports.globs.push(module);
+            imports.modules.push(module);
+        }
+        for &module in self.modules.swift_exported(own) {
+            imports.globs.push(module);
+            imports.modules.push(module);
+        }
         for import in &facts.imports {
             imports.line = import.line;
             match self.modules.get(&format!("swift:{}", import.spec)) {
                 Some(module) => {
-                    imports.globs.push(module);
-                    imports.modules.push(module);
+                    let handed = self.modules.swift_exported(module).iter();
+                    for module in handed.copied().chain([module]) {
+                        imports.globs.push(module);
+                        imports.modules.push(module);
+                    }
                     if let Some(&target) = self
                         .modules
                         .files_of(module)

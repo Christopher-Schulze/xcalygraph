@@ -84,17 +84,23 @@ impl<'t> TokenText<'t> {
 
     /// Index behind the type arguments that start at `open`; nothing for a comparison.
     pub(super) fn behind_types(&self, open: usize) -> Option<usize> {
-        let mut depth = 0_usize;
+        let (mut depth, mut inside) = (0_usize, 0_usize);
         for index in open..self.tokens.len().min(open + 64) {
             match self.at(index) {
                 "<" => depth += 1,
+                // `Queue<(at: Int) -> Void>`
+                "-" if self.at(index + 1) == ">" => {}
+                ">" if self.at(index - 1) == "-" => {}
+                ":" if inside > 0 => {}
+                "(" | "[" => inside += 1,
+                ")" | "]" => inside = inside.checked_sub(1)?,
                 ">" => {
                     depth = depth.checked_sub(1)?;
                     if depth == 0 {
                         return Some(index + 1);
                     }
                 }
-                "," | "." | "?" | "[" | "]" | "(" | ")" => {}
+                "," | "." | "?" => {}
                 _ if self.is_word(index) => {}
                 _ => return None,
             }

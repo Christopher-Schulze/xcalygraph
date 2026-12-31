@@ -196,11 +196,21 @@ fn golden_edges_match() -> Result<(), Box<dyn std::error::Error>> {
 
 /// `//= first second` behind a line names the lines that its calls go to, each of which ends with
 /// `//@first`: the golden files do not tell overloads apart.
-#[cfg(feature = "lang-csharp")]
+#[cfg(all(feature = "lang-csharp", feature = "lang-swift"))]
 #[test]
 fn marked_calls_go_to_their_overloads() -> Result<(), Box<dyn std::error::Error>> {
+    for (name, least) in [("csharp-made-and-received", 130), ("swift-app-folders", 85)] {
+        check_marks(name, least)?;
+    }
+    Ok(())
+}
+
+/// Every line with `//= labels` calls what the lines with `//@label` declare and nothing else.
+#[cfg(all(feature = "lang-csharp", feature = "lang-swift"))]
+fn check_marks(name: &str, least: usize) -> Result<(), Box<dyn std::error::Error>> {
     let case = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/resolve/csharp-made-and-received");
+        .join("tests/fixtures/resolve")
+        .join(name);
     let graph = graph_of(&case)?;
     let (mut labels, mut marks) = (BTreeMap::new(), Vec::new());
     for (path, content) in read_sources(&case)? {
@@ -215,7 +225,7 @@ fn marked_calls_go_to_their_overloads() -> Result<(), Box<dyn std::error::Error>
             }
         }
     }
-    assert!(marks.len() > 130, "{} marks", marks.len());
+    assert!(marks.len() >= least, "{} marks", marks.len());
     let place = |symbol: u32| {
         let symbol = &graph.symbols[symbol as usize];
         (graph.files[symbol.file as usize].path.clone(), symbol.line)

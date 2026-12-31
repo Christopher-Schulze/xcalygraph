@@ -39,6 +39,13 @@ pub struct ModuleMap {
     rust_target_dirs: HashMap<String, String>,
     /// Folder and name of each target that a `Package.swift` places itself, the deepest first.
     swift_targets: Vec<(String, String)>,
+    /// Folders with a `Package.swift`, a `Podfile` or an Xcode project.
+    swift_projects: HashSet<String>,
+    /// Modules of Swift files that no target of a package holds, by their project: an app compiles
+    /// all of its folders together.
+    swift_loose: HashMap<String, Vec<u32>>,
+    /// Modules that a Swift module hands on with `@_exported import`.
+    swift_exported: HashMap<u32, Vec<u32>>,
     /// Exact file target for each Rust `#[path] mod` reference, keyed by (source file, ref index).
     pub rust_path_targets: HashMap<(u32, u32), u32>,
     /// Module target for each unambiguous Rust `#[path] mod` declaration.
@@ -59,6 +66,18 @@ impl ModuleMap {
         self.rust_target_roots
             .iter()
             .filter_map(|(path, kind)| (*kind == CargoRootKind::Target).then_some(path.as_str()))
+    }
+
+    /// The modules that are compiled together with a file that no package has a target for.
+    pub(super) fn swift_beside(&self, path: &str) -> &[u32] {
+        let (_, project) = swift_place(self, path);
+        let loose = project.and_then(|project| self.swift_loose.get(project));
+        loose.map_or(&[], Vec::as_slice)
+    }
+
+    /// The modules that a Swift module hands on to its own files and to what imports it.
+    pub(super) fn swift_exported(&self, module: u32) -> &[u32] {
+        self.swift_exported.get(&module).map_or(&[], Vec::as_slice)
     }
 
     pub fn get(&self, key: &str) -> Option<u32> {
@@ -135,10 +154,25 @@ pub fn assign(files: &[FileRecord], facts: &[Option<Box<Facts>>]) -> ModuleMap {
             _ => {}
         }
     }
+    let swift_projects = files
+        .iter()
+        .filter_map(|record| {
+            let path = record.path.as_str();
+            match path.find(".xcodeproj/") {
+                Some(end) => Some(parent_dir(&path[..end])),
+                None => matches!(role::file_name(path), "Package.swift" | "Podfile")
+                    .then(|| parent_dir(path)),
+            }
+        })
+        .map(str::to_owned)
+        .collect();
     swift_targets.sort_by(|a, b| (b.0.len(), &a.0, &a.1).cmp(&(a.0.len(), &b.0, &b.1)));
     let mut map = ModuleMap {
         razor_namespaces: super::razor::namespaces(files, facts),
         swift_targets,
+        swift_projects,
+        swift_loose: HashMap::default(),
+        swift_exported: HashMap::default(),
         modules: Vec::new(),
         file_module: Vec::with_capacity(files.len()),
         module_files: Vec::new(),
@@ -171,6 +205,8 @@ pub fn assign(files: &[FileRecord], facts: &[Option<Box<Facts>>]) -> ModuleMap {
             let id = insert_module(&mut map, info);
             push_file_module(&mut map, id);
         }
+        note_loose(&mut map, files);
+        note_exported(&mut map, files, facts);
         return map;
     }
     map.rust_path_targets =
@@ -218,6 +254,8 @@ pub fn assign(files: &[FileRecord], facts: &[Option<Box<Facts>>]) -> ModuleMap {
                 .insert((source, reference_index), module);
         }
     }
+    note_loose(&mut map, files);
+    note_exported(&mut map, files, facts);
     map
 }
 
@@ -573,6 +611,74 @@ fn rust_root_target(map: &ModuleMap, path: &str, relative: &str) -> Option<Strin
         Some(CargoRootKind::Ambiguous) => None,
         None => rust_is_crate_root(relative).then(|| rust_target(relative)),
     }
+}
+
+/// The module of a Swift file: the target of a package (its `path:`, `Sources/<T>/`,
+/// `Tests/<T>/`), else the folder below the project, which is named as well then.
+fn swift_place<'p>(map: &'p ModuleMap, path: &'p str) -> (&'p str, Option<&'p str>) {
+    let placed = map.swift_targets.iter();
+    let mut placed = placed.filter(|(folder, _)| path.starts_with(folder.as_str()));
+    if let Some((_, name)) = placed.next() {
+        return (name, None);
+    }
+    let segments: Vec<&str> = path.split('/').collect();
+    let mut pairs = segments.windows(2);
+    if segments.len() > 2
+        && let Some(pair) = pairs.find(|pair| matches!(pair[0], "Sources" | "Tests"))
+    {
+        return (pair[1], None);
+    }
+    let project = ancestors(path)
+        .find(|folder| map.swift_projects.contains(*folder))
+        .unwrap_or_default();
+    let inside = path[project.len()..].trim_start_matches('/');
+    let folder = match inside.split_once('/') {
+        Some((folder, _)) => folder,
+        None => project
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("."),
+    };
+    (folder, Some(project))
+}
+
+/// Notes the modules of Swift files outside of every target.
+fn note_loose(map: &mut ModuleMap, files: &[FileRecord]) {
+    let mut loose: HashMap<String, Vec<u32>> = HashMap::default();
+    for (record, &module) in files.iter().zip(&map.file_module) {
+        if record.file_type != Some(FileType::Swift) || record.role == Role::Test {
+            continue;
+        }
+        if let (_, Some(project)) = swift_place(map, &record.path) {
+            let modules = loose.entry(project.to_owned()).or_default();
+            if !modules.contains(&module) {
+                modules.push(module);
+            }
+        }
+    }
+    map.swift_loose = loose;
+}
+
+/// Notes what Swift modules hand on with `@_exported import`.
+fn note_exported(map: &mut ModuleMap, files: &[FileRecord], facts: &[Option<Box<Facts>>]) {
+    let mut exported: HashMap<u32, Vec<u32>> = HashMap::default();
+    for ((record, facts), &module) in files.iter().zip(facts).zip(&map.file_module) {
+        if record.file_type != Some(FileType::Swift) {
+            continue;
+        }
+        let imports = facts.iter().flat_map(|facts| &facts.imports);
+        for import in imports.filter(|import| import.reexport) {
+            let brought = map.get(&format!("swift:{}", import.spec));
+            if let Some(brought) = brought.filter(|&brought| brought != module) {
+                let known = exported.entry(module).or_default();
+                if !known.contains(&brought) {
+                    known.push(brought);
+                }
+            }
+        }
+    }
+    map.swift_exported = exported;
 }
 
 fn append_root_relative(base: &str, relative: &str) -> Option<String> {
@@ -988,20 +1094,7 @@ fn module_of(map: &ModuleMap, record: &FileRecord, facts: Option<&Facts>) -> Mod
             }
         }
         Some(FileType::Swift) if extracted_code => {
-            // SwiftPM target (its `path:`, `Sources/<T>/`, `Tests/<T>/`), else the directory.
-            let segments: Vec<&str> = record.path.split('/').collect();
-            let placed = map
-                .swift_targets
-                .iter()
-                .find(|(folder, _)| record.path.starts_with(folder.as_str()))
-                .map(|(_, name)| name.as_str());
-            let target = segments
-                .windows(2)
-                .find(|pair| matches!(pair[0], "Sources" | "Tests") && segments.len() > 2)
-                .map(|pair| pair[1])
-                .or_else(|| (segments.len() > 1).then(|| segments[segments.len() - 2]))
-                .unwrap_or(".");
-            let target = placed.unwrap_or(target);
+            let (target, _) = swift_place(map, &record.path);
             let key = format!("swift:{target}");
             ModuleInfo {
                 name: target.to_owned(),

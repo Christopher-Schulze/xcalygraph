@@ -418,6 +418,10 @@ pub const SWIFT_EXTENSION: &str = "extension";
 pub const SWIFT_WHERE: &str = "where ";
 pub const SWIFT_ASSOCIATED: &str = "associatedtype ";
 
+/// Name in front of the binding of a property that a Swift `extension` adds, which is no symbol:
+/// `property Row.cells` holds the type of `cells`.
+pub const SWIFT_PROPERTY: &str = "property ";
+
 /// Qualifier prefix of a Swift member without its type (`show(.long)`); the place that tells the
 /// type follows: `type:Name`, `of:self.name`, `argument:show#label` or `result`; `item:` in front
 /// of one that holds the list around the member.
