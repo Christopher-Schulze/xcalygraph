@@ -164,7 +164,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 357;
+pub const RESOLVE_VERSION: u32 = 358;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -2823,6 +2823,15 @@ impl<'a> Index<'a> {
             if rust && self.rust_associated_type(symbol) {
                 return false;
             }
+            // An inline module's private type cannot hide a type imported by its parent.
+            if rust
+                && let Some(local) = scope
+                && let Some(module) = self.rust_item_module(file, symbol)
+                && !self.declared_inside(self.base[file as usize] + local, module)
+                && imports.is_some_and(|imports| imports.names.contains_key(name))
+            {
+                return false;
+            }
             if swift {
                 return self.swift_visible_type(file, scope, symbol);
             }
@@ -3627,6 +3636,26 @@ impl<'a> Index<'a> {
             }
         }
         let rust = self.file_type(file) == Some(FileType::Rust);
+        // A type declared in an inline module shadows an import of its parent in paths
+        // (`Counter::new()`) just as it does in type annotations.
+        if rust
+            && let Some(local) = scope
+            && imports.is_some_and(|imports| imports.names.contains_key(qualifier))
+            && is_identifier(qualifier)
+            && let Some((types, Confidence::Exact)) =
+                self.resolve_type(file, imports, scope, qualifier)
+            && types.iter().all(|&id| {
+                self.rust_item_module(file, id).is_some_and(|module| {
+                    self.declared_inside(self.base[file as usize] + local, module)
+                })
+            })
+        {
+            let found: Ids = types
+                .iter()
+                .flat_map(|&id| self.members(id, name))
+                .collect();
+            return (!found.is_empty()).then_some(found);
+        }
         // Inline modules of this file (`mod convert { pub fn usize() }`, `convert::usize(v)`).
         if rust && let Some(found) = self.rust_inline_module(file, qualifier, name) {
             return Some(found);
@@ -3664,9 +3693,10 @@ impl<'a> Index<'a> {
         if rust
             && !qualifier.contains("::")
             && qualifier != "self"
+            // A parameter in an unrelated function cannot hide a module's re-exports.
             && self
-                .facts(file)
-                .is_some_and(|facts| !self.binds(file, facts, qualifier))
+                .binding(file, scope, qualifier, u32::MAX, facts::NO_BYTE)
+                .is_none()
         {
             // A module named by one segment re-exports like one named by a path; a value of that
             // name is a receiver instead.
@@ -5271,6 +5301,26 @@ impl<'a> Index<'a> {
                                     && target_rust_cfg & facts::FLAG_RUST_CFG_UNIX != 0))
                         })
                         .collect();
+                    // A Rust name can still have multiple definitions after cfg filtering.
+                    // Inferred implementations do not compete with an exact trait declaration.
+                    let mut direct = targets
+                        .iter()
+                        .filter(|(_, certainty)| *certainty == Confidence::Exact)
+                        .map(|&(id, _)| id);
+                    let confidence = if file_type == Some(FileType::Rust)
+                        && confidence == Confidence::Exact
+                        && targets.len() > 1
+                        && matches!(
+                            reference.kind,
+                            RefKind::Call | RefKind::Type | RefKind::Value
+                        )
+                        && let Some(first) = direct.next()
+                        && direct.any(|id| id != first)
+                    {
+                        Confidence::Inferred
+                    } else {
+                        confidence
+                    };
                     for (target, target_confidence) in targets {
                         if reference_index >= first_import {
                             let local = self
@@ -8017,8 +8067,9 @@ impl<'a> Index<'a> {
             reference.kind == RefKind::Call && self.file_type(file) == Some(FileType::Lisp);
         let kind_ok = |symbol: u32| {
             let candidate = &self.symbols[symbol as usize];
-            // `Error` never means the associated type next to it (`type Error = Error`).
-            if wants_type
+            // Bare `Error` never means `Self::Error`, even inside a macro where
+            // an identifier can stand for either a value or a type.
+            if (wants_type || reference.kind == RefKind::Value)
                 && self.file_type(file) == Some(FileType::Rust)
                 && self.rust_associated_type(symbol)
             {

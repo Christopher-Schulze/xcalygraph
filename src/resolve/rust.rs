@@ -58,6 +58,21 @@ fn inside_item(facts: &Facts, line: u32) -> bool {
     symbols.any(|symbol| symbol.line <= line && line <= symbol.end_line)
 }
 
+/// Lines in which an import can supply a name, innermost scope first.
+fn use_block(facts: &Facts, line: u32) -> (u32, u32) {
+    facts
+        .symbols
+        .iter()
+        .filter(|symbol| {
+            (symbol.kind().is_callable() || symbol.kind() == SymKind::Mod)
+                && symbol.line <= line
+                && line <= symbol.end_line
+        })
+        .map(|symbol| (symbol.line, symbol.end_line))
+        .max()
+        .unwrap_or((0, u32::MAX))
+}
+
 /// `Builder::<Full>` as the path `Builder`; any other expression stays as written.
 pub(super) fn without_type_arguments(qualifier: &str) -> Cow<'_, str> {
     if !qualifier.contains("::<") || qualifier.contains(['(', '.']) {
@@ -236,15 +251,8 @@ impl<'a> Index<'a> {
                 } else {
                     0
                 };
-                let base = self.rust_path_within(file, depth, &segments);
-                // `use crate::helpers::*; use counting::State;` with a module of `helpers`.
-                let base = match base {
-                    Some(Target::External(_)) if !matches!(segments[0], "crate" | "self") => {
-                        self.rust_opened_path(file, facts, &segments).or(base)
-                    }
-                    base => base,
-                };
-                base.map(|target| (target, false))
+                self.rust_import_base(file, facts, import.line, depth, &segments)
+                    .map(|target| (target, false))
             };
             let Some((base, is_leaf)) = base else {
                 continue;
@@ -370,13 +378,27 @@ impl<'a> Index<'a> {
         self.rust_glob_names(file, &key, imports);
     }
 
-    /// A path whose first name is a module that another `use` line of the file opens.
-    fn rust_opened_path(&self, file: u32, facts: &Facts, segments: &[&str]) -> Option<Target> {
-        let mut globs = facts
+    /// Resolve `use helpers::*; use counting::State;` in the declaring module, also when a
+    /// child imports State through `super` or another module follows its re-export.
+    fn rust_import_base(
+        &self,
+        file: u32,
+        facts: &Facts,
+        line: u32,
+        depth: usize,
+        segments: &[&str],
+    ) -> Option<Target> {
+        let direct = self.rust_path_within(file, depth, segments);
+        if !matches!(direct, Some(Target::External(_)))
+            || matches!(segments.first(), Some(&("crate" | "self" | "super")))
+        {
+            return direct;
+        }
+        let globs = facts
             .imports
             .iter()
             .filter(|import| import.names.first().is_some_and(|name| name == "*"));
-        globs.find_map(|import| {
+        let mut candidates = globs.filter_map(|import| {
             let path: Vec<&str> = import.spec.split("::").filter(|s| !s.is_empty()).collect();
             let base = self.rust_path(file, &path)?;
             if !matches!(base, Target::Module(_)) {
@@ -385,8 +407,28 @@ impl<'a> Index<'a> {
             let found = segments
                 .iter()
                 .try_fold(base, |base, segment| self.rust_member(file, &base, segment));
-            found.filter(|target| !matches!(target, Target::External(_)))
-        })
+            let found = found.filter(|target| !matches!(target, Target::External(_)))?;
+            let (start, end) = use_block(facts, import.line);
+            (start..=end).contains(&line).then_some(found)
+        });
+        // Different builds can open different modules. Never choose by import order.
+        let Some(mut opened) = candidates.next() else {
+            return direct;
+        };
+        for other in candidates {
+            if other == opened {
+                continue;
+            }
+            match (&mut opened, other) {
+                (Target::Symbols(ids), Target::Symbols(more)) => ids.extend(more),
+                _ => return direct,
+            }
+        }
+        if let Target::Symbols(ids) = &mut opened {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        Some(opened)
     }
 
     /// What a glob brings in of a module that is written with its body: items and re-exports.
@@ -445,8 +487,8 @@ impl<'a> Index<'a> {
                     let target = if segments.is_empty() {
                         self.rust_root_segment(source, name)
                     } else {
-                        self.rust_path(source, &segments).and_then(|base| {
-                            match (&base, name.as_str()) {
+                        self.rust_import_base(source, facts, import.line, 0, &segments)
+                            .and_then(|base| match (&base, name.as_str()) {
                                 (Target::Module(module), "*") => {
                                     if !imports.globs.contains(module) {
                                         imports.globs.push(*module);
@@ -462,8 +504,7 @@ impl<'a> Index<'a> {
                                 }
                                 (_, "*") => None,
                                 _ => self.rust_member(source, &base, name),
-                            }
-                        })
+                            })
                     };
                     if let Some(target) = target {
                         imports.names.insert(local.to_string(), target);
@@ -520,22 +561,9 @@ impl<'a> Index<'a> {
         line: u32,
     ) -> Option<&'b Target> {
         let facts = self.facts(file)?;
-        let block = |line: u32| {
-            facts
-                .symbols
-                .iter()
-                .filter(|symbol| {
-                    (symbol.kind().is_callable() || symbol.kind() == SymKind::Mod)
-                        && symbol.line <= line
-                        && line <= symbol.end_line
-                })
-                .map(|symbol| (symbol.line, symbol.end_line))
-                .max()
-                .unwrap_or((0, u32::MAX))
-        };
         lines
             .iter()
-            .map(|(site, target)| (block(*site), target))
+            .map(|(site, target)| (use_block(facts, *site), target))
             .filter(|((start, end), _)| (*start..=*end).contains(&line))
             .max_by_key(|(range, _)| *range)
             .map(|(_, target)| target)
@@ -965,7 +993,7 @@ impl<'a> Index<'a> {
             .find_map(|import| {
                 let segments: Vec<&str> =
                     import.spec.split("::").filter(|s| !s.is_empty()).collect();
-                let base = self.rust_path(file, &segments)?;
+                let base = self.rust_import_base(file, facts, import.line, 0, &segments)?;
                 symbols(self.rust_value_member(file, &base, import.names.first()?))
             });
         imported.or_else(|| {
@@ -1146,6 +1174,15 @@ impl<'a> Index<'a> {
                         && self.rust_glob_is_external(file, import) == Some(true)
                 })
         })
+    }
+
+    /// The inline module declaring an item in this file, if any.
+    pub(super) fn rust_item_module(&self, file: u32, symbol: u32) -> Option<u32> {
+        let item = &self.symbols[symbol as usize];
+        (item.file == file
+            && item.parent != NONE
+            && self.symbols[item.parent as usize].kind == SymKind::Mod)
+            .then_some(item.parent)
     }
 
     /// Whether `symbol` is declared below `outer`.
@@ -1417,12 +1454,20 @@ impl<'a> Index<'a> {
             let mut next_path = path.clone();
             next_path.push(segment);
             if !left_tree
-                && let Some(module) = self
+                && let Some(child) = self
                     .modules
                     .get(&format!("{crate_name}::{}", next_path.join("::")))
             {
+                // A build can select either `mod imp;` or `use std::io as imp;`.
+                // A path through that name cannot prove a local target.
+                if matches!(target, Target::Module(parent) if parent == module)
+                    && let Some(external @ Target::External(_)) =
+                        self.rust_private_use(file, module, segment)
+                {
+                    return Some(external);
+                }
                 path = next_path;
-                target = Target::Module(module);
+                target = Target::Module(child);
             } else {
                 target = self.rust_member(file, &target, segment)?;
                 left_tree = true;
@@ -1616,7 +1661,7 @@ impl<'a> Index<'a> {
                 if segments.is_empty() {
                     return self.rust_root_segment(source, imported);
                 }
-                let base = self.rust_path(source, &segments)?;
+                let base = self.rust_import_base(source, facts, import.line, 0, &segments)?;
                 self.rust_member(source, &base, imported)
             })
     }
@@ -1656,7 +1701,7 @@ impl<'a> Index<'a> {
                         self.rust_root_segment(file, imported)
                     } else {
                         // A glob of an external crate proves nothing about this name.
-                        self.rust_path(file, &segments)
+                        self.rust_import_base(file, facts, import.line, 0, &segments)
                             .filter(|base| !glob || !matches!(base, Target::External(_)))
                             .and_then(|base| {
                                 self.rust_value_member(

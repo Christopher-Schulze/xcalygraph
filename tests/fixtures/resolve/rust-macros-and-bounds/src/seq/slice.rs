@@ -18,3 +18,11 @@ fn f2() {
 fn f3() {
     super::index_::sample(3); //= isample
 }
+
+struct Local;
+impl Local {
+    fn sample(&self, n: usize) -> usize { n } //@local_sample
+}
+fn local(index: Local) -> usize {
+    index.sample(3) //= local_sample
+}
