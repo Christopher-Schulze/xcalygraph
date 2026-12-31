@@ -16,6 +16,23 @@ use crate::domain::role::{self, FileFacts};
 use crate::extract::extract;
 use sha2::{Digest, Sha256};
 
+#[test]
+fn qualified_paths_keep_single_colons_and_choose_the_last_separator() -> io::Result<()> {
+    for (name, path, qualified) in [
+        ("Row", None, None),
+        ("a:b", None, None),
+        ("a::β::γ", Some(("a::β", "γ")), Some(("a::β", "γ"))),
+        ("::", Some(("", "")), Some(("", ""))),
+        ("a:::b", Some(("a:", "b")), Some(("a:", "b"))),
+        ("a::b.c", Some(("a", "b.c")), Some(("a::b", "c"))),
+        ("a.b::c", Some(("a.b", "c")), Some(("a.b", "c"))),
+    ] {
+        assert_eq!(super::rust::split_path(name), path, "{name}");
+        assert_eq!(super::split_qualified(name), qualified, "{name}");
+    }
+    Ok(())
+}
+
 mod binding_scope;
 mod occurrences;
 mod precision_tools;
@@ -3937,6 +3954,154 @@ fn python_not_implemented_bases_dispatch_to_local_overrides() -> std::io::Result
         vec![(4, Confidence::Exact), (12, Confidence::Inferred)],
         "Python contract stubs must dispatch through inherited overrides:\n{}",
         render(&graph)
+    );
+    Ok(())
+}
+
+#[test]
+fn rust_delegation_distinguishes_borrowed_and_sliced_arguments() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("rust-delegation")?;
+    root.write(
+        "src/lib.rs",
+        r#"trait Accept<T> { fn accepts(&self, value: T) -> bool; }
+impl Accept<u8> for [u8] {
+    fn accepts(&self, value: u8) -> bool { self.contains(&value) }
+}
+impl Accept<&u8> for [u8] {
+    fn accepts(&self, value: &u8) -> bool { self.accepts(*value) }
+}
+impl Accept<&[u8]> for [u8] {
+    fn accepts(&self, value: &[u8]) -> bool { self == value }
+}
+impl<const N: usize> Accept<[u8; N]> for [u8] {
+    fn accepts(&self, value: [u8; N]) -> bool { self.accepts(&value[..]) }
+}
+impl Accept<&str> for [u8] {
+    fn accepts(&self, value: &str) -> bool { self.accepts(value.as_bytes()) }
+}
+impl Accept<u8> for [char] {
+    fn accepts(&self, value: u8) -> bool { self.contains(&char::from(value)) }
+}
+impl Accept<&u8> for [char] {
+    fn accepts(&self, value: &u8) -> bool { self.len() > 1 && self[1..].accepts(value) }
+}
+impl Accept<&char> for [u8] {
+    fn accepts(&self, value: &char) -> bool { if *value == 'x' { return true; } let value = &&'x'; self.accepts(*value) }
+}
+impl Accept<char> for [u8] {
+    fn accepts(&self, value: char) -> bool { value.is_ascii() }
+}
+"#,
+    )?;
+    let graph = graph_of(root.path())?;
+    let mut calls: Vec<_> = graph
+        .edges
+        .iter()
+        .filter_map(|edge| {
+            let target = graph.symbols.get(edge.target as usize)?;
+            (edge.kind == EdgeKind::Calls && target.name == "accepts")
+                .then_some((edge.line, target.line))
+        })
+        .collect();
+    calls.sort_unstable();
+    assert_eq!(calls, [(6, 3), (12, 9), (15, 9)]);
+    Ok(())
+}
+
+#[test]
+fn rust_projected_fields_follow_the_pinned_struct_only() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("rust-projected-fields")?;
+    root.write(
+        "src/lib.rs",
+        r#"use std::pin::Pin;
+use pin_project_lite::pin_project;
+struct Channel;
+impl Channel { fn tick(&self) -> u8 { 1 } }
+struct Timer;
+impl Timer { fn tick(&self) -> u8 { 2 } }
+pin_project! {
+    struct Task { #[pin] inner: Channel }
+}
+impl Task {
+    fn run(self: Pin<&mut Self>) -> u8 {
+        let state = self.project();
+        state.inner.tick()
+    }
+}
+struct Custom { inner: Channel }
+struct View { inner: Timer }
+impl Custom {
+    fn project(self: Pin<&mut Self>) -> View { View { inner: Timer } }
+    fn run(self: Pin<&mut Self>) -> u8 {
+        let this = self.project();
+        this.inner.tick()
+    }
+}
+"#,
+    )?;
+    let graph = graph_of(root.path())?;
+    let mut calls: Vec<_> = graph
+        .edges
+        .iter()
+        .filter_map(|edge| {
+            let target = graph.symbols.get(edge.target as usize)?;
+            (target.name == "tick").then_some((edge.line, target.line, edge.confidence))
+        })
+        .collect();
+    calls.sort_unstable_by_key(|row| row.0);
+    assert_eq!(
+        calls,
+        [(13, 4, Confidence::Inferred), (22, 6, Confidence::Inferred)]
+    );
+    Ok(())
+}
+
+#[test]
+fn rust_local_items_are_visible_throughout_their_own_block() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("rust-local-items")?;
+    root.write(
+        "src/lib.rs",
+        r#"fn choose(left: bool) -> usize {
+    const SIZE: usize = 1;
+    let n = if left {
+        let value = SIZE;
+        const SIZE: usize = 2;
+        value
+    } else {
+        static SIZE: usize = 3;
+        SIZE
+    };
+    n + SIZE
+}
+fn conditional() -> usize {
+    const SIZE: usize = 1;
+    {
+        #[cfg(unix)]
+        const SIZE: usize = 2;
+        SIZE
+    }
+}
+"#,
+    )?;
+    let graph = graph_of(root.path())?;
+    let mut uses: Vec<_> = graph
+        .edges
+        .iter()
+        .filter_map(|edge| {
+            let target = graph.symbols.get(edge.target as usize)?;
+            (target.name == "SIZE").then_some((edge.line, target.line, edge.confidence))
+        })
+        .collect();
+    uses.sort_unstable_by_key(|row| (row.0, row.1));
+    assert_eq!(
+        uses,
+        [
+            (4, 5, Confidence::Exact),
+            (9, 8, Confidence::Exact),
+            (11, 2, Confidence::Exact),
+            (18, 14, Confidence::Inferred),
+            (18, 17, Confidence::Inferred)
+        ]
     );
     Ok(())
 }

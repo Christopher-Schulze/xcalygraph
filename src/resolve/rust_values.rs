@@ -111,25 +111,29 @@ pub(super) fn pointee(text: &str) -> &str {
         if rest.starts_with('\'') {
             rest = rest.split_once(' ').map_or("", |(_, tail)| tail);
         }
-        for prefix in ["mut ", "const ", "dyn ", "impl "] {
-            rest = rest.strip_prefix(prefix).unwrap_or(rest);
+        if let Some(tail) = match rest.as_bytes().first() {
+            Some(b'm') => rest.strip_prefix("mut "),
+            Some(b'c') => rest.strip_prefix("const "),
+            Some(b'd') => rest.strip_prefix("dyn "),
+            Some(b'i') => rest.strip_prefix("impl "),
+            _ => None,
+        } {
+            rest = tail;
+            continue;
         }
-        if let Some((head, inner)) = rest.split_once('<')
+        if let Some((head, inner)) = rest.strip_suffix('>').and_then(|text| text.split_once('<'))
             && matches!(
-                head.rsplit("::").next(),
-                Some(
-                    "Box"
-                        | "Arc"
-                        | "Rc"
-                        | "Pin"
-                        | "Cow"
-                        | "NonNull"
-                        | "LazyLock"
-                        | "LazyCell"
-                        | "ManuallyDrop"
-                )
+                rust::path_name(head),
+                "Box"
+                    | "Arc"
+                    | "Rc"
+                    | "Pin"
+                    | "Cow"
+                    | "NonNull"
+                    | "LazyLock"
+                    | "LazyCell"
+                    | "ManuallyDrop"
             )
-            && let Some(inner) = inner.strip_suffix('>')
             && let Some(first) = arguments(inner).next()
         {
             rest = first;
@@ -171,7 +175,7 @@ pub(super) fn container(text: &str) -> Option<(Container, Vec<&str>)> {
         })?
     };
     let mut parts: Vec<&str> = arguments(&inner[..close]).collect();
-    let kind = match head.trim().rsplit("::").next()? {
+    let kind = match rust::path_name(head.trim()) {
         "Option" | "Result" => Container::Wrapper,
         "Vec" | "VecDeque" | "BinaryHeap" | "LinkedList" => Container::Sequence,
         "SmallVec" => {
@@ -508,8 +512,8 @@ impl Index<'_> {
         } else {
             // `Mutex<Pool>` is the lock, `type_name` would name the value inside.
             let head = bare.split('<').next().unwrap_or(bare);
-            let name = match head.rsplit("::").next() {
-                Some(lock @ ("Mutex" | "RwLock")) => lock.to_owned(),
+            let name = match rust::path_name(head) {
+                lock @ ("Mutex" | "RwLock") => lock.to_owned(),
                 _ => crate::extract::engine::type_name(text),
             };
             if let Some(types) = self.rust_owner_bound(file, scope, &name) {
@@ -1295,7 +1299,7 @@ impl Index<'_> {
         scope: Option<u32>,
         path: &str,
     ) -> Option<Result<RustValue, ChainFailure>> {
-        let (qualifier, name) = path.rsplit_once("::")?;
+        let (qualifier, name) = rust::split_path(path)?;
         let valued = |&&symbol: &&u32| {
             matches!(
                 self.symbols[symbol as usize].kind,

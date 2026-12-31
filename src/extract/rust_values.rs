@@ -54,9 +54,11 @@ pub(super) fn add(text: &str, tokens: impl Iterator<Item = Token>, parsed: &mut 
         read.extend(words(qualifier.as_str()));
     }
     let code = Paired::new(text, tokens);
+    local_items(&code, spans, facts);
     let fields = written_fields(&code, spans, facts);
     let mut locals = String::new();
     if !read.is_empty() {
+        macro_bindings(&code, spans, facts);
         let mut reader = Reader {
             code,
             around: Vec::new(),
@@ -85,6 +87,265 @@ pub(super) fn add(text: &str, tokens: impl Iterator<Item = Token>, parsed: &mut 
     }
     identities.sort_by_key(|identity| (identity.kind, identity.index));
     facts.source_identities = (!identities.is_empty()).then(|| identities.into_boxed_slice());
+}
+
+/// A local item is visible even before its declaration, but only in the
+/// innermost block that contains it. Advance once across the ordered spans.
+fn local_items(code: &Paired<'_>, spans: &Spans, facts: &mut Facts) {
+    let Some(identities) = facts.source_identities.as_deref_mut() else {
+        return;
+    };
+    let mut at = 0;
+    let mut blocks = Vec::new();
+    for entry in identities {
+        if entry.kind != SourceIdentityKind::Symbol {
+            break;
+        }
+        let index = entry.index as usize;
+        let symbol = &facts.symbols[index];
+        if !matches!(symbol.kind(), SymKind::Const | SymKind::Var)
+            || !symbol.owner.is_empty()
+            || !symbol.parent.is_some_and(|parent| {
+                matches!(
+                    facts.symbols[parent as usize].kind(),
+                    SymKind::Fn | SymKind::Method
+                )
+            })
+        {
+            continue;
+        }
+        let start = spans[index].0;
+        while at < code.count() && code.start(at) < start {
+            if code.opens(at) && code.start(code.partner[at] as usize) < start {
+                at = code.behind(at);
+                continue;
+            }
+            match code.at(at) {
+                "{" => blocks.push(at),
+                "}" => {
+                    blocks.pop();
+                }
+                _ => {}
+            }
+            at += 1;
+        }
+        if let Some(&open) = blocks.last() {
+            let close = code.partner[open] as usize;
+            if code.at(close) == "}" {
+                let mut attr = at;
+                while code.before(attr, 1) == "]" {
+                    let bracket = code.partner[attr - 1] as usize;
+                    if code.at(bracket) != "[" || code.before(bracket, 1) != "#" {
+                        break;
+                    }
+                    if matches!(code.at(bracket + 1), "cfg" | "cfg_attr") {
+                        facts.symbols[index].flags |= facts::FLAG_RUST_CONDITIONAL_LOCAL;
+                        break;
+                    }
+                    attr = bracket - 1;
+                }
+                entry.identity = format!(
+                    "{}{}:{}",
+                    facts::BLOCK_LOCAL,
+                    code.start(open),
+                    code.start(close)
+                );
+            }
+        }
+    }
+}
+
+/// A local, single-arm macro can bind a name supplied by its caller. Follow the
+/// initializer only when the arm inserts the caller's code under that binding.
+struct MacroBinding<'t> {
+    after: usize,
+    method: &'t str,
+    literal_mut: bool,
+    pattern: bool,
+    statements: bool,
+}
+
+impl<'t> MacroBinding<'t> {
+    fn read(code: &Paired<'t>, start: usize, end: usize) -> Option<Self> {
+        let at = code
+            .tokens
+            .binary_search_by_key(&(start as u32), |token| token.start)
+            .ok()?;
+        let open = at + 3;
+        let matcher = open + 1;
+        let arrow = code.behind(matcher);
+        let close = *code.partner.get(open)? as usize;
+        let expansion = arrow + 2;
+        let after = code.behind(expansion);
+        if code.at(at) != "macro_rules"
+            || code.at(open) != "{"
+            || code.at(matcher) != "("
+            || code.before(arrow, 1) != ")"
+            || arrow - matcher > 24
+            || code.at(arrow) != "="
+            || code.at(arrow + 1) != ">"
+            || code.at(expansion) != "{"
+            || code.before(after, 1) != "}"
+            || after + usize::from(code.at(after) == ";") != close
+            || code.at(close) != "}"
+        {
+            return None;
+        }
+        let parts: smallvec::SmallVec<[&str; 24]> =
+            (matcher + 1..arrow - 1).map(|i| code.at(i)).collect();
+        let ["$", source, ":", "ident", ",", rest @ ..] = parts.as_slice() else {
+            return None;
+        };
+        let literal_mut = rest.first() == Some(&"mut");
+        let ["$", name, ":", fragment, "=", ">", body @ ..] = &rest[usize::from(literal_mut)..]
+        else {
+            return None;
+        };
+        let pattern = matches!(*fragment, "pat" | "pat_param");
+        if !pattern && *fragment != "ident" {
+            return None;
+        }
+        let (payload, statements) = match body {
+            ["$", value, ":", "expr"] => (*value, false),
+            ["{", "$", "(", "$", value, ":", "stmt", ")", "*", "}"] => (*value, true),
+            _ => return None,
+        };
+
+        let method = Self::initializer(
+            code,
+            expansion + 1..after,
+            source,
+            name,
+            payload,
+            statements,
+        )?;
+        Some(Self {
+            after: end,
+            method,
+            literal_mut,
+            pattern,
+            statements,
+        })
+    }
+
+    fn initializer(
+        code: &Paired<'t>,
+        expansion: Range<usize>,
+        source: &str,
+        name: &str,
+        payload: &str,
+        statements: bool,
+    ) -> Option<&'t str> {
+        let mut first = expansion.start;
+        while code.at(first) == "#" && code.at(first + 1) == "[" && code.at(first + 2) == "allow" {
+            first = code.behind(first + 1);
+        }
+        if code.at(first) == "{" && code.behind(first) + 1 == expansion.end {
+            first += 1;
+        }
+        if code.at(first) != "let" {
+            return None;
+        }
+        let bind = first + 1 + usize::from(code.at(first + 1) == "mut");
+        let ["$", bound, "=", "$", from, ".", method, "(", ")", ";"] =
+            std::array::from_fn(|i| code.at(bind + i))
+        else {
+            return None;
+        };
+        if bound != name || from != source || !code.is_word(bind + 6) {
+            return None;
+        }
+        // Stop at a rebinding, the end of the block or another substitution.
+        let insert = (bind + 10..expansion.end)
+            .find(|&i| matches!(code.at(i), "$" | "let" | "}" | "|" | ";" | "!"))?;
+        let used = if statements {
+            std::array::from_fn(|i| code.at(insert + i)) == ["$", "(", "$", payload, ")", "*"]
+        } else {
+            code.at(insert) == "$" && code.at(insert + 1) == payload
+        };
+        // A second insertion can see another binding of the same name.
+        let next = insert + if statements { 6 } else { 2 };
+        (used && !(next..expansion.end).any(|i| code.at(i) == "$" && code.at(i + 1) == payload))
+            .then_some(method)
+    }
+
+    fn at(&self, code: &Paired<'_>, call: &facts::Ref) -> Option<Binding> {
+        if (call.byte as usize) < self.after {
+            return None;
+        }
+        let at = code
+            .tokens
+            .binary_search_by_key(&call.byte, |token| token.start)
+            .ok()?;
+        let open = at + 2;
+        let close = *code.partner.get(open)? as usize;
+        let source = open + 1;
+        let mutable = code.at(source + 2) == "mut";
+        let name = source + 2 + usize::from(mutable);
+        let payload = name + 3;
+        if code.at(at + 1) != "!"
+            || !matches!(
+                (code.at(open), code.at(close)),
+                ("(", ")") | ("[", "]") | ("{", "}")
+            )
+            || !code.is_word(source)
+            || code.at(source + 1) != ","
+            || self.literal_mut && !mutable
+            || mutable && !self.literal_mut && !self.pattern
+            || !code.is_word(name)
+            || matches!(code.at(name), "_" | "self" | "Self")
+            || code.at(name + 1) != "="
+            || code.at(name + 2) != ">"
+            || payload >= close
+            || self.statements && (code.at(payload) != "{" || code.behind(payload) != close)
+        {
+            return None;
+        }
+        Some(Binding {
+            scope: call.scope,
+            name: Name::new(code.at(name)),
+            type_name: Name::new(&format!(
+                "{}{},{}()",
+                facts::CHAIN_QUALIFIER_PREFIX,
+                code.at(source),
+                self.method
+            )),
+            line: code.line(name),
+            visibility: Some(code.start(payload) as u32..code.start(close) as u32),
+            value_byte: code.start(name) as u32,
+            declared: false,
+        })
+    }
+}
+
+fn macro_bindings(code: &Paired<'_>, spans: &Spans, facts: &mut Facts) {
+    let mut rules = FastMap::default();
+    for (symbol, &(start, end)) in facts.symbols.iter().zip(spans) {
+        if symbol.kind() == SymKind::Macro {
+            rules
+                .entry(symbol.name)
+                .and_modify(|rule| *rule = None)
+                .or_insert_with(|| {
+                    symbol
+                        .parent
+                        .is_none()
+                        .then(|| MacroBinding::read(code, start, end))
+                        .flatten()
+                });
+        }
+    }
+    if rules.values().any(Option::is_some) {
+        for call in &facts.refs {
+            if call.kind == RefKind::Call
+                && call.qualifier.is_none()
+                && call.arity == facts::NO_ARITY
+                && let Some(Some(rule)) = rules.get(&call.name)
+                && let Some(binding) = rule.at(code, call)
+            {
+                facts.bindings.push(binding);
+            }
+        }
+    }
 }
 
 /// Keeps the header of each function whose signature had to do without the types of its parameters.
@@ -164,9 +425,13 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
 
 /// The fields of the variants of enums, `symbol\tname\ttype`, and the ones of structs whose type
 /// has brackets of its own: a tuple or a function.
-fn written_fields(code: &Paired<'_>, spans: &Spans, facts: &Facts) -> String {
+fn written_fields(code: &Paired<'_>, spans: &Spans, facts: &mut Facts) -> String {
     let mut lines = String::new();
     let scopes = Scopes::new(spans);
+    let projects = facts.imports.iter().any(|import| {
+        matches!(import.spec.as_str(), "pin_project_lite" | "pin_project")
+            && import.names.iter().any(|name| name == "pin_project")
+    });
     for at in 0..code.count() {
         let kind = code.at(at);
         if !code.is_word(at) || !matches!(kind, "struct" | "enum") || !code.is_word(at + 1) {
@@ -183,6 +448,14 @@ fn written_fields(code: &Paired<'_>, spans: &Spans, facts: &Facts) -> String {
         };
         if kind == "struct" {
             for (place, field) in code.arguments(body).into_iter().enumerate() {
+                if projects
+                    && code.at(field.start) == "#"
+                    && code.at(field.start + 1) == "["
+                    && code.at(field.start + 2) == "pin"
+                    && code.at(field.start + 3) == "]"
+                {
+                    facts.symbols[owner as usize].flags |= facts::FLAG_RUST_PIN_PROJECT;
+                }
                 let place = place.to_string();
                 let found = if code.at(body) == "(" {
                     Some((place.as_str(), behind_visibility(code, field)))
@@ -389,6 +662,13 @@ impl<'t> Reader<'t> {
         range.end
     }
 
+    /// In `match read! { input }.field { ... }` the first braces belong to
+    /// the expression. A leading unary `!` has no macro name before it.
+    fn body_brace(&self, from: usize, at: usize) -> bool {
+        self.code.at(at) == "{"
+            && !(at >= from + 2 && self.code.before(at, 1) == "!" && self.code.is_word(at - 2))
+    }
+
     /// The end of the innermost block around the place that is read.
     fn block_end(&self) -> usize {
         let block = self
@@ -449,13 +729,13 @@ impl<'t> Reader<'t> {
         let condition = matches!(self.code.before(at, 1), "if" | "while" | "&");
         if condition {
             let end = self.until(sign + 1..count, |at| {
-                self.code.at(at) == "{"
+                self.body_brace(sign + 1, at)
                     || matches!(self.code.at(at), "&" | "|")
                         && self.code.at(at + 1) == self.code.at(at)
                         && self.joined(at)
                         && at > sign + 1
             });
-            let body = self.until(end..count, |at| self.code.at(at) == "{");
+            let body = self.until(end..count, |at| self.body_brace(sign + 1, at));
             self.keep(
                 RustValueKind::Value,
                 at + 1..sign,
@@ -616,7 +896,7 @@ impl<'t> Reader<'t> {
         if self.code.at(word) != "in" {
             return;
         }
-        let body = self.until(word + 1..count, |at| self.code.at(at) == "{");
+        let body = self.until(word + 1..count, |at| self.body_brace(word + 1, at));
         self.keep(
             RustValueKind::Loop,
             at + 1..word,
@@ -627,7 +907,9 @@ impl<'t> Reader<'t> {
 
     fn matched(&mut self, at: usize) {
         let count = self.code.count();
-        let body = self.until(at + 1..count, |at| matches!(self.code.at(at), "{" | ";"));
+        let body = self.until(at + 1..count, |i| {
+            self.body_brace(at + 1, i) || self.code.at(i) == ";"
+        });
         if self.code.at(body) != "{" || !self.code.opens(body) {
             return;
         }
@@ -1050,6 +1332,22 @@ mod tests {
                 "stack.change::<u8>(1,",
             ),
             ("{ best = Some(row); }", "best", "Some(row)"),
+            (
+                "match fetch! { x }.kind { Kind::A(v) => v.go() }",
+                "Kind::A(v)",
+                "fetch!{x}.kind",
+            ),
+            ("match !flag { v => v }", "v", "!flag"),
+            (
+                "if let Some(row) = fetch! { x } { row.go(); }",
+                "Some(row)",
+                "fetch!{x}",
+            ),
+            (
+                "for row in rows! { a, b } { row.go(); }",
+                "row",
+                "rows!{a,b}",
+            ),
             ("{ rows.push(Row::new()); }", "rows", "Row::new()"),
             (
                 "fn a(run: impl Fn(&Row) -> Page) { }",
@@ -1092,6 +1390,7 @@ mod tests {
             "let a: Vec<",
             "match a { ",
             "match a { b => ",
+            "match fetch! { ",
             "a(|b| ",
             "|a, ",
             "for a in ",
@@ -1115,7 +1414,7 @@ mod tests {
             for part in [&text[..end], &text[end..]] {
                 read(part);
                 let code = Paired::new(part, Lexer::new_rs(part.as_bytes()));
-                written_fields(&code, &Vec::new(), &Facts::default());
+                written_fields(&code, &Vec::new(), &mut Facts::default());
             }
         }
     }

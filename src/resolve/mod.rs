@@ -164,7 +164,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 358;
+pub const RESOLVE_VERSION: u32 = 359;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -8090,10 +8090,11 @@ impl<'a> Index<'a> {
             {
                 return false;
             }
-            // Rust writes no such bounds.
-            let bounded = (self.file_type(candidate.file) != Some(FileType::Rust))
-                .then(|| self.source_identity_of_symbol(symbol))
-                .flatten();
+            let bounded = (self.file_type(candidate.file) != Some(FileType::Rust)
+                || candidate.parent != NONE
+                    && matches!(candidate.kind, SymKind::Const | SymKind::Var))
+            .then(|| self.source_identity_of_symbol(symbol))
+            .flatten();
             if let Some(bounds) = bounded.and_then(|identity| {
                 identity
                     .strip_prefix("html-local:")
@@ -8416,11 +8417,36 @@ impl<'a> Index<'a> {
                         return Outcome::Ambiguous;
                     }
                 }
-                // Rust: same-named items at the same depth are `cfg` variants; each is a target.
+                // Nested blocks share the scope of the function. Keep the innermost
+                // visible item and every cfg alternative in that same block.
                 if self.file_type(file) == Some(FileType::Rust) {
+                    let block = |id| {
+                        self.source_identity_of_symbol(id)?
+                            .strip_prefix(facts::BLOCK_LOCAL)?
+                            .split_once(':')?
+                            .0
+                            .parse::<u32>()
+                            .ok()
+                    };
+                    let inner = if best_depth > 0 && reference.kind == RefKind::Value {
+                        found
+                            .iter()
+                            .filter(|&&(depth, id)| {
+                                depth == best_depth
+                                    && self.symbols[id as usize].flags
+                                        & facts::FLAG_RUST_CONDITIONAL_LOCAL
+                                        == 0
+                            })
+                            .filter_map(|&(_, id)| block(id))
+                            .max()
+                    } else {
+                        None
+                    };
                     let variants: Vec<(u32, Confidence)> = found
                         .iter()
-                        .filter(|(depth, _)| *depth == best_depth)
+                        .filter(|&&(depth, id)| {
+                            depth == best_depth && (inner.is_none() || block(id) >= inner)
+                        })
                         .map(|&(_, id)| (id, Confidence::Exact))
                         .collect();
                     return Outcome::Targets(
@@ -10157,7 +10183,9 @@ impl<'a> Index<'a> {
             && let Some(types) = self.extended_type(file, scope)
         {
             Some((types, Confidence::Exact))
-        } else if matches!(head, "self" | "this" | "Self" | "$this") {
+        } else if matches!(head, "self" | "Self" | "$this")
+            || head == "this" && self.file_type(file) != Some(FileType::Rust)
+        {
             match self.owner_type(file, scope) {
                 Some(types) if objc => Some((self.objc_class_parts(&types), Confidence::Exact)),
                 Some(types) if self.file_type(file) == Some(FileType::TypeScript) => Some((
@@ -10266,6 +10294,12 @@ impl<'a> Index<'a> {
             };
             match bound {
                 Some(found) => Some(found),
+                None if chain.len() > 1
+                    && self.file_type(file) == Some(FileType::Rust)
+                    && let Some(types) = self.rust_projected_fields(file, binding) =>
+                {
+                    Some((types, Confidence::Inferred))
+                }
                 None if self.file_type(file) == Some(FileType::Php)
                     && php::is_followed_item(&binding.type_name) =>
                 {
@@ -13354,11 +13388,13 @@ fn scope_chain(facts: &Facts, scope: Option<u32>) -> impl Iterator<Item = u32> {
 
 /// Splits `pkg.Name` or `a::b::Name` at the last separator.
 fn split_qualified(name: &str) -> Option<(&str, &str)> {
-    match name.rsplit_once("::") {
-        // `Rack::MockRequest.new().get` ends at the dot.
-        Some((qualifier, last)) if !last.contains('.') => Some((qualifier, last)),
-        _ => name.rsplit_once('.'),
+    // `Rack::MockRequest.new().get` ends at the dot.
+    if let Some((qualifier, last)) = rust::split_path(name)
+        && !last.contains('.')
+    {
+        return Some((qualifier, last));
     }
+    name.rsplit_once('.')
 }
 
 fn is_identifier(text: &str) -> bool {

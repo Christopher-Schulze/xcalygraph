@@ -3555,6 +3555,66 @@ fn pick(kind: u8) -> fn(&str) -> u8 {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    #[test]
+    fn rust_macro_binding_holds_only_for_the_inserted_code() -> std::io::Result<()> {
+        let source = include_str!(
+            "../../../tests/fixtures/resolve/rust-macros-and-bounds/src/bound_macro.rs"
+        );
+        assert_eq!(check_rs("bound_macro.rs", source.as_bytes()), Ok(true));
+        let parsed = engine_parsed_rs("bound_macro.rs", source.as_bytes());
+        for (line, name, value, start, end) in [
+            (34, "this", "self,take()", "{\n            this.item", ");"),
+            (41, "row", "input,take()", "row.item.visit", ")\n    }"),
+        ] {
+            let binding = parsed
+                .facts
+                .bindings
+                .iter()
+                .find(|binding| binding.name == name && binding.line == line)
+                .ok_or_else(|| std::io::Error::other(format!("missing binding for {name}")))?;
+            assert_eq!(
+                binding
+                    .type_name
+                    .strip_prefix(crate::domain::facts::CHAIN_QUALIFIER_PREFIX),
+                Some(value)
+            );
+            let bounds = binding
+                .visibility
+                .as_ref()
+                .ok_or_else(|| std::io::Error::other("missing visibility"))?;
+            assert!(source[bounds.start as usize..].starts_with(start));
+            assert!(source[bounds.end as usize..].starts_with(end));
+            assert!(!binding.declared);
+        }
+
+        let call = "mapped!(input, mut row => row.item.visit())";
+        let base = "macro_rules! mapped { ($x:ident, $y:pat_param => $e:expr) => {{ let $y = $x.take(); $e }}; }";
+        for (rule, invocation) in [
+            (base.to_owned(), call.trim_end_matches(')')),
+            (base.replace("$e }}", "0 }}"), call),
+            (base.replace("$e }}", "stringify!($e) }}"), call),
+            (base.replace("$e }}", "$e; let $y = other(); $e }}"), call),
+            (base.replace("$e }}", "let $y = other(); $e }}"), call),
+            (format!("{base}\n{base}"), call),
+            (
+                base.to_owned(),
+                "mapped!(input, (row, _) => row.item.visit())",
+            ),
+        ] {
+            let input = format!("{rule}\nfn go() {{ {invocation} }}");
+            let parsed = engine_parsed_rs("cut.rs", input.as_bytes());
+            assert!(
+                !parsed
+                    .facts
+                    .bindings
+                    .iter()
+                    .any(|binding| binding.name == "row"),
+                "{input}"
+            );
+        }
+        Ok(())
+    }
+
     /// Explicit expectations: both extraction paths read macro tokens through one function, so
     /// their comparison proves nothing about it.
     #[test]

@@ -122,6 +122,10 @@ pub const BASH_WRAPPED_POSITIONS: usize = 3;
 pub const fn bash_wrapper_flag(position: usize) -> u8 {
     32 << position
 }
+/// A Rust struct projected by a pin macro.
+pub const FLAG_RUST_PIN_PROJECT: u8 = 16;
+/// A Rust local item whose presence depends on the build.
+pub const FLAG_RUST_CONDITIONAL_LOCAL: u8 = 32;
 /// A Rust item directly gated to the Unix target family (`unix`, a Unix `target_os`).
 pub const FLAG_RUST_CFG_UNIX: u8 = 64;
 /// A decorated Python function; this bit is shared with Rust's language-specific Unix flag.
@@ -852,7 +856,7 @@ pub const COBOL_NAME: &str = "silphscope:cobol:";
 /// (`src/extract/xaml.rs`).
 pub const XAML_NAME: &str = "silphscope:xaml:";
 
-/// Symbol identity of a function that only the block around it sees, followed by `start:end`.
+/// Symbol identity of an item that only the block around it sees, followed by `start:end`.
 pub const BLOCK_LOCAL: &str = "block:";
 
 /// How a line of [`SourceIdentityKind::WrittenLocals`] of a Rust file takes its value apart.

@@ -6,6 +6,7 @@
 //! project, `Option<#9>`, `[#9]` for every list, `(#7,#9)`, `Fn(#7)->#9`. `_` stands for a type
 //! that nobody states. References and owning pointers are left out.
 
+use super::rust::{path_name, split_path};
 use super::rust_text::{self, Text, bound_of, generics, parameters};
 use super::rust_values::{RustValue, closure_parameter, container, keeps_type, method_result};
 use super::{HashMap, Ids, Imports, Index, NONE, Outcome, receiver_call};
@@ -382,7 +383,7 @@ impl<'x, 'a> RustFlow<'x, 'a> {
         let qualifier = reference.qualifier.as_deref()?;
         if rust_text::is_path(qualifier) {
             // `Row::from(1)` and `mem::take(row)` name a type and a module, no value.
-            let last = qualifier.rsplit("::").next()?;
+            let last = path_name(qualifier);
             let is_constant = !last.contains(|ch: char| ch.is_ascii_lowercase());
             let is_local = last.len() == qualifier.len()
                 && !last.starts_with(|ch: char| ch.is_ascii_uppercase())
@@ -445,6 +446,84 @@ impl<'x, 'a> RustFlow<'x, 'a> {
         nearest.map(|method| super::pick(&[method], Confidence::Inferred))
     }
 
+    /// `self.find(*token)` can call a sibling implementation of the same trait
+    /// on the same type. Compare the argument before erasing references and
+    /// array lengths, which otherwise make that call look recursive.
+    fn delegated(&self, reference: &Ref) -> Option<Outcome> {
+        let around = self.index.base[self.file as usize] + reference.scope?;
+        let caller = &self.index.symbols[around as usize];
+        if caller.name != reference.name || reference.arity != 1 {
+            return None;
+        }
+        let block = self.index.rust_trait_block(around)?;
+        let owner = block.owner.as_str();
+        if !owner.starts_with('[') && !PRIMITIVES.contains(&owner) {
+            return None;
+        }
+        let argument = self.lines[*self.given.get(&reference.byte)? as usize].value;
+        let params = parameters(self.index.header(around));
+        let &[(name, written)] = params.as_slice() else {
+            return None;
+        };
+        let inner = rust_text::pointee(written);
+        if self.line_of(name, reference.byte).is_some() {
+            return None;
+        }
+        let converted;
+        let (borrowed, wanted) = if argument.strip_prefix('*') == Some(name)
+            && written.starts_with('&')
+            && !written[1..].contains('&')
+            && (PRIMITIVES.contains(&inner) || inner == "Self" && PRIMITIVES.contains(&owner))
+        {
+            (false, inner)
+        } else if argument
+            .strip_prefix('&')
+            .and_then(|arg| arg.strip_suffix("[..]"))
+            == Some(name)
+            && let Some((element, _)) = inner.strip_prefix('[')?.split_once(';')
+        {
+            converted = format!("[{}]", element.trim());
+            (true, converted.as_str())
+        } else if inner == "str" && argument.strip_suffix(".as_bytes()") == Some(name) {
+            (true, "[u8]")
+        } else {
+            return None;
+        };
+        let mut candidates =
+            self.index
+                .by_name
+                .get(reference.name.as_str())?
+                .iter()
+                .copied()
+                .filter(|&method| {
+                    let item = &self.index.symbols[method as usize];
+                    if item.file != self.file
+                        || item.parent != caller.parent
+                        || item.kind != SymKind::Method
+                        || !self.index.rust_trait_block(method).is_some_and(|other| {
+                            other.name == block.name && other.owner == block.owner
+                        })
+                    {
+                        return false;
+                    }
+                    let params = parameters(self.index.header(method));
+                    let &[(_, taken)] = params.as_slice() else {
+                        return false;
+                    };
+                    if borrowed {
+                        taken.starts_with('&')
+                            && !taken[1..].contains('&')
+                            && !taken.contains("mut ")
+                            && rust_text::pointee(taken) == wanted
+                    } else {
+                        taken == wanted
+                    }
+                });
+        let only = candidates.next()?;
+        (only != around && candidates.next().is_none())
+            .then(|| super::pick(&[only], Confidence::Inferred))
+    }
+
     /// The `impl` that a call through a path runs, when its first argument or the type in front
     /// tells more than the names: `Shape::area(&row)`, `<Row as Shape>::area(row)`,
     /// `u16::from(port)`, `R::rows(self)` with `R: Shape`.
@@ -472,6 +551,11 @@ impl<'x, 'a> RustFlow<'x, 'a> {
             byte: reference.byte,
             names: None,
         };
+        if qualifier == "self"
+            && let Some(target) = self.delegated(reference)
+        {
+            return Some(target);
+        }
         let last = |path: &'_ str| -> String { crate::extract::engine::type_name(path) };
         if let Some((written, bound)) = cast {
             let value = self.plain(written, self.here(site), 0);
@@ -487,7 +571,8 @@ impl<'x, 'a> RustFlow<'x, 'a> {
                 self.index.rust_dispatched(&traits?.0, name, false)
             });
         }
-        let head = qualifier.rsplit("::").next()?;
+        let parts = split_path(qualifier);
+        let head = parts.map_or(qualifier, |(_, name)| name);
         if !head.starts_with(|ch: char| ch.is_alphabetic()) {
             return None;
         }
@@ -502,7 +587,7 @@ impl<'x, 'a> RustFlow<'x, 'a> {
             return self.index.rust_dispatched(&traits, name, test);
         }
         // `I::Bound::least()` with `I: Interval`: the trait that bounds the associated type.
-        if let Some((value, _)) = qualifier.rsplit_once("::")
+        if let Some((value, _)) = parts
             && (value == "Self"
                 || self
                     .index
@@ -669,7 +754,7 @@ impl<'x, 'a> RustFlow<'x, 'a> {
                 .or_else(|| self.added(&value, &reference.name, reference))
                 .or_else(|| {
                     // `io::Error::message` of `impl Message for io::Error`
-                    let owner = qualifier.rsplit("::").next()?;
+                    let owner = path_name(qualifier);
                     let found: Ids = self.methods_of(owner, &reference.name).collect();
                     (found.len() == 1).then(|| super::pick(&found, Confidence::Inferred))
                 }),
@@ -761,12 +846,13 @@ impl<'x, 'a> RustFlow<'x, 'a> {
         });
         known.filter(move |&method| {
             self.index.symbols[method as usize].kind.is_callable()
-                && self.index.rust_owner(method).is_some_and(|known| {
-                    match known.rsplit_once("::") {
+                && self
+                    .index
+                    .rust_owner(method)
+                    .is_some_and(|known| match split_path(known) {
                         Some((_, last)) => last == owner,
                         None => known == owner && !taken,
-                    }
-                })
+                    })
         })
     }
 
@@ -930,7 +1016,7 @@ impl<'x, 'a> RustFlow<'x, 'a> {
         let bounds = self.bounds_of_name(name, reference)?;
         let last = |path: &'_ str| -> String {
             let path = path.split('<').next().unwrap_or(path).trim();
-            path.rsplit("::").next().unwrap_or(path).to_owned()
+            path_name(path).to_owned()
         };
         let bounds: Vec<String> = bounds.iter().map(|bound| last(bound)).collect();
         let found: Ids = candidates
@@ -2158,7 +2244,7 @@ impl<'x, 'a> RustFlow<'x, 'a> {
         if text.starts("!") && !text.starts("!=") {
             text.eats("!");
             let inner = text.group();
-            return match path.rsplit("::").next()? {
+            return match path_name(&path) {
                 "vec" => Some(self.listed(inner, site)),
                 "format" => Some("String".to_owned()),
                 "dbg" => self.value(inner, site),
@@ -2177,10 +2263,7 @@ impl<'x, 'a> RustFlow<'x, 'a> {
             let arguments = self.arguments(text, site);
             return self.path_call(&path, named, arguments, site);
         }
-        let typed = path
-            .rsplit("::")
-            .next()
-            .is_some_and(|last| last.starts_with(|ch: char| ch.is_ascii_uppercase()));
+        let typed = path_name(&path).starts_with(|ch: char| ch.is_ascii_uppercase());
         if literals && typed && text.starts("{") {
             let inner = text.group();
             return self.literal(&path, named, inner, site);
@@ -2421,7 +2504,7 @@ impl<'x, 'a> RustFlow<'x, 'a> {
 
     /// The variant that a path names, and its enum.
     fn variant(&self, path: &str, site: Site<'_>) -> Option<(u32, u32)> {
-        let found = match path.rsplit_once("::") {
+        let found = match split_path(path) {
             Some(("Self", name)) => {
                 let owners = self.index.owner_type(self.file, site.scope)?;
                 let members = owners
@@ -2473,7 +2556,8 @@ impl<'x, 'a> RustFlow<'x, 'a> {
             return Some(self.open_class(owner));
         }
         let scope = site.scope;
-        let constant = match path.contains("::") {
+        let parts = split_path(path);
+        let constant = match parts.is_some() {
             true => self
                 .index
                 .rust_path_value(self.file, self.imports, scope, path),
@@ -2486,7 +2570,7 @@ impl<'x, 'a> RustFlow<'x, 'a> {
             return Some("Option<_>".to_owned());
         }
         // `F::MASK` with `F: Float` and `const MASK: Self::Bits;`
-        if let Some((parameter, name)) = path.rsplit_once("::")
+        if let Some((parameter, name)) = parts
             && let Some(traits) = self.index.rust_owner_bound(self.file, scope, parameter)
         {
             return traits.iter().find_map(|&class| {
@@ -2581,7 +2665,7 @@ impl<'x, 'a> RustFlow<'x, 'a> {
 
     /// The type in front of the last `::` of a path.
     fn type_of_path(&self, path: &str, site: Site<'_>) -> Option<String> {
-        let (qualifier, _) = path.rsplit_once("::")?;
+        let (qualifier, _) = split_path(path)?;
         if qualifier == "Self" {
             return self.this(site);
         }
@@ -3201,7 +3285,8 @@ impl<'x, 'a> RustFlow<'x, 'a> {
                 })
                 .collect()
         };
-        let last = head.rsplit("::").next().unwrap_or(head).trim();
+        let parts = split_path(head);
+        let last = parts.map_or(head, |(_, name)| name).trim();
         if head == "Self" {
             if let Some(this) = place.this {
                 return this.to_owned();
@@ -3221,7 +3306,7 @@ impl<'x, 'a> RustFlow<'x, 'a> {
             if let Some(types) = self.index.rust_owner_bound(place.file, place.scope, head) {
                 return self.bounded(head, &types, place, depth);
             }
-        } else if let Some((value, name)) = head.rsplit_once("::")
+        } else if let Some((value, name)) = parts
             && (value == "Self"
                 || place.variables.iter().any(|(known, _)| known == value)
                 || self
@@ -3300,8 +3385,7 @@ impl<'x, 'a> RustFlow<'x, 'a> {
                     // `type Row<T> = page::Row<T>;` names another `Row` than itself.
                     let path = target.split('<').next().unwrap_or(target);
                     if record.parent == NONE
-                        && path.contains("::")
-                        && path.rsplit("::").next() == Some(record.name.as_str())
+                        && split_path(path).is_some_and(|(_, name)| name == record.name.as_str())
                     {
                         place.scope = None;
                     }

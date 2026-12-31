@@ -123,9 +123,15 @@ pub(super) fn is_pinned(reference: &Ref) -> bool {
     qualifier.is_some_and(|text| text.starts_with("Pin::new(") && text.ends_with(')'))
 }
 
-/// Whether the owner of a method is the type of a block: `ext::Row` or `Row`.
-fn same_owner(owner: &str, block: &str) -> bool {
-    owner.rsplit("::").next() == block.rsplit("::").next()
+/// Split at the last `::`. Most names are short and unqualified, so avoid
+/// preparing a substring search for every receiver and type.
+pub(super) fn split_path(path: &str) -> Option<(&str, &str)> {
+    let at = path.as_bytes().windows(2).rposition(|pair| pair == b"::")?;
+    Some((&path[..at], &path[at + 2..]))
+}
+
+pub(super) fn path_name(path: &str) -> &str {
+    split_path(path).map_or(path, |(_, name)| name)
 }
 
 /// The `impl` blocks of a file that implement a trait.
@@ -137,7 +143,7 @@ pub(super) fn impl_traits(references: &[Ref]) -> Vec<ImplTrait> {
             // `impl fmt::Display for Row`
             let path = known.name.as_str();
             let path = path.split('<').next().unwrap_or(path);
-            let name = path.rsplit("::").next().unwrap_or(path);
+            let name = path_name(path);
             // The type of `impl Shape for [u8]` has no name.
             let owner = known.qualifier.unwrap_or_else(|| "".into());
             ImplTrait {
@@ -778,7 +784,11 @@ impl<'a> Index<'a> {
         let block = traits[..behind].last()?;
         let known = &block.owner;
         // `impl Flat { .. }` behind `impl Shape for Row {}`.
-        if !owner.is_empty() && !known.is_empty() && !same_owner(owner, known) {
+        if !owner.is_empty()
+            && !known.is_empty()
+            && owner != known.as_str()
+            && path_name(owner) != path_name(known)
+        {
             return None;
         }
         // Another `impl` starts between the trait and the method: `impl Row {`.
@@ -844,10 +854,37 @@ impl<'a> Index<'a> {
             reference.name.as_str(),
             "get_mut" | "get_ref" | "get_unchecked_mut" | "as_mut" | "as_ref" | "set"
         ) && reference.qualifier.as_deref() == Some("self")
-            && reference.scope.is_some_and(|scope| {
-                let header = self.header(self.base[file as usize] + scope);
-                header.contains("self: Pin<") || header.contains("self: std::pin::Pin<")
-            })
+            && self.rust_pinned_self(file, reference.scope)
+    }
+
+    fn rust_pinned_self(&self, file: u32, scope: Option<u32>) -> bool {
+        scope.is_some_and(|scope| {
+            let header = self.header(self.base[file as usize] + scope);
+            header.contains("self: Pin<") || header.contains("self: std::pin::Pin<")
+        })
+    }
+
+    /// Generated pin projections expose the fields of the pinned struct. They
+    /// do not expose its methods. A project-defined method has its own result.
+    pub(super) fn rust_projected_fields(&self, file: u32, binding: &Binding) -> Option<Ids> {
+        let chain = binding
+            .type_name
+            .strip_prefix(facts::CHAIN_QUALIFIER_PREFIX)?;
+        let method = match chain {
+            "self,project()" | "self,as_mut(),project()" => "project",
+            "self,project_ref()" | "self,as_ref(),project_ref()" => "project_ref",
+            _ => return None,
+        };
+        if !self.rust_pinned_self(file, binding.scope) {
+            return None;
+        }
+        let types = self.owner_type(file, binding.scope)?;
+        let &[owner] = types.as_slice() else {
+            return None;
+        };
+        (self.symbols[owner as usize].flags & facts::FLAG_RUST_PIN_PROJECT != 0
+            && self.members(owner, method).is_empty())
+        .then_some(types)
     }
 
     /// Whether a file has `impl TRAIT for OWNER`.
@@ -1074,7 +1111,7 @@ impl<'a> Index<'a> {
         };
         let text = text.strip_prefix(facts::FULL_TYPE_PREFIX).unwrap_or(text);
         let (pointer, _) = text.split_once('<')?;
-        let &[method] = methods(pointer.rsplit("::").next()?)?.as_slice() else {
+        let &[method] = methods(path_name(pointer))?.as_slice() else {
             return None;
         };
         let (types, _) = self.resolve_type(
@@ -2029,7 +2066,7 @@ impl<'a> Index<'a> {
             .map_or((coded, None), |(head, tail)| (head, Some(tail)));
         let (path, index) = head.rsplit_once('#')?;
         let index = index.parse().ok()?;
-        let (enum_path, variant) = match path.rsplit_once("::") {
+        let (enum_path, variant) = match split_path(path) {
             Some((head, tail)) if !head.is_empty() && !tail.is_empty() => (Some(head), tail),
             None if !path.is_empty() => (None, path),
             _ => return None,

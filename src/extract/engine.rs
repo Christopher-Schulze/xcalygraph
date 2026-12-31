@@ -6039,50 +6039,39 @@ pub fn type_name(text: &str) -> String {
             return type_name(element);
         }
     }
-    loop {
-        let before = rest;
-        for prefix in [
-            "*",
-            "&",
-            "[]",
-            "mut ",
-            "dyn ",
-            "impl ",
-            "const ",
-            "...",
-            "?",
-            "'static ",
-            // C and C++ elaborated and qualified types.
-            "struct ",
-            "union ",
-            "enum ",
-            "class ",
-            "volatile ",
-            "unsigned ",
-            "static ",
-        ] {
-            // `trim_start_matches` prepares a search of the text for each of them.
-            while let Some(tail) = rest.strip_prefix(prefix) {
-                rest = tail;
-            }
-            rest = rest.trim_start();
-        }
-        if rest.starts_with('\'') {
-            rest = rest.split_once(' ').map_or("", |(_, tail)| tail);
-        }
-        if rest.starts_with('[')
-            && let Some(close) = rest.find(']')
-        {
-            rest = &rest[close + 1..];
-        }
-        if rest == before {
-            break;
-        }
+    // Test only prefixes that can start here. Each match consumes at least one byte.
+    while let Some(tail) = match rest.as_bytes().first() {
+        Some(b'*' | b'&' | b'?') => Some(&rest[1..]),
+        Some(b'[') => rest.split_once(']').map(|(_, tail)| tail),
+        Some(b'\'') => Some(rest.split_once(' ').map_or("", |(_, tail)| tail)),
+        Some(b'.') => rest.strip_prefix("..."),
+        Some(b'm') => rest.strip_prefix("mut "),
+        Some(b'd') => rest.strip_prefix("dyn "),
+        Some(b'i') => rest.strip_prefix("impl "),
+        Some(b'c') => rest
+            .strip_prefix("const ")
+            .or_else(|| rest.strip_prefix("class ")),
+        Some(b'e') => rest.strip_prefix("enum "),
+        Some(b's') => rest
+            .strip_prefix("struct ")
+            .or_else(|| rest.strip_prefix("static ")),
+        Some(b'u') => rest
+            .strip_prefix("union ")
+            .or_else(|| rest.strip_prefix("unsigned ")),
+        Some(b'v') => rest.strip_prefix("volatile "),
+        _ => None,
+    } {
+        rest = tail.trim_start();
     }
     if let Some((head, inner)) = rest.split_once('<')
         && RUST_WRAPPERS.contains(&head)
     {
-        let inner = inner.trim_start_matches("'_, ").trim_start_matches("'a, ");
+        let mut inner = inner;
+        for prefix in ["'_, ", "'a, "] {
+            while let Some(tail) = inner.strip_prefix(prefix) {
+                inner = tail;
+            }
+        }
         return type_name(inner);
     }
     let end = rest
@@ -7906,6 +7895,14 @@ mod tests {
             ("Box<dyn Reader + Send>", "Reader"),
             ("map[string]*atsCorpus", "atsCorpus"),
             ("chan Event", "Event"),
+            ("[] [8]*const struct Row", "Row"),
+            ("static volatile unsigned int", "int"),
+            ("&'static mut Box<dyn Reader>", "Reader"),
+            ("...??class Mutable", "Mutable"),
+            ("[unfinished", ""),
+            ("unionize", "unionize"),
+            ("*enum Choice", "Choice"),
+            ("union Payload", "Payload"),
         ];
         for (input, want) in cases {
             assert_eq!(type_name(input), want, "{input}");
