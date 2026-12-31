@@ -2,6 +2,10 @@
 //! what its collections and futures give.
 
 use super::flow::known;
+use super::{Imports, Index, NONE, Outcome};
+use crate::domain::facts::Ref;
+use crate::domain::filetype::FileType;
+use crate::domain::graph::Confidence;
 use crate::domain::type_text::{list as split_list, parts};
 
 /// A parameter of a function of Dart.
@@ -232,6 +236,186 @@ pub(super) fn awaited<'t>(value: &'t str, name: &str) -> &'t str {
 
 /// `Future` and `FutureOr` of Dart. The `Future` of Java gives its value by `get` alone.
 pub(super) const AWAITED: &str = "Awaited";
+
+/// Whether a signature declares a constructor of a class: `factory Row.first(int a)`,
+/// `const Row.named(this.a)`.
+pub(super) fn constructs(signature: &str, class: &str) -> bool {
+    let mut rest = signature.trim_start();
+    let mut made = false;
+    while let Some((word, behind)) = rest.split_once(' ')
+        && matches!(word, "factory" | "const" | "external" | "new")
+    {
+        made |= word == "factory";
+        rest = behind.trim_start();
+    }
+    made || rest
+        .strip_prefix(class)
+        .is_some_and(|behind| behind.starts_with(['.', '(']))
+}
+
+/// `Bloc<S>` for `B` of `void test<B extends Bloc<S>, S>(..)`.
+pub(super) fn bound<'t>(signature: &'t str, name: &str, variable: &str) -> Option<&'t str> {
+    let open = signature
+        .match_indices(name)
+        .map(|(at, _)| at + name.len())
+        .find(|&at| signature[at..].starts_with('<'))?;
+    let close = super::chains::closing(signature.as_bytes(), open, b'<', b'>')?;
+    split_list(&signature[open + 1..close])
+        .into_iter()
+        .find_map(|part| {
+            part.trim()
+                .strip_prefix(variable)?
+                .strip_prefix(" extends ")
+        })
+}
+
+/// The types above one of the platform for which a project writes extensions.
+fn above(name: &str) -> &'static [&'static str] {
+    match name {
+        "List" | "Set" | "Queue" | "LinkedHashSet" | "HashSet" | "ListQueue" => &["Iterable"],
+        "Uint8List"
+        | "Int32List"
+        | "Uint16List"
+        | "Uint32List"
+        | "Float32List"
+        | "Float64List"
+        | "UnmodifiableListView" => &["List", "Iterable"],
+        "LinkedHashMap" | "HashMap" | "SplayTreeMap" => &["Map"],
+        "String" => &["Pattern", "Comparable"],
+        "int" | "double" => &["num", "Comparable"],
+        "num" | "DateTime" | "Duration" | "BigInt" => &["Comparable"],
+        _ => &[],
+    }
+}
+
+impl Index<'_> {
+    /// The method of an extension on a type that the project does not declare: of the type that a
+    /// receiver has (`subscriptions.pauseAll()` with `extension on Iterable<StreamSubscription>`),
+    /// or the only one the file sees where a function of another package gives the receiver
+    /// (`check(row).isRow()` with `extension on Subject<Row>`).
+    pub(super) fn dart_extension(
+        &self,
+        (file, imports): (u32, &Imports),
+        reference: &Ref,
+        receiver: Option<&str>,
+        outcome: &Outcome,
+    ) -> Option<Outcome> {
+        if self.file_type(file) != Some(FileType::Dart) {
+            return None;
+        }
+        let own = self.module_of(file);
+        let methods = self.by_name.get(reference.name.as_str())?;
+        let added = methods.iter().copied().filter_map(|method| {
+            let record = &self.symbols[method as usize];
+            if record.parent == NONE || !record.kind.is_callable() {
+                return None;
+            }
+            let extension = &self.symbols[record.parent as usize];
+            let written = super::imports::extended_type(&extension.signature)?;
+            let module = self.module_of(record.file);
+            let seen = module == own || imports.modules.contains(&module);
+            seen.then_some((method, written))
+        });
+        let added: Vec<(u32, &str)> = added.collect();
+        // `(first, second).join()` with `extension on (Row, Row)`
+        let record = |text: &str| {
+            let inner = text.trim().strip_prefix('(')?.strip_suffix(')')?;
+            let parts = split_list(inner).into_iter();
+            // `(first, second,)`
+            let count = parts.filter(|part| !part.trim().is_empty()).count();
+            (count > 1).then_some(count)
+        };
+        let places = receiver.and_then(record).or_else(|| {
+            let written = reference.qualifier.as_deref()?;
+            receiver.is_none().then(|| record(written))?
+        });
+        let mut fitting: Vec<u32> = match receiver {
+            _ if places.is_some() => {
+                let own = added
+                    .iter()
+                    .filter(|(_, written)| record(written) == places);
+                own.map(|&(method, _)| method).collect()
+            }
+            Some(value) => {
+                let (head, arguments) = parts(value);
+                if head.starts_with('#') || !head.starts_with(char::is_alphabetic) {
+                    return None;
+                }
+                let names = std::iter::once(&head).chain(above(head));
+                names
+                    .chain(&["Object"])
+                    .map(|name| {
+                        let own = added.iter().filter(|(_, written)| {
+                            let (extended, wanted) = parts(written);
+                            extended == *name && self.dart_takes(&wanted, &arguments)
+                        });
+                        own.map(|&(method, _)| method).collect::<Vec<u32>>()
+                    })
+                    .find(|own| !own.is_empty())?
+            }
+            None => {
+                let steps = super::chains::indexed_steps(reference.qualifier.as_deref()?);
+                let first = steps.as_ref().and_then(|steps| steps.first());
+                let outside = first
+                    .is_some_and(|first| first.call && !self.dart_function(first.name))
+                    && !imports.externals.is_empty()
+                    && !matches!(outcome, Outcome::Targets(..));
+                // Nothing else of the project has the name.
+                let only = || {
+                    let named = methods.iter().filter(|&&method| {
+                        let record = &self.symbols[method as usize];
+                        self.file_type(record.file) == Some(FileType::Dart)
+                            && record.kind.is_callable()
+                    });
+                    named.count() == 1 && !matches!(outcome, Outcome::Targets(..))
+                };
+                if !outside && !only() {
+                    return None;
+                }
+                added.iter().map(|&(method, _)| method).collect()
+            }
+        };
+        fitting.dedup();
+        // A type of the project has its members already.
+        let mut outer = fitting.into_iter().filter(|&method| {
+            let extension = self.symbols[method as usize].parent;
+            self.dart_extends(extension).is_empty()
+        });
+        let method = outer.next().filter(|_| outer.next().is_none())?;
+        let targets = smallvec::smallvec![(method, Confidence::Inferred)];
+        Some(Outcome::Targets(targets, Confidence::Inferred))
+    }
+
+    /// Whether the project has a function or type of a name, which can give a value of its own.
+    fn dart_function(&self, name: &str) -> bool {
+        let named = self.by_name.get(name).into_iter().flatten();
+        named.into_iter().any(|&symbol| {
+            let record = &self.symbols[symbol as usize];
+            self.file_type(record.file) == Some(FileType::Dart)
+                && (record.kind.is_callable() || record.kind.is_type())
+        })
+    }
+
+    /// Whether the arguments of a type can be those that an extension asks for: `Row` is no
+    /// `String`, a type parameter takes any.
+    fn dart_takes(&self, wanted: &[&str], given: &[&str]) -> bool {
+        wanted.len() != given.len()
+            || wanted.iter().zip(given).all(|(wanted, given)| {
+                let (wanted, _) = parts(wanted.trim());
+                let (given, _) = parts(given.trim());
+                let wanted = wanted.trim_end_matches('?');
+                let variable = wanted.len() <= 2;
+                let known = !matches!(given, "?" | "" | "dynamic" | "Object");
+                let named = |given: &str| match super::flow::class_of(given) {
+                    Some(class) => self.symbols[class as usize].name.as_str() == wanted,
+                    None => given == wanted || above(given).contains(&wanted),
+                };
+                let general = matches!(wanted, "Object" | "dynamic");
+                // A class can stand below the one that is asked for.
+                variable || general || !known || given.starts_with('#') || named(given)
+            })
+    }
+}
 
 #[cfg(test)]
 mod tests {

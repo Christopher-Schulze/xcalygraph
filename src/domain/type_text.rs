@@ -56,7 +56,7 @@ pub fn list(text: &str) -> Vec<&str> {
 }
 
 /// The place of the `>` for the `<` at `open`.
-fn closing(text: &str, open: usize) -> Option<usize> {
+pub fn closing(text: &str, open: usize) -> Option<usize> {
     let mut depth = 0_usize;
     for (at, ch) in text[open..].char_indices() {
         match ch {

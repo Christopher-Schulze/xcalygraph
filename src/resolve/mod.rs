@@ -162,7 +162,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 349;
+pub const RESOLVE_VERSION: u32 = 350;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -290,6 +290,8 @@ struct Index<'a> {
     /// `use Store` per Elixir file, found at the first question: the symbol around it and the
     /// module it names.
     elixir_uses: Vec<std::sync::OnceLock<Vec<(u32, u32)>>>,
+    /// The files that a Dart library shows with its exports, itself first.
+    dart_exports: Vec<std::sync::OnceLock<Box<[u32]>>>,
     /// Per module its declaration file, see [`Index::js_declaration_module`].
     js_declarations: std::sync::OnceLock<Box<[u32]>>,
     ruby: std::sync::OnceLock<ruby::RubyClasses<'a>>,
@@ -1057,6 +1059,9 @@ impl<'a> Index<'a> {
             python_import_sources,
             python_files: Self::python_files(input.files.len()),
             js_reached: std::iter::repeat_with(std::sync::OnceLock::new)
+                .take(input.files.len())
+                .collect(),
+            dart_exports: std::iter::repeat_with(std::sync::OnceLock::new)
                 .take(input.files.len())
                 .collect(),
             elixir_uses: std::iter::repeat_with(std::sync::OnceLock::new)
@@ -2073,6 +2078,30 @@ impl<'a> Index<'a> {
         found
     }
 
+    /// The visible modules that can have a name, in their order. A Dart file sees hundreds of
+    /// libraries through one export; who declares the name tells which of them to ask.
+    fn globs_with<'g>(
+        &self,
+        file: u32,
+        globs: &'g [u32],
+        named: Option<&Ids>,
+    ) -> std::borrow::Cow<'g, [u32]> {
+        const FEW: usize = 16;
+        if globs.len() <= FEW || self.file_type(file) != Some(FileType::Dart) {
+            return globs.into();
+        }
+        let modules = named
+            .into_iter()
+            .flatten()
+            .map(|&symbol| self.module_of(self.symbols[symbol as usize].file));
+        let mut places: Vec<usize> = modules
+            .filter_map(|module| globs.iter().position(|&glob| glob == module))
+            .collect();
+        places.sort_unstable();
+        places.dedup();
+        places.into_iter().map(|at| globs[at]).collect()
+    }
+
     /// Methods and associated items `name` of a type, including those of its supertypes.
     fn members(&self, type_symbol: u32, name: &str) -> Ids {
         if self.file_type(self.symbols[type_symbol as usize].file) == Some(FileType::Ruby) {
@@ -2977,7 +3006,8 @@ impl<'a> Index<'a> {
             }
         }
         if let Some(imports) = imports {
-            for &glob in &imports.globs {
+            let named = self.types_by_name.get(name);
+            for &glob in self.globs_with(file, &imports.globs, named).iter() {
                 if let Some(types) = self.types.get(&(glob, name)) {
                     let visible: Vec<_> = types
                         .iter()
@@ -4745,9 +4775,12 @@ impl<'a> Index<'a> {
             {
                 let before = call_chains.get(&reference.byte).copied();
                 let receiver = self.flow_receiver(file, imports, reference, before);
-                let found = receiver.and_then(|receiver| {
-                    self.flow_targets(reference, &receiver)
-                        .or_else(|| self.flow_extension(&receiver, &outcome))
+                let found = receiver.as_deref().and_then(|receiver| {
+                    self.flow_targets(reference, receiver)
+                        .or_else(|| self.flow_extension(receiver, &outcome))
+                });
+                let found = found.or_else(|| {
+                    self.dart_extension((file, imports), reference, receiver.as_deref(), &outcome)
                 });
                 if let Some(found) = found {
                     outcome = found;
@@ -4821,7 +4854,7 @@ impl<'a> Index<'a> {
                 feature = "lang-groovy"
             ))]
             if reference.kind == RefKind::Call
-                && file_type != Some(FileType::Swift)
+                && !matches!(file_type, Some(FileType::Swift | FileType::Dart))
                 && let Outcome::Targets(targets, confidence) = &outcome
                 && (targets.len() > 1
                     || file_type == Some(FileType::CSharp)
@@ -8342,10 +8375,11 @@ impl<'a> Index<'a> {
             return self.pick_branches(&same);
         }
         let python = self.file_type(file) == Some(FileType::Python);
-        let count = imports.globs.len();
+        let globs = self.globs_with(file, &imports.globs, self.by_name.get(name));
+        let count = globs.len();
         for at in 0..count {
             // The last `from .. import *` of Python that offers a name wins.
-            let glob = imports.globs[if python { count - 1 - at } else { at }];
+            let glob = globs[if python { count - 1 - at } else { at }];
             if python && !self.python_star_offers(glob, name) {
                 continue;
             }

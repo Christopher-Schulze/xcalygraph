@@ -1249,6 +1249,11 @@ impl Index<'_> {
                 return self.flow_type(place, written, &variables, 0);
             }
             if let Some(written) = self.field_types.get(&(class, name)) {
+                // `final log = Log.root;` of Dart
+                if let Some(path) = written.strip_prefix(facts::TYPEOF_PREFIX) {
+                    let around = format!("{}:{}:{path}", facts::NO_BYTE, record.line);
+                    return self.flow_held(class, &around);
+                }
                 let written = written
                     .strip_prefix(facts::FULL_TYPE_PREFIX)
                     .unwrap_or(written);
@@ -1315,6 +1320,18 @@ impl Index<'_> {
             let variables = self.flow_called(place, method, receiver, forms);
             let home = (record.file, Some(method - self.base[record.file as usize]));
             return self.flow_type(home, written, &variables, 0);
+        }
+        // `factory Row.first(..)` and `Row.first(..)` of Dart give a row.
+        if record.parent != NONE
+            && self.file_type(record.file) == Some(FileType::Dart)
+            && dart_flow::constructs(header, &self.symbols[record.parent as usize].name)
+        {
+            let own = format!("#{}", record.parent);
+            return Some(
+                receiver
+                    .filter(|value| value.starts_with(&own))
+                    .map_or(own, str::to_owned),
+            );
         }
         // `Row get first` of Dart
         let getter = header.strip_suffix(record.name.as_str());
@@ -1421,7 +1438,15 @@ impl Index<'_> {
         }
         for name in own {
             let value = found.iter().find(|(known, _)| *known == name);
-            let value = value.map_or_else(|| "?".to_owned(), |(_, value)| value.clone());
+            let value = value.map(|(_, value)| value.clone());
+            let value = value.filter(|value| value != "?").or_else(|| {
+                // `B` of `test<B extends Bloc>` is one at least.
+                let dart = self.file_type(record.file) == Some(FileType::Dart);
+                let bound = dart.then(|| dart_flow::bound(header, &record.name, name))??;
+                let home = Some(method - self.base[record.file as usize]);
+                self.flow_type((record.file, home), bound, &Vec::new(), 0)
+            });
+            let value = value.unwrap_or_else(|| "?".to_owned());
             // A type parameter of the method hides one of the class.
             variables.retain(|(known, _)| *known != name);
             variables.push((name, value));
@@ -1606,7 +1631,7 @@ impl Index<'_> {
         }
         let expressed = matches!(
             self.file_type(file),
-            Some(FileType::Java | FileType::CSharp | FileType::Kotlin)
+            Some(FileType::Java | FileType::CSharp | FileType::Dart | FileType::Kotlin)
         ) && flow_expression::is_one(path);
         if expressed
             && let Some(value) =
@@ -1688,9 +1713,15 @@ impl Index<'_> {
                 .and_then(|binding| self.flow_binding(place, binding))
                 .and_then(|value| {
                     // `row()` calls the `invoke` of a class of Kotlin.
-                    let made = self.is_kotlin(file) && class_of(&value).is_some();
-                    if made {
+                    let made = class_of(&value).is_some();
+                    if made && self.is_kotlin(file) {
                         return self.flow_call(place, &value, "invoke", "");
+                    }
+                    // `check(1)` calls the `call` of a class of Dart.
+                    if made && self.file_type(file) == Some(FileType::Dart) {
+                        return self
+                            .flow_invoked(&value)
+                            .or_else(|| self.flow_call(place, &value, "call", ""));
                     }
                     self.flow_invoked(&value)
                 });
@@ -1708,7 +1739,11 @@ impl Index<'_> {
                             let own = self.enclosing_type_chain(file, reference.scope)?;
                             own.iter().find_map(|&class| {
                                 let held = self.flow_field(&self.flow_itself(class), head.name)?;
-                                self.flow_invoked(&held)
+                                self.flow_invoked(&held).or_else(|| {
+                                    // An object of Dart is called by its `call`.
+                                    let dart = self.file_type(file) == Some(FileType::Dart);
+                                    dart.then(|| self.flow_call(place, &held, "call", ""))?
+                                })
                             })
                         })?
                 }
@@ -1840,7 +1875,14 @@ impl Index<'_> {
             return self
                 .flow_call(place, &value, step.name, forms(&call))
                 .or_else(|| self.flow_kept(place, step.name, forms(&call)))
-                .or_else(|| self.flow_call(place, &value, step.name, ""));
+                .or_else(|| self.flow_call(place, &value, step.name, ""))
+                .or_else(|| {
+                    // `row.check(1)` of a field of Dart that holds a function or an object
+                    let dart = self.file_type(file) == Some(FileType::Dart);
+                    let held = dart.then(|| self.flow_field(&value, step.name))??;
+                    self.flow_invoked(&held)
+                        .or_else(|| self.flow_call(place, &held, "call", ""))
+                });
         }
         // A getter of Dart is read like a field.
         self.flow_field(&value, step.name).or_else(|| {
@@ -2039,6 +2081,20 @@ impl Index<'_> {
         results
             .all(|result| result.as_deref() == Some(first.as_str()))
             .then_some(first)
+    }
+
+    /// `Row` for a value of `E` in `class Rows<E extends Row>`.
+    fn dart_bound(&self, (file, scope): (u32, Option<u32>), value: &str) -> Option<String> {
+        if !value.starts_with(char::is_uppercase) || value.contains(['<', '[', '(']) {
+            return None;
+        }
+        let facts = self.facts(file)?;
+        super::scope_chain(facts, scope).find_map(|local| {
+            let symbol = self.base[file as usize] + local;
+            let record = &self.symbols[symbol as usize];
+            let bound = dart_flow::bound(self.header(symbol), &record.name, value)?;
+            self.flow_type((file, Some(local)), bound, &Vec::new(), 0)
+        })
     }
 
     /// What a delegate of C# gives: `Func<int, Row>`, `delegate Row Parse(Text text)`.
@@ -2602,6 +2658,9 @@ impl Index<'_> {
         name: &str,
     ) -> Option<String> {
         let kotlin = self.is_kotlin(file);
+        if self.file_type(file) == Some(FileType::Dart) {
+            return self.dart_bound((file, scope), value);
+        }
         if self.file_type(file) == Some(FileType::CSharp) && !value.contains(['#', '<', '[']) {
             return self.flow_where((file, scope), value, name);
         }

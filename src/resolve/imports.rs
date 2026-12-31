@@ -945,7 +945,7 @@ impl<'a> Index<'a> {
     /// sees its library and the library's imports. `dart:` libraries are the platform, other
     /// packages external.
     pub(super) fn dart_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
-        let mut visited = vec![file];
+        let mut visited: HashSet<u32> = std::iter::once(file).collect();
         for import in &facts.imports {
             imports.line = import.line;
             let Some(target) = self.dart_target(file, &import.spec, imports) else {
@@ -999,9 +999,9 @@ impl<'a> Index<'a> {
 
     /// The symbols `name` of a library and of those it exports.
     fn dart_exported(&self, library: u32, name: &str) -> Ids {
-        let mut seen = Imports::default();
-        self.dart_visible(library, &mut seen, &mut Vec::new());
-        seen.globs
+        let shown = self.dart_exports(library).iter();
+        let modules: Vec<u32> = shown.map(|&file| self.module_of(file)).collect();
+        self.globs_with(library, &modules, self.by_name.get(name))
             .iter()
             .flat_map(|&module| self.module_symbol(module, name, None))
             .collect()
@@ -1174,22 +1174,40 @@ impl<'a> Index<'a> {
     }
 
     /// A library's names and, transitively, those it re-exports become visible.
-    pub(super) fn dart_visible(&self, target: u32, imports: &mut Imports, visited: &mut Vec<u32>) {
-        if visited.contains(&target) || visited.len() > 64 {
-            return;
-        }
-        visited.push(target);
-        let module = self.module_of(target);
-        imports.globs.push(module);
-        imports.modules.push(module);
-        let Some(facts) = self.facts(target) else {
-            return;
-        };
-        for import in facts.imports.iter().filter(|import| import.reexport) {
-            if let Some(next) = self.dart_target(target, &import.spec, &mut Imports::default()) {
-                self.dart_visible(next, imports, visited);
+    pub(super) fn dart_visible(
+        &self,
+        target: u32,
+        imports: &mut Imports,
+        visited: &mut HashSet<u32>,
+    ) {
+        for &library in self.dart_exports(target) {
+            if visited.insert(library) {
+                let module = self.module_of(library);
+                imports.globs.push(module);
+                imports.modules.push(module);
             }
         }
+    }
+
+    /// The files whose names a library shows: its own and those of everything it exports.
+    fn dart_exports(&self, library: u32) -> &[u32] {
+        self.dart_exports[library as usize].get_or_init(|| {
+            let mut seen: HashSet<u32> = std::iter::once(library).collect();
+            let (mut shown, mut open) = (Vec::new(), vec![library]);
+            while let Some(next) = open.pop() {
+                shown.push(next);
+                let Some(facts) = self.facts(next) else {
+                    continue;
+                };
+                // The first export stands on top.
+                let exports = facts.imports.iter().rev().filter(|import| import.reexport);
+                for export in exports {
+                    let target = self.dart_target(next, &export.spec, &mut Imports::default());
+                    open.extend(target.filter(|&target| seen.insert(target)));
+                }
+            }
+            shown.into_boxed_slice()
+        })
     }
 
     /// `import Module`: a SwiftPM target of the root becomes visible; platform modules are
@@ -1248,6 +1266,22 @@ impl<'a> Index<'a> {
             }
         }
     }
+}
+
+/// `shop.Store<T>` of `extension Rows<T> on shop.Store<T>`.
+#[cfg(any(
+    feature = "lang-java",
+    feature = "lang-csharp",
+    feature = "lang-dart",
+    feature = "lang-kotlin",
+    feature = "lang-swift"
+))]
+pub(super) fn extended_type(signature: &str) -> Option<&str> {
+    let (_, head) = signature.split_once("extension ")?;
+    let (_, on) = head
+        .rsplit_once(" on ")
+        .or_else(|| Some(("", head.strip_prefix("on ")?)))?;
+    Some(on.trim_end_matches(['{', ' ']))
 }
 
 /// `shop.Store` of `extension Rows<T> on shop.Store<T>`. An extension type has no ` on `.

@@ -196,17 +196,66 @@ fn golden_edges_match() -> Result<(), Box<dyn std::error::Error>> {
 
 /// `//= first second` behind a line names the lines that its calls go to, each of which ends with
 /// `//@first`: the golden files do not tell overloads apart.
-#[cfg(all(feature = "lang-csharp", feature = "lang-swift"))]
+#[cfg(all(feature = "lang-csharp", feature = "lang-dart", feature = "lang-swift"))]
 #[test]
 fn marked_calls_go_to_their_overloads() -> Result<(), Box<dyn std::error::Error>> {
-    for (name, least) in [("csharp-made-and-received", 130), ("swift-app-folders", 85)] {
+    for (name, least) in [
+        ("csharp-made-and-received", 130),
+        ("swift-app-folders", 85),
+        ("dart-exports-and-extensions", 100),
+    ] {
         check_marks(name, least)?;
     }
     Ok(())
 }
 
+/// A package shows hundreds of libraries through one export; each name of them is visible, however
+/// far behind it stands.
+#[cfg(feature = "lang-dart")]
+#[test]
+fn names_behind_many_exports_stay_visible() {
+    const LIBRARIES: usize = 200;
+    let mut sources = vec![("pubspec.yaml".to_owned(), b"name: shop\n".to_vec())];
+    let exports = (0..LIBRARIES).map(|at| format!("export 'src/l{at}.dart';\n"));
+    sources.push((
+        "lib/shop.dart".to_owned(),
+        exports.collect::<String>().into_bytes(),
+    ));
+    for at in 0..LIBRARIES {
+        let text = format!("void sell{at}() {{}}\nclass Row{at} {{}}\n");
+        sources.push((format!("lib/src/l{at}.dart"), text.into_bytes()));
+        // Another package has every name again.
+        sources.push((
+            format!("other/l{at}.dart"),
+            format!("void sell{at}() {{}}\n").into_bytes(),
+        ));
+    }
+    let last = LIBRARIES - 1;
+    let caller = format!(
+        "import 'package:shop/shop.dart';\nvoid run() {{ sell0(); sell{last}(); Row{last}(); }}\n"
+    );
+    sources.push(("test/run.dart".to_owned(), caller.into_bytes()));
+    sources.sort();
+    let graph = graph_from_sources(&sources);
+    let path = |symbol: u32| {
+        let symbol = &graph.symbols[symbol as usize];
+        graph.files[symbol.file as usize].path.as_str()
+    };
+    let calls = graph.edges.iter().filter(|edge| {
+        matches!(edge.kind, EdgeKind::Calls | EdgeKind::Tests)
+            && (edge.source as usize) < graph.symbols.len()
+    });
+    let mut called: Vec<&str> = calls
+        .filter(|edge| path(edge.source) == "test/run.dart")
+        .map(|edge| path(edge.target))
+        .collect();
+    called.sort_unstable();
+    let last = format!("lib/src/l{last}.dart");
+    assert_eq!(called, ["lib/src/l0.dart", last.as_str(), last.as_str()]);
+}
+
 /// Every line with `//= labels` calls what the lines with `//@label` declare and nothing else.
-#[cfg(all(feature = "lang-csharp", feature = "lang-swift"))]
+#[cfg(all(feature = "lang-csharp", feature = "lang-dart", feature = "lang-swift"))]
 fn check_marks(name: &str, least: usize) -> Result<(), Box<dyn std::error::Error>> {
     let case = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/resolve")
