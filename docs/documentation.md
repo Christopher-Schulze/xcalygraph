@@ -635,6 +635,8 @@ A Rust call through a path reaches the `impl` that its first argument or its typ
 - A module and a function can share a name (`use crate::wrap; wrap(1)`, `ast::visit(ast)`): in front of `::` stands the module, a call means the function. A struct with named fields is never called.
 - A receiver that is known to be of the language or its library (`text.len().max(1)`) never reaches a method of a type of the project by its name alone.
 
+A Lua module can be a function: `local shop = require "shop"()` is the table that this function gives back, and `local run = require "run"()` the function. `return function(shop) .. end` gets what other files hand over (`require "block"(shop)`), so `shop.open()` in it reaches that table, inferred. `require(path .. ".rows")` loads the file beside the asking one if the file made `path` from its own name (`...`).
+
 Ruby keeps the methods of a class and those of its objects apart:
 
 - A call in the body of a class, on `self.class`, on a constant or on `shop = Class.new(Base)` reaches `def self.open`; one in a method of an object or on an object reaches `def open`. Methods and aliases in `class << self` count as those of the class, and their head says `def self.`.
@@ -1109,7 +1111,7 @@ The retained timing artifacts and exact source identities are required when comp
 
 ### Relation accuracy
 
-Measured 2026-12-31 with extraction 405 and resolution 343. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
+Measured 2026-12-31 with extraction 406 and resolution 344. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
 
 Recall counts distinct reference pairs found. Exact and inferred count right/wrong claims, including compiler-confirmed targets whose caller remains unproven in the compiler index comparison. Unjudged counts explicit unknown verdicts outside precision. Files counts extracted files of all roles across the project. Oracle scope differs by language. SQL lacks a pinned run. Bash, Groovy, Kotlin and Scala lack comparable totals.
 

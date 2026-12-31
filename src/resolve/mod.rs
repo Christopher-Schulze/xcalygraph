@@ -160,7 +160,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 343;
+pub const RESOLVE_VERSION: u32 = 344;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -7249,6 +7249,19 @@ impl<'a> Index<'a> {
                         tables.returned.insert(file, table);
                         continue;
                     }
+                    if kind == "a" {
+                        if let Some(target) = self.lua_module_file(file, table)
+                            && let Some((place, value)) = value.split_once(' ')
+                        {
+                            let known = tables.arguments.entry((target, place)).or_default();
+                            known.push((file, value));
+                        }
+                        continue;
+                    }
+                    if kind == "q" {
+                        tables.inner.insert(file, table);
+                        continue;
+                    }
                     if kind == "g" {
                         tables.gives.insert((file, table), value);
                         continue;
@@ -7395,6 +7408,58 @@ impl<'a> Index<'a> {
             found.retain(|id| self.symbols[*id as usize].parent != NONE);
         }
         pick_members(self, found, Confidence::Inferred, facts::NO_ARITY)
+    }
+
+    /// The tables that `return function(shop) .. end` gets at a place, also those that the caller
+    /// got itself; none if they are many.
+    fn lua_arguments<'q>(&'q self, file: u32, place: &'q str) -> Vec<(u32, &'q str)> {
+        let arguments: &HashMap<(u32, &'q str), Vec<(u32, &'q str)>> = &self.lua_tables().arguments;
+        let mut open = vec![(file, place)];
+        let (mut at, mut found) = (0, Vec::new());
+        while let Some(&asked) = open.get(at) {
+            for &(caller, value) in arguments.get(&asked).into_iter().flatten() {
+                let passed = value
+                    .strip_prefix("@%")
+                    .and_then(|value| value.strip_suffix('/'));
+                match passed {
+                    Some(place) if !open.contains(&(caller, place)) => open.push((caller, place)),
+                    None if !found.contains(&(caller, value)) => found.push((caller, value)),
+                    _ => {}
+                }
+            }
+            if open.len() + found.len() > LUA_ALTERNATIVES {
+                return Vec::new();
+            }
+            at += 1;
+        }
+        found
+    }
+
+    /// A member of what a module gives when it is called, `require "shop"().open()`, or the function
+    /// that the module or its call gives, if `member` is empty.
+    fn lua_given(&self, target: u32, called: bool, member: &str) -> Ids {
+        let tables = self.lua_tables();
+        let given = match called {
+            true => tables.inner.get(&target),
+            false => tables.returned.get(&target),
+        };
+        let Some(&given) = given else {
+            return Ids::new();
+        };
+        if !member.is_empty() {
+            return self.lua_class_member(target, given, member, LUA_DEPTH);
+        }
+        let Some(facts) = self.facts(target) else {
+            return Ids::new();
+        };
+        self.named_symbols(target, facts, given)
+            .filter(|(_, symbol)| {
+                *symbol.name == *given
+                    && symbol.kind().is_callable()
+                    && lua_owner(&symbol.signature, &symbol.name).is_none()
+            })
+            .map(|(local, _)| self.base[target as usize] + local as u32)
+            .collect()
     }
 
     /// A call whose receiver or name is a local; see [`facts::LUA_LOCAL_PREFIX`].
@@ -7553,13 +7618,37 @@ impl<'a> Index<'a> {
                     continue;
                 }
                 pick(&[id], confidence)
+            } else if let Some((place, member)) =
+                alias.strip_prefix("@%").and_then(|s| s.split_once('/'))
+            {
+                for (caller, value) in self.lua_arguments(file, place) {
+                    let payload = format!("{value}{member}");
+                    if let Outcome::Targets(found, _) =
+                        self.lua_local_call(caller, reference, &payload)
+                    {
+                        targets.extend(found);
+                        confidence = Confidence::Inferred;
+                    }
+                }
+                continue;
             } else if let Some((spec, member)) =
                 alias.strip_prefix('@').and_then(|s| s.rsplit_once('/'))
             {
+                let (spec, called) = match spec.strip_suffix("()") {
+                    Some(spec) => (spec, true),
+                    None => (spec, false),
+                };
                 let Some(target) = self.lua_module_file(file, spec) else {
                     continue;
                 };
-                if member.is_empty() {
+                if called || member.is_empty() {
+                    let found = self.lua_given(target, called, member);
+                    if let Outcome::Targets(found, certainty) =
+                        pick_members(self, found, confidence, reference.arity)
+                    {
+                        targets.extend(found);
+                        confidence = confidence.max(certainty);
+                    }
                     continue;
                 }
                 let found: Ids = self
@@ -12514,6 +12603,10 @@ struct LuaTables<'a> {
     known: HashMap<(u32, &'a str), LuaTable<'a>>,
     /// The table that a file returns.
     returned: HashMap<u32, &'a str>,
+    /// The table or function that a call of the module gives, if the module is a function.
+    inner: HashMap<u32, &'a str>,
+    /// What a module that is a function gets, per place: the file that asks for it and the value.
+    arguments: HashMap<(u32, &'a str), Vec<(u32, &'a str)>>,
     /// The object that a function gives back, per file and name of the function.
     gives: HashMap<(u32, &'a str), &'a str>,
     /// The functions that a file states for a table.

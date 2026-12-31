@@ -10,7 +10,7 @@ use super::fast::lua::is_keyword;
 use super::fast::lua_tokens;
 use super::lang::lua::calls_method;
 use super::token_text::TokenText;
-use crate::domain::facts::{self, Facts, RefKind, SourceIdentityKind, SymKind, Symbol};
+use crate::domain::facts::{self, Facts, Import, RefKind, SourceIdentityKind, SymKind, Symbol};
 use crate::domain::hash::{FastMap, FastSet};
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
@@ -19,10 +19,13 @@ use std::rc::Rc;
 /// Steps of the evaluation in one file, so that no source makes it slow.
 const STEPS: usize = 50_000;
 const DEPTH: usize = 12;
+/// Bytes between the brackets of `require(path .. ".rows")`.
+const LONGEST_PATH: usize = 256;
 
 pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     mark_methods(source, facts);
     handed::add(source, spans, facts);
+    modules_beside(source, facts);
     let computed = memchr::memmem::find_iter(source.as_bytes(), b"function").any(|at| {
         source[..at]
             .trim_end()
@@ -47,6 +50,30 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
         if !made.is_empty() {
             values.class_functions(&made, &scopes, facts);
         }
+    }
+}
+
+/// `require(path .. ".rows")` loads the file beside this one.
+fn modules_beside(source: &str, facts: &mut Facts) {
+    let known = facts.imports.len();
+    for at in memchr::memmem::find_iter(source.as_bytes(), b"require") {
+        let rest = &source[at + "require".len()..];
+        let end = rest
+            .bytes()
+            .take(LONGEST_PATH)
+            .position(|byte| byte == b')');
+        let end = end.map_or(0, |end| end + 1);
+        let whole = !source[..at].ends_with(|ch: char| ch.is_alphanumeric() || "_.:".contains(ch));
+        if let Some(module) = super::lang::lua::beside(source, &rest[..end]).filter(|_| whole) {
+            facts.imports.push(Import {
+                spec: format!("~{module}").into(),
+                line: source[..at].matches('\n').count() as u32 + 1,
+                ..Import::default()
+            });
+        }
+    }
+    if facts.imports.len() > known {
+        super::engine::sort_imports(&mut facts.imports);
     }
 }
 

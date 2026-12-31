@@ -469,6 +469,16 @@ impl<'a> Index<'a> {
     /// The file that `require "a.b"` loads: below the root or, as programs and their tests set
     /// `package.path`, below a folder around the file that asks for it.
     pub(super) fn lua_module_file(&self, file: u32, spec: &str) -> Option<u32> {
+        // `~rows`: beside the file, `require(path .. ".rows")`.
+        if let Some(module) = spec.strip_prefix('~') {
+            let own = &self.input.files[file as usize].path;
+            let folder = &own[..own.rfind('/').map_or(0, |slash| slash + 1)];
+            let path = module.replace('.', "/");
+            return [".lua", "/init.lua"].iter().find_map(|end| {
+                let candidate = format!("{folder}{path}{end}");
+                self.path_index.get(candidate.as_str()).copied()
+            });
+        }
         let path = spec.replace('.', "/");
         let below = |folder: &str| {
             ["", "lua/", "src/", "lib/"].iter().find_map(|base| {
@@ -509,7 +519,9 @@ impl<'a> Index<'a> {
                     .next()
                     .unwrap_or(&import.spec)
                     .to_owned();
-                imports.externals.push(head);
+                if !head.starts_with('~') {
+                    imports.externals.push(head);
+                }
                 continue;
             };
             imports.file(target);

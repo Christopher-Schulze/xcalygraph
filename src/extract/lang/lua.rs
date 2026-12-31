@@ -107,6 +107,10 @@ pub(in crate::extract) enum Given<'a> {
     Entries(&'a str, &'a str),
     /// `rows or require "rows"`
     Default(&'a str),
+    /// `require "rows"(1)`: what the function gives that the module is.
+    Called(&'a str),
+    /// `require(path .. ".rows")` with the path of the file itself.
+    Beside(&'a str),
     Function,
     Other,
 }
@@ -122,6 +126,7 @@ pub(in crate::extract) fn method_of<'a>(object: Given<'a>, method: &'a str) -> G
 /// What a call of a value gives back that is no name: `Row(1)("a")`.
 pub(in crate::extract) fn call_of(object: Given<'_>) -> Given<'_> {
     match object {
+        Given::Loaded(spec) => Given::Called(spec),
         Given::Made(name) => Given::Chain(name),
         Given::MadeMember(table, field) => Given::ChainMember(table, field),
         Given::MadeLoaded(spec, field) => Given::ChainLoaded(spec, field),
@@ -147,6 +152,50 @@ pub(in crate::extract) fn calls_method(source: &[u8], name: usize) -> bool {
         .get(..name)
         .map(<[u8]>::trim_ascii_end)
         .is_some_and(|before| before.ends_with(b":") && !before.ends_with(b"::"))
+}
+
+/// `rows` of `(path .. ".rows")` behind `require`, if the file made `path` from its own name:
+/// `local path = (...):gsub("%.init$", "")`.
+pub(in crate::extract) fn beside<'a>(source: &'a str, arguments: &'a str) -> Option<&'a str> {
+    /// The name of a file is taken apart at its start.
+    const HEAD: usize = 16 * 1024;
+    let inside = arguments.trim().strip_prefix('(')?;
+    let (path, rest) = inside.split_once("..")?;
+    let rest = rest.trim_start();
+    let quote = rest.chars().next().filter(|ch| matches!(ch, '"' | '\''))?;
+    let (module, end) = rest[1..].split_once(quote)?;
+    let module = module.trim_start_matches(['.', '/']);
+    let plain = |text: &str| {
+        !text.is_empty()
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    };
+    if !plain(module) || !end.trim_start().starts_with(')') {
+        return None;
+    }
+    let mut end = source.len().min(HEAD);
+    while !source.is_char_boundary(end) {
+        end -= 1;
+    }
+    let head = &source[..end];
+    let mut path = path.trim();
+    for _ in 0..3 {
+        let word = |ch: char| ch.is_alphanumeric() || ch == '_';
+        if path.is_empty() || !path.chars().all(word) {
+            return None;
+        }
+        let value = head.lines().find_map(|line| {
+            let rest = line.trim_start().strip_prefix("local ")?.trim_start();
+            let rest = rest.strip_prefix(path)?.trim_start().strip_prefix('=')?;
+            Some(rest.trim())
+        })?;
+        if value.trim_start_matches(['(', ' ']).starts_with("...") {
+            return Some(module);
+        }
+        path = &value[..value.find(|ch| !word(ch)).unwrap_or(value.len())];
+    }
+    None
 }
 
 /// What the name at `index` gets from the values behind `=`.
@@ -232,8 +281,9 @@ pub(in crate::extract) fn bind<'a>(
     if let Some((start, _)) = returned {
         mark_returned_functions(parsed, start);
     }
+    let end = returned.map(|(start, _)| start);
     let returned = returned.and_then(|(_, name)| name);
-    let Some(mut pass) = Scopes::new(source, parsed, returned) else {
+    let Some(mut pass) = Scopes::new(source, parsed, returned, end) else {
         return;
     };
     let mut frames = Vec::new();
@@ -247,7 +297,7 @@ pub(in crate::extract) fn bind<'a>(
             } => pass.declared(start, name_end, local, target),
             Step::Function(start) => {
                 pass.advance(start);
-                pass.enter();
+                pass.enter(start);
                 pass.flow.enter();
                 frames.push(pass.locals.len());
             }
@@ -280,9 +330,7 @@ pub(in crate::extract) fn bind<'a>(
             Step::Returned(given) => pass.returns(given),
             Step::Names(names, end) => {
                 pass.advance(end);
-                for name in names {
-                    pass.parameter(name);
-                }
+                pass.parameters(&names);
             }
             Step::Counter(name, end) => {
                 pass.advance(end);
@@ -341,7 +389,8 @@ pub fn scope_bindings(
     if let Some(last) = returns {
         mark_returned_functions(parsed, last.start_byte());
     }
-    let Some(mut pass) = Scopes::new(source, parsed, returned) else {
+    let end = returns.map(|last| last.start_byte());
+    let Some(mut pass) = Scopes::new(source, parsed, returned, end) else {
         return;
     };
     let mut cursor = root.walk();
@@ -357,7 +406,7 @@ pub fn scope_bindings(
         }
         if matches!(kind, "function_definition" | "function_declaration") {
             pass.advance(node.start_byte());
-            pass.enter();
+            pass.enter(node.start_byte());
         }
         if branches(kind) {
             pass.flow.enter();
@@ -490,6 +539,8 @@ struct Local<'a> {
     value: Name,
     captures: Vec<Capture>,
     parameter: bool,
+    /// The place of a parameter of the function that the module is.
+    argument: Option<usize>,
     /// The method calls on a parameter of which nothing else is known.
     methods: Vec<usize>,
     depth: usize,
@@ -621,6 +672,9 @@ const METHODS: usize = 8;
 
 /// A function whose body is read.
 struct Open {
+    start: usize,
+    /// Its parameters are read.
+    taken: bool,
     /// The number of locals around it.
     locals: usize,
     /// How calls name it: `#3`, `open` or `M.open`; empty for a function without a name yet.
@@ -636,6 +690,10 @@ struct Scopes<'a> {
     refs: &'a mut [facts::Ref],
     symbols: &'a mut [facts::Symbol],
     returned: Option<&'a str>,
+    /// Where the `return` starts that ends the file.
+    end: Option<usize>,
+    /// The start and the name of the outermost functions with the name that they give back.
+    given_back: Vec<(usize, Name, &'a str)>,
     /// The file declares a function `unpack` itself.
     unpacks: bool,
     identities: &'a mut Option<Box<[facts::SourceIdentity]>>,
@@ -675,9 +733,10 @@ impl<'a> Scopes<'a> {
         source: &'a [u8],
         parsed: &'a mut engine::Parsed,
         returned: Option<&'a str>,
+        end: Option<usize>,
     ) -> Option<Self> {
         let facts = &mut parsed.facts;
-        if facts.refs.is_empty() && returned.is_none() {
+        if facts.refs.is_empty() && end.is_none() {
             return None;
         }
         facts.refs.sort_by_key(|reference| reference.byte);
@@ -699,6 +758,8 @@ impl<'a> Scopes<'a> {
             refs: &mut facts.refs,
             symbols: &mut facts.symbols,
             returned,
+            end,
+            given_back: Vec::new(),
             identities: &mut facts.source_identities,
             members: Vec::new(),
             position: 0,
@@ -798,7 +859,23 @@ impl<'a> Scopes<'a> {
             .iter()
             .map(|(name, object)| format!("{name}\tg\t{object}\n"));
         let returned = self.returned.map(|table| format!("{table}\tr\t\n"));
-        returned.into_iter().chain(gives).chain(lines).collect()
+        // What a call of the module gives, if the module is a function.
+        let mut inner: Vec<&str> = self
+            .given_back
+            .iter()
+            .filter(|(start, function, _)| match self.returned {
+                Some(returned) => *function == *returned,
+                None => function.is_empty() && self.end.is_some_and(|end| *start >= end),
+            })
+            .map(|&(.., name)| name)
+            .collect();
+        inner.dedup();
+        let inner = match inner.as_slice() {
+            [name] => Some(format!("{name}\tq\t\n")),
+            _ => None,
+        };
+        let heads = returned.into_iter().chain(inner);
+        heads.chain(gives).chain(lines).collect()
     }
 
     /// Notes what made a table: `Row = class(Base)`, `Row = setmetatable({}, { __index = Base })`.
@@ -920,8 +997,10 @@ impl<'a> Scopes<'a> {
             && value.is_some_and(|value| value.kind() == "function_definition")
     }
 
-    fn enter(&mut self) {
+    fn enter(&mut self, start: usize) {
         self.closures.push(Open {
+            start,
+            taken: false,
             locals: self.locals.len(),
             name: std::mem::take(&mut self.declaring),
             gives: None,
@@ -964,6 +1043,10 @@ impl<'a> Scopes<'a> {
         if self.closures.is_empty() {
             return;
         }
+        // `return function() local shop = {} .. return shop end`
+        if let (Given::Name(name), [open]) = (given, self.closures.as_slice()) {
+            self.given_back.push((open.start, open.name, name));
+        }
         let value = self.value(given);
         let object = match value.split_once('=') {
             _ if value.starts_with("(@") => value,
@@ -1005,7 +1088,14 @@ impl<'a> Scopes<'a> {
                 if let Some(&Some(index)) = self.active.get(receiver.as_str()) {
                     let local = &mut self.locals[index];
                     self.flow.settle(local);
-                    if local.parameter
+                    if let Some(place) = local.argument.filter(|_| local.value.is_empty())
+                        && !calls_method(self.source, reference.byte as usize)
+                    {
+                        reference.qualifier = Some(
+                            format!("{}@%{place}/{}", facts::LUA_LOCAL_PREFIX, reference.name)
+                                .into(),
+                        );
+                    } else if local.parameter
                         && local.value.is_empty()
                         && receiver != *"self"
                         && calls_method(self.source, reference.byte as usize)
@@ -1134,7 +1224,10 @@ impl<'a> Scopes<'a> {
                 local.captures.push(Capture::Use(position));
             }
             reference.qualifier = Some(if local.value.is_empty() {
-                Name::from(facts::LUA_LOCAL_PREFIX)
+                match local.argument {
+                    Some(place) => format!("{}@%{place}/", facts::LUA_LOCAL_PREFIX).into(),
+                    None => Name::from(facts::LUA_LOCAL_PREFIX),
+                }
             } else {
                 format!("{}{}", facts::LUA_LOCAL_PREFIX, local.value).into()
             });
@@ -1194,9 +1287,29 @@ impl<'a> Scopes<'a> {
 
     fn names(&mut self, names: tree_sitter::Node, start: usize) {
         self.advance(start);
-        for node in names.named_children(&mut names.walk()) {
-            if let Some(name) = self.identifier(node) {
-                self.parameter(name);
+        let names: smallvec::SmallVec<[&'a str; 4]> = names
+            .named_children(&mut names.walk())
+            .filter_map(|node| self.identifier(node))
+            .collect();
+        self.parameters(&names);
+    }
+
+    /// Parameters or the names of a loop.
+    fn parameters(&mut self, names: &[&'a str]) {
+        let end = self.end;
+        // `return function(shop) .. end` gets what `require "it"(shop)` hands over.
+        let module = match self.closures.as_mut_slice() {
+            [open] => {
+                !std::mem::replace(&mut open.taken, true)
+                    && open.name.is_empty()
+                    && end.is_some_and(|end| open.start >= end)
+            }
+            _ => false,
+        };
+        for (place, name) in names.iter().enumerate() {
+            self.parameter(name);
+            if let Some(local) = self.locals.last_mut().filter(|_| module) {
+                local.argument = Some(place);
             }
         }
     }
@@ -1538,6 +1651,7 @@ impl<'a> Scopes<'a> {
         match callee.map(|callee| (callee.kind(), self.plain(callee))) {
             Some(("identifier", Given::Name(name))) => match self.plain(node) {
                 Given::Loaded(spec) => Given::Loaded(spec),
+                _ if name == "require" => self.beside(node).unwrap_or(Given::Made(name)),
                 _ => self
                     .tried(node, name)
                     .map(Given::Tried)
@@ -1576,6 +1690,12 @@ impl<'a> Scopes<'a> {
             (None, Some(spec)) => Given::LoadedMember(spec, field),
             _ => Given::Other,
         }
+    }
+
+    fn beside(&self, call: tree_sitter::Node) -> Option<Given<'a>> {
+        let source = std::str::from_utf8(self.source).ok()?;
+        let arguments = call.child_by_field_name("arguments")?;
+        beside(source, source.get(arguments.byte_range())?).map(Given::Beside)
     }
 
     /// `rows` of `pcall(require, "rows")`
@@ -1668,6 +1788,8 @@ impl<'a> Scopes<'a> {
                 .map_or_else(|| Name::from(name), |index| self.read(index)),
             Given::Loaded(spec) if self.loads(spec) => format!("@{spec}/").into(),
             Given::Loaded(_) => self.made(Given::Name("require")),
+            Given::Called(spec) if self.loads(spec) => format!("@{spec}()/").into(),
+            Given::Beside(module) if self.loads(module) => format!("@~{module}/").into(),
             Given::LoadedMember(spec, field) if self.loads(spec) => {
                 format!("@{spec}/{field}").into()
             }
@@ -1739,6 +1861,8 @@ impl<'a> Scopes<'a> {
             Given::LoadedMember(..)
             | Given::ObjectOf(_)
             | Given::Default(_)
+            | Given::Called(_)
+            | Given::Beside(_)
             | Given::Tried(_)
             | Given::Indexed(_)
             | Given::Function
@@ -1791,6 +1915,7 @@ impl<'a> Scopes<'a> {
             value,
             captures: Vec::new(),
             parameter: false,
+            argument: None,
             methods: Vec::new(),
             depth: self.flow.path.len(),
             pending: Vec::new(),

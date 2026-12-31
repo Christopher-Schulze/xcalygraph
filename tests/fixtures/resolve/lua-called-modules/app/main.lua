@@ -1,0 +1,12 @@
+local core = require 'app.core'()
+local filter = require 'app.filter'()
+local loader = require 'app.loader'
+local block = require 'app.block'(core)
+core.subscribe('a')
+core.late()
+filter(core, {})
+loader(core)
+block.run(1)
+local made = require('app.core')
+local other = made()
+other.publish('b')

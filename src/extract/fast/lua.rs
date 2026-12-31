@@ -1370,7 +1370,12 @@ impl<'a> Skim<'a> {
                         ..Import::default()
                     });
                 }
-                list.first.map_or(Given::Made("require"), Given::Loaded)
+                let written = &self.text[self.end_of(start)..self.end()];
+                match list.first {
+                    Some(spec) => Given::Loaded(spec),
+                    None => lua::beside(self.text, written)
+                        .map_or(Given::Made("require"), Given::Beside),
+                }
             }
             Given::Name("pcall") if list.loads && list.count == 2 => {
                 list.text.map_or(Given::Made("pcall"), Given::Tried)

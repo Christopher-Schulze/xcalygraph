@@ -61,7 +61,7 @@ impl<'t> Words<'t> {
             // `puts [1]` gives a list to a method.
             return self.joined(at - 1).then(|| ("[]", self.items(at), at + 1));
         }
-        if !matches!(self.tokens[at].kind, Tok::Punct) {
+        if !matches!(word, "<" | "=" | "!" | ">" | "+" | "-" | "*" | "/" | "%") {
             return None;
         }
         let glued = |sign: &str| {

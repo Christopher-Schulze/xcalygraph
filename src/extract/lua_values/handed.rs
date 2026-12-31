@@ -3,7 +3,7 @@
 
 use super::super::handed::Handed;
 use super::{Facts, FastMap, FastSet, RefKind, Scopes, Spans, Tok, Token, TokenText, facts};
-use crate::domain::facts::NO_BYTE;
+use crate::domain::facts::{NO_BYTE, SourceIdentity, SourceIdentityKind};
 use crate::extract::fast::lua_tokens;
 
 /// Arguments of one call that are read.
@@ -86,6 +86,40 @@ impl<'t> Reader<'t> {
     }
 }
 
+/// Lines `module, a, place, value` for `require "block"(shop)`: the tables that a module gets which
+/// is a function.
+fn given_to_modules(reader: &Reader<'_>, values: &FastMap<u32, usize>, facts: &Facts) -> String {
+    let words = &reader.words;
+    let mut lines = String::new();
+    for at in 0..words.tokens.len() {
+        if words.at(at) != "require" || at > 0 && matches!(words.at(at - 1), "." | ":") {
+            continue;
+        }
+        let bracket = usize::from(words.at(at + 1) == "(");
+        let text = at + 1 + bracket;
+        let open = text + 1 + bracket;
+        let is_text = words
+            .tokens
+            .get(text)
+            .is_some_and(|token| matches!(token.kind, Tok::Str | Tok::RawStr));
+        if !is_text || words.at(open) != "(" || bracket == 1 && words.at(open - 1) != ")" {
+            continue;
+        }
+        let spec = words.at(text).trim_matches(['"', '\'']);
+        for (place, item) in reader.items(open).into_iter().enumerate() {
+            let held = values
+                .get(&words.tokens[item.start].start)
+                .filter(|_| item.len() == 1)
+                .and_then(|&index| facts.refs[index].qualifier)
+                .and_then(|it| it.as_str().strip_prefix(facts::LUA_LOCAL_PREFIX));
+            if let Some(held) = held.filter(|held| held.starts_with('@') && held.ends_with('/')) {
+                lines.push_str(&format!("{spec}\ta\t{place} {held}\n"));
+            }
+        }
+    }
+    lines
+}
+
 pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     let reader = Reader::new(source);
     let words = &reader.words;
@@ -156,6 +190,7 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
             values.insert(reference.byte, index);
         }
     }
+    let modules_given = given_to_modules(&reader, &values, facts);
     let functions: FastSet<&str> = facts
         .symbols
         .iter()
@@ -188,8 +223,10 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
                     }
                     _ => held
                         .filter(|held| {
-                            held.qualifier
-                                .is_none_or(|it| it != facts::LUA_LOCAL_PREFIX)
+                            held.qualifier.is_none_or(|it| {
+                                let known = it.as_str().strip_prefix(facts::LUA_LOCAL_PREFIX);
+                                known.is_none_or(|it| !it.is_empty() && !it.starts_with("@%"))
+                            })
                         })
                         .map(|held| written(name, held.qualifier.as_deref())),
                 }
@@ -214,4 +251,23 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
         handed.gives(reference.scope, &receiver, &reference.name, &arguments);
     }
     handed.finish(facts);
+    if modules_given.is_empty() {
+        return;
+    }
+    let mut known = facts
+        .source_identities
+        .take()
+        .unwrap_or_default()
+        .into_vec();
+    let kind = SourceIdentityKind::LuaTables;
+    match known.iter_mut().find(|identity| identity.kind == kind) {
+        Some(tables) => tables.identity.push_str(&modules_given),
+        None => known.push(SourceIdentity {
+            kind,
+            index: 0,
+            identity: modules_given,
+        }),
+    }
+    known.sort_by_key(|identity| (identity.kind, identity.index));
+    facts.source_identities = Some(known.into_boxed_slice());
 }

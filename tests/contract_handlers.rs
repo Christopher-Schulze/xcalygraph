@@ -263,6 +263,47 @@ fn python_parameters_follow_an_edit_of_their_calls() -> Result<(), Box<dyn Error
     Ok(())
 }
 
+/// `require "block"(shop)`: a Lua module that is a function calls what another file hands to it.
+#[test]
+fn lua_modules_follow_an_edit_of_what_they_get() -> Result<(), Box<dyn Error>> {
+    let root = support::exclusive_dir("lua-module-arguments")?;
+    for name in ["rows", "pages"] {
+        fs::write(
+            root.join(format!("{name}.lua")),
+            format!(
+                "return function()\n  local {name} = {{}}\n  function {name}.sell(a) end\n  return {name}\nend\n"
+            ),
+        )?;
+    }
+    fs::write(
+        root.join("block.lua"),
+        "return function(shop)\n  local block = {}\n  function block.run(a)\n    shop.sell(a)\n  end\n  return block\nend\n",
+    )?;
+    let main = root.join("main.lua");
+    let start = |module: &str| {
+        format!("local shop = {module}\nlocal block = require 'block'(shop)\nblock.run(1)\n")
+    };
+    let sold = || -> Result<(bool, bool), Box<dyn Error>> {
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &root)
+            .args(["show", "block.run", "-C"])
+            .arg(&root)
+            .output()?;
+        let text = String::from_utf8(output.stdout)?;
+        Ok((
+            text.contains("> sell rows.lua"),
+            text.contains("> sell pages.lua"),
+        ))
+    };
+    fs::write(&main, start("require 'rows'()"))?;
+    assert_eq!(sold()?, (true, false));
+    fs::write(&main, start("require 'pages'()"))?;
+    assert_eq!(sold()?, (false, true));
+    fs::write(&main, start("load()"))?;
+    assert_eq!(sold()?, (false, false));
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 /// `from m import *` brings what `__all__` lists; an edit of the list reaches the files that import.
 #[test]
 fn python_star_imports_follow_an_edit_of_the_list() -> Result<(), Box<dyn Error>> {
