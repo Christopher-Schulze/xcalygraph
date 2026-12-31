@@ -208,7 +208,8 @@ impl<'a> Index<'a> {
         name
     }
 
-    /// `alias A.B` binds `B`; `import A.B` and `use A.B` make the module's functions visible.
+    /// `alias A.B` binds `B`; `import A.B` makes the module's functions visible, `use A.B` those
+    /// that its macro imports or writes.
     /// Modules outside the root are external.
     pub(super) fn elixir_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
         for import in &facts.imports {
@@ -228,11 +229,16 @@ impl<'a> Index<'a> {
                 let Some(brings) = self.facts(self.symbols[module as usize].file) else {
                     continue;
                 };
+                // `using do quote do import Shop.Case end end` of a template for tests.
+                let template = brings.imports.iter().find(|import| {
+                    import.reexport && import.spec.as_str() == "ExUnit.CaseTemplate"
+                });
                 for brought in &brings.imports {
                     let written = brings.symbols.iter().any(|symbol| {
                         symbol.kind().is_callable()
                             && (symbol.line..=symbol.end_line).contains(&brought.line)
-                    });
+                    }) || template
+                        .is_some_and(|template| template.line < brought.line);
                     let known = used.iter().any(|known| known.spec == brought.spec);
                     if !written || known && brought.reexport {
                         continue;
@@ -244,6 +250,91 @@ impl<'a> Index<'a> {
                 }
             }
         }
+    }
+
+    /// The full name of a module that is written with an alias in front: `State.Row` behind
+    /// `alias Shop.State`, whether or not `Shop.State` is a module itself.
+    fn elixir_aliased(&self, file: u32, name: &str, line: u32) -> Option<String> {
+        let facts = self.facts(file)?;
+        let mut path = name.to_owned();
+        for step in 0..4 {
+            let (first, rest) = match path.split_once('.') {
+                Some((first, rest)) => (first, Some(rest)),
+                None => (path.as_str(), None),
+            };
+            let alias = facts.imports.iter().rev().find(|import| {
+                let known = import.alias.as_ref().map(|alias| alias.as_str());
+                import.line <= line
+                    && known.is_some_and(|alias| alias.rsplit('.').next() == Some(first))
+                    && import.spec.as_str() != path
+                    && !import.spec.starts_with(&format!("{first}."))
+            });
+            let Some(alias) = alias else {
+                return (step > 0).then_some(path);
+            };
+            path = match rest {
+                Some(rest) => format!("{}.{rest}", alias.spec),
+                None => alias.spec.to_string(),
+            };
+        }
+        None
+    }
+
+    /// The module behind `__MODULE__.Row`, `@rows` with `@rows Shop.Rows`, and a path whose alias
+    /// names no module.
+    pub(super) fn elixir_stated(
+        &self,
+        file: u32,
+        reference: &Ref,
+        qualifier: &str,
+    ) -> Option<String> {
+        let mut around = self.base[file as usize] + reference.scope?;
+        while !self.symbols[around as usize].kind.is_type() {
+            around = self.symbols[around as usize].parent;
+            if around == NONE {
+                return None;
+            }
+        }
+        if let Some(rest) = qualifier.strip_prefix("__MODULE__.") {
+            return Some(format!("{}.{rest}", self.elixir_full_name(around)));
+        }
+        let Some(attribute) = qualifier.strip_prefix('@') else {
+            let full = self.elixir_aliased(file, qualifier, reference.line)?;
+            return (!self.elixir_modules(&full, file).is_empty()).then_some(full);
+        };
+        let (attribute, rest) = match attribute.split_once('.') {
+            Some((attribute, rest)) => (attribute, Some(rest)),
+            None => (attribute, None),
+        };
+        let facts = self.facts(file)?;
+        let (_, symbol) = self
+            .named_symbols(file, facts, attribute)
+            .filter(|(_, symbol)| {
+                symbol.line <= reference.line
+                    && *symbol.name == *attribute
+                    && symbol.signature.starts_with('@')
+                    && symbol
+                        .parent
+                        .map(|parent| self.base[file as usize] + parent)
+                        == Some(around)
+            })
+            .max_by_key(|(_, symbol)| symbol.line)?;
+        let written = symbol.signature.as_str().strip_prefix('@')?;
+        let written = written.strip_prefix(attribute)?.trim();
+        let plain = written.starts_with(|ch: char| ch.is_ascii_uppercase())
+            && written
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.'));
+        if !plain {
+            return None;
+        }
+        let full = self
+            .elixir_aliased(file, written, symbol.line)
+            .unwrap_or_else(|| written.to_owned());
+        Some(match rest {
+            Some(rest) => format!("{full}.{rest}"),
+            None => full,
+        })
     }
 
     /// An import that a macro writes: names only, the file itself does not name the module.
@@ -337,7 +428,12 @@ impl<'a> Index<'a> {
 
     fn elixir_import(&self, file: u32, import: &facts::Import, imports: &mut Imports) {
         let spec = import.spec.as_str();
-        let modules = self.elixir_modules(spec, file);
+        let mut modules = self.elixir_modules(spec, file);
+        if modules.is_empty()
+            && let Some(full) = self.elixir_aliased(file, spec, import.line)
+        {
+            modules = self.elixir_modules(&full, file);
+        }
         if modules.is_empty() {
             imports
                 .externals
@@ -354,7 +450,8 @@ impl<'a> Index<'a> {
         if let Some(alias) = &import.alias {
             let local = alias.rsplit('.').next().unwrap_or(alias).to_owned();
             imports.names.insert(local, Target::Symbols(modules));
-        } else {
+        } else if !import.reexport {
+            // `use Store` alone makes no function of `Store` visible.
             imports.globs.extend(
                 modules
                     .iter()

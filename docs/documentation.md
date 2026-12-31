@@ -635,6 +635,8 @@ A Rust call through a path reaches the `impl` that its first argument or its typ
 - A module and a function can share a name (`use crate::wrap; wrap(1)`, `ast::visit(ast)`): in front of `::` stands the module, a call means the function. A struct with named fields is never called.
 - A receiver that is known to be of the language or its library (`text.len().max(1)`) never reaches a method of a type of the project by its name alone.
 
+Elixir reads a module path as the compiler does: `State.Row` behind `alias Shop.State` whether or not `Shop.State` is a module, `__MODULE__.Row`, `@rows.load()` with `@rows Shop.Rows` above it in the module, and `import Row` of an alias. `use Shop.Check` makes only those functions visible that its macro writes or imports, also from a `using do` block of `ExUnit.CaseTemplate`; the functions of `Shop.Check` itself stay behind its name. Keywords at the end of a head or a call are one argument.
+
 A Lua module can be a function: `local shop = require "shop"()` is the table that this function gives back, and `local run = require "run"()` the function. `return function(shop) .. end` gets what other files hand over (`require "block"(shop)`), so `shop.open()` in it reaches that table, inferred. `require(path .. ".rows")` loads the file beside the asking one if the file made `path` from its own name (`...`).
 
 Ruby keeps the methods of a class and those of its objects apart:
@@ -1111,7 +1113,7 @@ The retained timing artifacts and exact source identities are required when comp
 
 ### Relation accuracy
 
-Measured 2026-12-31 with extraction 406 and resolution 344. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
+Measured 2026-12-31 with extraction 406 and resolution 345. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
 
 Recall counts distinct reference pairs found. Exact and inferred count right/wrong claims, including compiler-confirmed targets whose caller remains unproven in the compiler index comparison. Unjudged counts explicit unknown verdicts outside precision. Files counts extracted files of all roles across the project. Oracle scope differs by language. SQL lacks a pinned run. Bash, Groovy, Kotlin and Scala lack comparable totals.
 
@@ -1130,7 +1132,7 @@ Recall counts distinct reference pairs found. Exact and inferred count right/wro
 | dart | shelf | 315/324 | 333/0 | 27/0 | 142 | 191 |
 | ejs | ejs-sample † | 8/8 | 8/0 | 0/0 | 0 | 8 |
 | ejs | express | 40/40 | 31/0 | 9/0 | 5 | 187 |
-| elixir | ecto † | 1736/1790 | 2635/0 | 0/0 | 603 | 155 |
+| elixir | ecto † | 1736/1790 | 2635/0 | 0/0 | 601 | 155 |
 | elixir | plug | 681/691 | 902/0 | 1/0 | 101 | 83 |
 | erlang | cowboy | 1262/1262 | 5150/0 | 0/0 | 614 | 256 |
 | erlang | gun † | 827/827 | 3532/0 | 1/0 | 21 | 102 |

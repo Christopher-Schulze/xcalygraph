@@ -160,7 +160,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 344;
+pub const RESOLVE_VERSION: u32 = 345;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -1884,6 +1884,10 @@ impl<'a> Index<'a> {
         reference: &Ref,
         qualifier: &str,
     ) -> Option<Outcome> {
+        let stated = (self.file_type(file) == Some(FileType::Elixir))
+            .then(|| self.elixir_stated(file, reference, qualifier))
+            .flatten();
+        let qualifier = stated.as_deref().unwrap_or(qualifier);
         match self.file_type(file) {
             // `:binary.match`: an Erlang module.
             Some(FileType::Elixir) if qualifier.starts_with(':') => Some(Outcome::External),

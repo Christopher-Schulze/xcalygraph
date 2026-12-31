@@ -1,7 +1,7 @@
 //! Elixir and Erlang: a function is its name and its number of arguments.
 
 use super::{Confidence, Ids, Imports, Index, NONE, Outcome, Target};
-use crate::domain::facts::{self, Ref};
+use crate::domain::facts::{self, Ref, RefKind};
 use crate::domain::filetype::FileType;
 
 impl Index<'_> {
@@ -21,10 +21,17 @@ impl Index<'_> {
         reference: &Ref,
         outcome: Outcome,
     ) -> Outcome {
+        let elixir = self.file_type(file) == Some(FileType::Elixir);
+        if elixir
+            && reference.qualifier.is_none()
+            && reference.kind == RefKind::Call
+            && let Some(written) = self.elixir_used(file, imports, reference, &outcome)
+        {
+            return written;
+        }
         let Outcome::Targets(targets, _) = &outcome else {
             return outcome;
         };
-        let elixir = self.file_type(file) == Some(FileType::Elixir);
         let module = |mut symbol: u32| {
             while symbol != NONE && !self.symbols[symbol as usize].kind.is_type() {
                 symbol = self.symbols[symbol as usize].parent;
@@ -85,6 +92,41 @@ impl Index<'_> {
             .max()
             .unwrap_or(Confidence::Exact);
         Outcome::Targets(kept, confidence)
+    }
+
+    /// `save(row)` that `use Store` writes into the module, unless the module has or imports one.
+    fn elixir_used(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        outcome: &Outcome,
+    ) -> Option<Outcome> {
+        let name = reference.name.as_str();
+        if imports.names.contains_key(name) {
+            return None;
+        }
+        let mut around = self.base[file as usize] + reference.scope?;
+        while around != NONE && !self.symbols[around as usize].kind.is_type() {
+            around = self.symbols[around as usize].parent;
+        }
+        if around == NONE {
+            return None;
+        }
+        if let Outcome::Targets(targets, _) = outcome
+            && targets.iter().any(|&(target, _)| {
+                let target = self.symbols.get(target as usize);
+                target.is_none_or(|target| target.file == file)
+            })
+        {
+            return None;
+        }
+        let (written, confidence) = self.elixir_written(around, name);
+        let taking = self.beam_taking(&written, reference.arity);
+        (!taking.is_empty()).then(|| {
+            let targets = taking.iter().map(|&id| (id, confidence)).collect();
+            Outcome::Targets(targets, confidence)
+        })
     }
 
     /// One function is exact. Elixir gathers its clauses from the whole module; in Erlang several
@@ -156,6 +198,8 @@ fn parameters(signature: &str, name: &str) -> Option<(usize, usize)> {
         (0_usize, 0_usize, 0, 0, false);
     let mut quote = None;
     let mut behind_word = false;
+    // `lexer: lexer, parser: parser` are one list.
+    let mut keywords = false;
     let mut chars = list.chars().peekable();
     while let Some(ch) = chars.next() {
         if let Some(open) = quote {
@@ -204,7 +248,8 @@ fn parameters(signature: &str, name: &str) -> Option<(usize, usize)> {
                 return Some((total - defaults.min(total), total));
             }
             ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 && bits == 0 => commas += 1,
+            ':' if word && depth == 0 && bits == 0 && chars.peek() == Some(&' ') => keywords = true,
+            ',' if depth == 0 && bits == 0 && !keywords => commas += 1,
             _ => filled |= !ch.is_whitespace(),
         }
     }
@@ -246,6 +291,7 @@ mod tests {
             ("default(State, Opts)", "default", Some((2, 2))),
             ("def save(row, _, opts \\\\ …) when a", "save", Some((2, 3))),
             ("reply(Status, …", "reply", None),
+            ("def parse( text, a: a, b: b )", "parse", Some((2, 2))),
         ] {
             assert_eq!(parameters(signature, name), expected, "{signature}");
         }
