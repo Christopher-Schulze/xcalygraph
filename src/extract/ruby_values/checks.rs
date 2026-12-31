@@ -8,6 +8,8 @@ use super::{
 
 /// Tokens of one condition or value that are looked through.
 const LONGEST_CHECK: usize = 64;
+/// Classes that the branches of one value can make.
+const MOST_CLASSES: usize = 4;
 
 impl Words<'_> {
     /// Names whose class a check, a default or a list of values tells.
@@ -364,7 +366,8 @@ impl Words<'_> {
                 (None, value) => value,
                 (found, None) => found,
                 (Some(found), Some(value)) if found == value => Some(value),
-                _ => return None,
+                // `if path then FileRows.new else TextRows.new end`
+                (Some(found), Some(value)) => Some(either(&found, &value)?),
             };
         }
         Some((found?, end + 1))
@@ -378,6 +381,19 @@ impl Words<'_> {
         let (path, end) = self.path(at)?;
         Some((Some(type_of(&path)), end))
     }
+}
+
+/// Two classes, one of which the value has: `FileRows&TextRows`.
+fn either(one: &str, other: &str) -> Option<String> {
+    let several = one.split('&').count() >= MOST_CLASSES;
+    let classes = one.split('&').all(is_constant) && is_constant(other);
+    if several || !classes {
+        return None;
+    }
+    Some(match one.split('&').any(|known| known == other) {
+        true => one.to_owned(),
+        false => format!("{one}&{other}"),
+    })
 }
 
 fn same(one: Option<String>, other: Option<String>) -> Option<String> {

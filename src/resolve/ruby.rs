@@ -148,6 +148,12 @@ const CORE: [&str; 44] = [
     "warn",
 ];
 
+/// `<<` of `rows << row`: numbers, texts and lists have these too, so nothing follows from the
+/// name.
+pub(super) fn is_sign(name: &str) -> bool {
+    !name.starts_with(|ch: char| ch.is_alphabetic() || ch == '_')
+}
+
 /// `def self.open`
 pub(super) fn is_class_method(signature: &str) -> bool {
     signature
@@ -249,12 +255,12 @@ fn declare_listed(facts: &mut Facts, site: &Binding, lists: &HashMap<&'static st
         }
         facts.symbols.push(Symbol {
             kind: Some(SymKind::Method),
+            signature: how.signature_of(&name).into(),
             name: name.into(),
             parent: site.scope,
             owner,
             line: site.line,
             end_line: site.line,
-            signature: how.signature.into(),
             exported: true,
             ..Symbol::default()
         });
@@ -352,9 +358,64 @@ impl<'a> Index<'a> {
         Ids::new()
     }
 
+    /// The class or module that a path names, also through `FileList = Rake::FileList`.
+    pub(super) fn ruby_constant(&self, file: u32, scope: Option<u32>, path: &str) -> Option<Ids> {
+        self.ruby_class_named(file, scope, path)
+            .or_else(|| self.ruby_second_name(file, scope, path, 0))
+    }
+
+    /// Whether only scripts declare a class, `examples/row.rb`, which the file does not load.
+    pub(super) fn ruby_of_scripts(&self, file: u32, name: &str) -> bool {
+        let named = self.by_name.get(name).into_iter().flatten();
+        let mut files = named
+            .map(|&id| &self.symbols[id as usize])
+            .filter(|symbol| {
+                symbol.kind.is_type() && self.file_type(symbol.file) == Some(FileType::Ruby)
+            })
+            .map(|symbol| symbol.file)
+            .peekable();
+        files.peek().is_some()
+            && files.all(|other| {
+                SCRIPTS.contains(&top_folder(&self.input.files[other as usize].path))
+                    && !self.ruby_loads(file, other)
+            })
+    }
+
+    fn ruby_second_name(
+        &self,
+        file: u32,
+        scope: Option<u32>,
+        path: &str,
+        depth: usize,
+    ) -> Option<Ids> {
+        let (space, name) = match path.rsplit_once("::") {
+            Some((space, name)) => (Some(space), name),
+            None => (None, path),
+        };
+        let constant = |&id: &u32| self.symbols[id as usize].kind == SymKind::Const;
+        self.by_name.get(name)?.iter().find(|id| constant(id))?;
+        let found = self.ruby_constants(file, scope, space, name)?;
+        let &[constant] = found.as_slice() else {
+            return None;
+        };
+        let symbol = &self.symbols[constant as usize];
+        let (_, written) = symbol.signature.split_once(" = ")?;
+        let is_path = written.starts_with(|ch: char| ch.is_ascii_uppercase())
+            && written
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':'));
+        if !is_path || depth >= MOST_STEPS {
+            return None;
+        }
+        let around =
+            (symbol.parent != NONE).then(|| symbol.parent - self.base[symbol.file as usize]);
+        self.ruby_class_named(symbol.file, around, written)
+            .or_else(|| self.ruby_second_name(symbol.file, around, written, depth + 1))
+    }
+
     /// `Rack::Utils` as Ruby finds it: from the innermost module around the reference outwards.
     /// Every part of a class that several files open counts.
-    pub(super) fn ruby_constant(&self, file: u32, scope: Option<u32>, path: &str) -> Option<Ids> {
+    fn ruby_class_named(&self, file: u32, scope: Option<u32>, path: &str) -> Option<Ids> {
         // `#7`, the class without a name around the method 7 of the file.
         if let Some(method) = path.strip_prefix('#').filter(|path| !path.contains('&')) {
             let method = self.base[file as usize] + method.parse::<u32>().ok()?;
@@ -395,6 +456,8 @@ impl<'a> Index<'a> {
                     self.input.files[part as usize].role != Role::Test
                 });
             }
+            // A class of `examples/` is none for the tests.
+            parts.retain(|&mut part| self.ruby_loads(file, self.symbols[part as usize].file));
             (!parts.is_empty()).then_some(parts)
         };
         while !module.is_empty() {
@@ -409,16 +472,27 @@ impl<'a> Index<'a> {
 
     /// The constant `LIMIT` of the modules around the reference, innermost first, or `Row::LIMIT`.
     fn ruby_value(&self, file: u32, reference: &Ref) -> Option<Ids> {
+        let space = reference.qualifier.as_deref();
+        self.ruby_constants(file, reference.scope, space, &reference.name)
+    }
+
+    fn ruby_constants(
+        &self,
+        file: u32,
+        scope: Option<u32>,
+        space: Option<&str>,
+        name: &str,
+    ) -> Option<Ids> {
         let constants = |class: u32| -> Ids {
-            let mut found = self.ruby_members(class, &reference.name);
+            let mut found = self.ruby_members(class, name);
             found.retain(|&mut symbol| self.symbols[symbol as usize].kind == SymKind::Const);
             found
         };
-        if let Some(path) = reference.qualifier.as_deref() {
-            let class = *self.ruby_constant(file, reference.scope, path)?.first()?;
+        if let Some(path) = space {
+            let class = *self.ruby_class_named(file, scope, path)?.first()?;
             return Some(constants(class)).filter(|found| !found.is_empty());
         }
-        let mut around = self.base[file as usize] + reference.scope?;
+        let mut around = self.base[file as usize] + scope?;
         loop {
             let symbol = &self.symbols[around as usize];
             if symbol.kind.is_type() {
@@ -501,9 +575,13 @@ impl<'a> Index<'a> {
                 None => reference.name.to_string(),
             };
             let Some(mut found) = self.ruby_constant(file, reference.scope, &full) else {
-                return self.ruby_value(file, reference).map(|constant| {
-                    pick_members(self, constant, Confidence::Exact, facts::NO_ARITY)
-                });
+                if let Some(constant) = self.ruby_value(file, reference) {
+                    let arity = facts::NO_ARITY;
+                    return Some(pick_members(self, constant, Confidence::Exact, arity));
+                }
+                return self
+                    .ruby_of_scripts(file, &reference.name)
+                    .then_some(Outcome::External);
             };
             // `Rack::Files` in a file that opens `Rack` says nothing about another part of it.
             let opened = reference.kind == RefKind::Type
@@ -519,6 +597,11 @@ impl<'a> Index<'a> {
             } else {
                 4
             };
+            // `FileList.new` of `FileList = Rake::FileList` uses that constant too.
+            let second = match self.ruby_class_named(file, reference.scope, &full) {
+                None => self.ruby_value(file, reference).unwrap_or_default(),
+                Some(_) => Ids::new(),
+            };
             // `extend Frozen` with `def new(..) super.freeze end`: the class makes its objects so.
             let made = match reference.kind {
                 RefKind::Call => self.ruby_type_members(&found, "new"),
@@ -528,6 +611,7 @@ impl<'a> Index<'a> {
                 let made = made.iter().take(MAX_DISPATCH);
                 let targets = found
                     .iter()
+                    .chain(&second)
                     .map(|&part| (part, Confidence::Exact))
                     .chain(made.map(|&method| (method, Confidence::Inferred)))
                     .collect();
@@ -545,7 +629,9 @@ impl<'a> Index<'a> {
             return None;
         }
         let Some(classes) = self.ruby_constant(file, reference.scope, path) else {
-            return self.ruby_on_constant(path, reference);
+            return self
+                .ruby_on_constant(path, reference)
+                .or_else(|| self.ruby_on_held(file, path, reference));
         };
         let mut members = self.ruby_type_members(&classes, &reference.name);
         let own = |symbol: u32| is_class_method(&self.symbols[symbol as usize].signature);
@@ -573,6 +659,59 @@ impl<'a> Index<'a> {
             Confidence::Exact,
             reference.arity,
         ))
+    }
+
+    /// `self.class.template` in a method: that of the class, also beside `def template`.
+    pub(super) fn ruby_on_own_class(&self, file: u32, reference: &Ref) -> Option<Outcome> {
+        if reference.kind != RefKind::Call {
+            return None;
+        }
+        let around = self.owner_type(file, reference.scope)?;
+        let mut found: Ids = around
+            .iter()
+            .flat_map(|&class| self.members(class, &reference.name))
+            .collect();
+        found.retain(|&mut method| is_class_method(&self.symbols[method as usize].signature));
+        (!found.is_empty()).then(|| self.ruby_own(file, found, reference.arity))
+    }
+
+    /// `EMPTY.size` of `EMPTY = Rows.instance`: a method of what the constant holds.
+    fn ruby_on_held(&self, file: u32, path: &str, reference: &Ref) -> Option<Outcome> {
+        let (space, name) = match path.rsplit_once("::") {
+            Some((space, name)) => (Some(space), name),
+            None => (None, path),
+        };
+        let found = self.ruby_constants(file, reference.scope, space, name)?;
+        let &[constant] = found.as_slice() else {
+            return None;
+        };
+        let symbol = &self.symbols[constant as usize];
+        let (_, written) = symbol.signature.split_once(" = ")?;
+        // `Rows.instance`, `Rows.new(1)`
+        let call = written.split('(').next()?;
+        let plain = call.contains('.')
+            && call.starts_with(|ch: char| ch.is_ascii_uppercase())
+            && call
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':' | b'.'));
+        if !plain || !(written.len() == call.len() || written.ends_with(')')) {
+            return None;
+        }
+        let binding = Binding {
+            scope: (symbol.parent != NONE).then(|| symbol.parent - self.base[symbol.file as usize]),
+            name: String::new().into(),
+            type_name: format!("{call}()").into(),
+            line: symbol.line,
+            visibility: None,
+            value_byte: facts::NO_BYTE,
+            declared: false,
+        };
+        let imports = self.file_imports.get(symbol.file as usize)?;
+        let (types, _) = self.binding_type(symbol.file, imports, binding.scope, &binding)?;
+        let mut members = self.ruby_type_members(&types, &reference.name);
+        members.retain(|&mut method| !is_class_method(&self.symbols[method as usize].signature));
+        (!members.is_empty())
+            .then(|| pick_members(self, members, Confidence::Inferred, reference.arity))
     }
 
     /// `row.keep` runs a method of the object where its class has one of the same name too, and
@@ -1117,7 +1256,9 @@ impl<'a> Index<'a> {
             if let Some(scope) = reference.scope {
                 let on_class =
                     |symbol: u32| is_class_method(&self.symbols[symbol as usize].signature);
-                let caller = on_class(self.base[file as usize] + scope);
+                // The body of a class runs on the class.
+                let scope = self.base[file as usize] + scope;
+                let caller = self.symbols[scope as usize].kind.is_type() || on_class(scope);
                 if found.iter().any(|&method| on_class(method) == caller) {
                     found.retain(|&mut method| on_class(method) == caller);
                 }
@@ -1169,7 +1310,7 @@ impl<'a> Index<'a> {
         let Some(facts) = self.facts(file) else {
             return Outcome::Unresolved;
         };
-        if CORE.contains(&name) || super::is_common_member(name) {
+        if CORE.contains(&name) || is_sign(name) || super::is_common_member(name) {
             return Outcome::Unresolved;
         }
         // Helpers of the file in some block: of a block beside it, else of any, before those of

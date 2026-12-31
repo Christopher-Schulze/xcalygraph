@@ -386,9 +386,14 @@ impl Index<'_> {
         let symbol = &self.symbols[method as usize];
         self.returns_receiver(symbol.file, result)
             || result == "self"
-                && self.file_type(symbol.file) == Some(FileType::Php)
-                && symbol.parent != NONE
-                && self.symbols[symbol.parent as usize].kind == SymKind::Trait
+                && match self.file_type(symbol.file) {
+                    Some(FileType::Php) => {
+                        symbol.parent != NONE
+                            && self.symbols[symbol.parent as usize].kind == SymKind::Trait
+                    }
+                    // `def self.define; new; end` makes one of the class it is called on.
+                    file_type => file_type == Some(FileType::Ruby),
+                }
     }
 
     /// Resolve the normalized result while keeping full Rust return syntax in cached facts.
@@ -600,6 +605,14 @@ impl Index<'_> {
             && types
                 .iter()
                 .all(|&each| self.members(each, step.name).is_empty())
+        {
+            return Ok(types.clone());
+        }
+        // `Clock.instance` of `include Singleton`.
+        if step.name == "instance"
+            && types
+                .iter()
+                .all(|&each| self.is_ruby_class(each) && self.members(each, step.name).is_empty())
         {
             return Ok(types.clone());
         }

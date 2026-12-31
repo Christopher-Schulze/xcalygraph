@@ -160,7 +160,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 342;
+pub const RESOLVE_VERSION: u32 = 343;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -2540,10 +2540,13 @@ impl<'a> Index<'a> {
         }
         let written = name;
         let name = container.as_deref().unwrap_or(name);
-        if self.file_type(file) == Some(FileType::Ruby)
-            && let Some(found) = self.ruby_constant(file, scope, name)
-        {
-            return Some((found, Confidence::Exact));
+        if self.file_type(file) == Some(FileType::Ruby) {
+            if let Some(found) = self.ruby_constant(file, scope, name) {
+                return Some((found, Confidence::Exact));
+            }
+            if self.ruby_of_scripts(file, name) {
+                return None;
+            }
         }
         if self.file_type(file) == Some(FileType::Zig)
             && let Some(mut found) = self.zig_type(file, scope, name)
@@ -4624,6 +4627,14 @@ impl<'a> Index<'a> {
                 && self.ruby_bare_call(file, reference).is_none()
             {
                 outcome = self.ruby_guess(file, reference, outcome);
+            }
+            // `count + 1`: most signs belong to the language, an open one is no gap.
+            if file_type == Some(FileType::Ruby)
+                && reference.kind == RefKind::Call
+                && ruby::is_sign(&reference.name)
+                && !matches!(outcome, Outcome::Targets(..))
+            {
+                outcome = Outcome::External;
             }
             if file_type == Some(FileType::Dart) {
                 outcome = self.dart_private(file, &reference.name, outcome);
@@ -8423,6 +8434,12 @@ impl<'a> Index<'a> {
         {
             return found;
         }
+        if qualifier == "self.class"
+            && self.file_type(file) == Some(FileType::Ruby)
+            && let Some(found) = self.ruby_on_own_class(file, reference)
+        {
+            return found;
+        }
         let rust = self.file_type(file) == Some(FileType::Rust);
         let go = self.file_type(file) == Some(FileType::Go);
         let is_static_method = |member: u32| {
@@ -9275,7 +9292,10 @@ impl<'a> Index<'a> {
         }
         // 7. Unique method name among the modules the file can see, inferred, unless the name is
         // common on builtin types. One rule for every language; receiver evidence above wins.
-        if is_common_member(name) || self.is_laravel_member(file, name) {
+        if is_common_member(name)
+            || self.is_laravel_member(file, name)
+            || ruby::is_sign(name) && self.file_type(file) == Some(FileType::Ruby)
+        {
             return Outcome::Unresolved;
         }
         // Go method sets come from the types of imported packages; languages with module rules
@@ -10465,6 +10485,16 @@ impl<'a> Index<'a> {
             && let Some(types) = self.ruby_constant(file, scope, class)
         {
             return Some((types, confidence));
+        }
+        // `Clock.instance` of `include Singleton`.
+        if self.file_type(file) == Some(FileType::Ruby)
+            && let Some(class) = binding.type_name.strip_suffix(".instance()")
+            && let Some(types) = self.ruby_constant(file, scope, class)
+            && types
+                .iter()
+                .all(|&class| self.members(class, "instance").is_empty())
+        {
+            return Some((types, Confidence::Inferred));
         }
         // `shop_class.new()` is one of the class that `shop_class` holds.
         if self.file_type(file) == Some(FileType::Ruby)

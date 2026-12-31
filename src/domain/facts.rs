@@ -571,6 +571,9 @@ pub const RUBY_RUNS: [&str; 8] = [
 /// Qualifier of a module that `Shop::Row.include(Rows)` mixes in: the class behind this prefix.
 pub const RUBY_MIXED_INTO: &str = "into:";
 
+/// Stands for the name in the head of a method that a text declares: `def #{name}(rows)`.
+pub const RUBY_LISTED: &str = "#{}";
+
 /// How a method gets its name from a list, as one line of text.
 pub struct RubyMade<'t> {
     /// The text in front of the listed name and behind it.
@@ -605,6 +608,11 @@ impl<'t> RubyMade<'t> {
             block: parts.next()?,
             signature: parts.next()?,
         })
+    }
+
+    /// The head of the method with this name.
+    pub fn signature_of(&self, name: &str) -> String {
+        self.signature.replacen(RUBY_LISTED, name, 1)
     }
 
     /// The name of the method for a name of the list.

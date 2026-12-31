@@ -6,6 +6,8 @@ mod documented;
 mod handed;
 mod lists;
 mod made_classes;
+mod operators;
+mod written_code;
 
 use self::documented::{Comments, Stated};
 use super::constant_reads::{Scopes, line_symbol, value};
@@ -41,6 +43,9 @@ type Methods<'t> = FastMap<(Option<u32>, &'t str), Vec<usize>>;
 /// The text in front of a variable in the name of a new method, the variable with its token, and
 /// what changes it.
 type MadeName<'t> = (&'t str, Option<(usize, &'t str)>, &'t str);
+
+/// The heads of the methods by whether the class has them, that class and their name.
+type Heads<'t> = FastMap<(bool, Option<u32>, &'t str), Name>;
 
 /// No bracket closes this one.
 const OPEN: u32 = u32::MAX;
@@ -121,6 +126,8 @@ type StatedType = (u32, Option<u32>, Name);
 /// Statements that decide whether what stands in them runs.
 #[derive(Default)]
 struct Branches {
+    /// The bytes of each `class << self`.
+    of_class: Vec<std::ops::Range<usize>>,
     /// First and last token.
     ranges: Vec<(usize, usize)>,
     inside: Vec<Option<u32>>,
@@ -144,6 +151,22 @@ struct Held {
     handed: Vec<String>,
     /// Some value has a type that the file does not tell.
     unsure: bool,
+}
+
+/// A method that a call makes, by the parts of its name.
+struct Made<'t> {
+    name: MadeName<'t>,
+    /// The head in a text that the class runs.
+    signature: Option<&'t str>,
+    line: u32,
+}
+
+/// What a file made so far, held against its limits.
+#[derive(Default)]
+struct Making {
+    lists: usize,
+    made: usize,
+    forwards: usize,
 }
 
 /// What the variable in the name of a new method runs over.
@@ -332,6 +355,7 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
             symbol.signature = head.into();
         }
     }
+    words.of_classes(spans, facts);
     words.hidden(&scopes, facts);
     words.calls(facts);
     words.name_lists(&scopes, facts);
@@ -345,6 +369,7 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     words.bare_names(&scopes, facts);
     words.block_calls(spans, facts);
     words.other_names(facts);
+    words.operators(&scopes, facts);
     let stated = words.documented(&comments, &scopes, facts);
     words.results(spans, facts, &stated);
     words.assignments(&scopes, facts, &stated);
@@ -581,8 +606,18 @@ impl<'t> Words<'t> {
     /// The type of a whole expression at `start`.
     fn value(&self, start: usize) -> Option<String> {
         let whole = |end: usize| self.ends_statement(end) || self.at(end) == "do";
-        self.new_class(start)
-            .or_else(|| self.path(start).map(|(path, end)| (type_of(&path), end)))
+        // `Class.new(Shop)` is a class as `Shop` is, not one of its objects.
+        let made = self.new_class(start).map(|(class, end)| {
+            let object = self.at(end.saturating_sub(1)) == "new"
+                || self
+                    .before(end.saturating_sub(1))
+                    .is_some_and(|open| open > start + 3 && self.at(open - 1) == "new");
+            match is_constant(&class) && !class.contains('#') && !object {
+                true => (type_of(&class), end),
+                false => (class, end),
+            }
+        });
+        made.or_else(|| self.path(start).map(|(path, end)| (type_of(&path), end)))
             .filter(|&(_, end)| whole(end))
             .or_else(|| self.chosen(start).filter(|&(_, end)| whole(end)))
             .map(|(held, _)| held)
@@ -831,6 +866,15 @@ impl<'t> Words<'t> {
                 }
                 continue;
             }
+            // `FileList["a.rb"].size`: `Hash[..]` and its like make one.
+            if let Some(receiver) = &reference.qualifier
+                && let Some((class, rest)) = receiver.split_once('[')
+                && is_constant(class)
+                && class.contains(|ch: char| ch.is_ascii_lowercase())
+                && let Some(end) = closing_bracket(rest)
+            {
+                reference.qualifier = Some(format!("{class}.new(){}", &rest[end..]).into());
+            }
             // `Row.new.sell` without brackets makes a row as well.
             if let Some(receiver) = &reference.qualifier
                 && (receiver.ends_with(".new") || receiver.contains(".new."))
@@ -970,7 +1014,7 @@ impl<'t> Words<'t> {
                 continue;
             }
             if at > 1 && self.at(at - 1) == "." {
-                self.mixed_into(at, facts);
+                self.mixed_into(at, scopes, facts);
                 continue;
             }
             if !self.starts_statement(at) {
@@ -997,7 +1041,7 @@ impl<'t> Words<'t> {
     }
 
     /// `Shop::Row.include(Rows)`, and `config.include Rows` of `RSpec.configure do |config|`.
-    fn mixed_into(&self, at: usize, facts: &mut Facts) {
+    fn mixed_into(&self, at: usize, scopes: &Scopes<'_>, facts: &mut Facts) {
         let first = at + 1 + usize::from(self.at(at + 1) == "(");
         let (Some(owner), Some((module, _))) = (self.receiver(at - 1), self.path(first)) else {
             return;
@@ -1009,6 +1053,23 @@ impl<'t> Words<'t> {
         if is_constant(owner) {
             let owner = format!("{}{owner}", facts::RUBY_MIXED_INTO);
             let mut mixin = value(&module, Some(owner.as_str()), None, token.line, token.start);
+            mixin.kind = RefKind::Implement;
+            facts.refs.push(mixin);
+            return;
+        }
+        // `def self.included(base) base.extend(ClassMethods) end`: who takes the module gets both.
+        let start = token.start as usize;
+        if let Some(method) = scopes.at(start)
+            && let hook = &facts.symbols[method as usize]
+            && matches!(hook.name.as_str(), "included" | "prepended" | "extended")
+            && hook.signature.contains(&format!("({owner})"))
+            && let Some(class) = self.class_at(scopes, start, facts)
+        {
+            let (space, name) = match module.rsplit_once("::") {
+                Some((space, name)) => (Some(space), name),
+                None => (None, module.as_str()),
+            };
+            let mut mixin = value(name, space, Some(class), token.line, token.start);
             mixin.kind = RefKind::Implement;
             facts.refs.push(mixin);
             return;
@@ -1077,7 +1138,7 @@ impl<'t> Words<'t> {
     /// `define_method(:open) { .. }` and `define_singleton_method(:open)` declare a method, in
     /// `%i[get put].each do |verb| define_method(verb)` one for each name.
     fn defined_methods(&self, spans: &Spans, scopes: &Scopes<'_>, facts: &mut Facts) {
-        let (mut lists, mut made, mut forwards) = (0, 0, 0);
+        let mut making = Making::default();
         for at in 0..self.tokens.len() {
             if !matches!(self.at(at), "define_method" | "define_singleton_method")
                 || at > 0 && self.at(at - 1) == "."
@@ -1085,93 +1146,113 @@ impl<'t> Words<'t> {
                 continue;
             }
             let name = at + 1 + usize::from(self.at(at + 1) == "(");
-            let Some((before, variable, behind)) = self.made_name(name) else {
+            let Some(name) = self.made_name(name) else {
                 continue;
             };
-            let start = self.tokens[at].start as usize;
-            let in_method = scopes
-                .at(start)
-                .is_some_and(|scope| facts.symbols[scope as usize].kind().is_callable());
-            lists += usize::from(variable.is_some());
-            if variable.is_some() && (lists > MOST_LISTS || made >= MOST_MADE) {
-                continue;
-            }
-            let parent = self.class_at(scopes, start, facts);
-            let mut symbol = line_symbol(
-                self.text,
-                SymKind::Method,
-                "",
-                start,
-                self.tokens[at].line,
-                '#',
-            );
-            symbol.exported = true;
-            symbol.parent = parent;
-            if let Some(parent) = parent {
-                symbol.owner = facts.symbols[parent as usize].name;
-            }
-            let block = self.made_block(at);
-            let change = variable.map_or("", |(_, change)| change);
-            let how = facts::RubyMade {
-                before,
-                behind,
-                change,
-                block: &block,
-                signature: symbol.signature.as_str(),
+            let line = self.tokens[at].line;
+            let made = Made {
+                name,
+                signature: None,
+                line,
             };
-            let values = match variable {
-                None => Values::Names(vec![before.to_owned()]),
-                Some((variable, _)) => self.values_of(variable, at, in_method),
-            };
-            let mut names = match values {
-                Values::Names(names) if variable.is_none() => names,
-                Values::Names(names) => names.iter().filter_map(|name| how.name(name)).collect(),
-                Values::Constant(path) => {
+            self.make(at, made, (spans, scopes), &mut making, facts);
+        }
+        self.written_methods(spans, scopes, &mut making, facts);
+    }
+
+    /// Declares a method, or one for each name that the variable of its name runs over.
+    fn make(
+        &self,
+        at: usize,
+        made: Made<'_>,
+        (spans, scopes): (&Spans, &Scopes<'_>),
+        making: &mut Making,
+        facts: &mut Facts,
+    ) {
+        let (before, variable, behind) = made.name;
+        let start = self.tokens[at].start as usize;
+        let in_method = scopes
+            .at(start)
+            .is_some_and(|scope| facts.symbols[scope as usize].kind().is_callable());
+        making.lists += usize::from(variable.is_some());
+        if variable.is_some() && (making.lists > MOST_LISTS || making.made >= MOST_MADE) {
+            return;
+        }
+        let parent = self.class_at(scopes, start, facts);
+        let mut symbol = line_symbol(self.text, SymKind::Method, "", start, made.line, '#');
+        if let Some(signature) = made.signature {
+            symbol.signature = signature.into();
+        }
+        symbol.exported = true;
+        symbol.parent = parent;
+        if let Some(parent) = parent {
+            symbol.owner = facts.symbols[parent as usize].name;
+        }
+        let block = match made.signature {
+            Some(_) => String::new(),
+            None => self.made_block(at),
+        };
+        let change = variable.map_or("", |(_, change)| change);
+        let how = facts::RubyMade {
+            before,
+            behind,
+            change,
+            block: &block,
+            signature: symbol.signature.as_str(),
+        };
+        let values = match variable {
+            None => Values::Names(vec![before.to_owned()]),
+            Some((variable, _)) => self.values_of(variable, at, in_method),
+        };
+        let mut names = match values {
+            Values::Names(names) if variable.is_none() => names,
+            Values::Names(names) => names.iter().filter_map(|name| how.name(name)).collect(),
+            Values::Constant(path) => {
+                facts.bindings.push(Binding {
+                    scope: parent,
+                    name: format!("{}{path}", facts::RUBY_MADE).into(),
+                    type_name: how.text().into(),
+                    line: symbol.line,
+                    visibility: None,
+                    value_byte: NO_BYTE,
+                    declared: true,
+                });
+                return;
+            }
+            Values::Methods(object) => {
+                making.forwards += 1;
+                if making.forwards > MOST_USES {
+                    return;
+                }
+                for class in self.classes_of(object, spans) {
                     facts.bindings.push(Binding {
                         scope: parent,
-                        name: format!("{}{path}", facts::RUBY_MADE).into(),
-                        type_name: how.text().into(),
+                        name: format!("{}{class}", facts::RUBY_FORWARD).into(),
+                        type_name: String::new().into(),
                         line: symbol.line,
                         visibility: None,
                         value_byte: NO_BYTE,
                         declared: true,
                     });
-                    continue;
                 }
-                Values::Methods(object) => {
-                    forwards += 1;
-                    if forwards > MOST_USES {
-                        continue;
-                    }
-                    for class in self.classes_of(object, spans) {
-                        facts.bindings.push(Binding {
-                            scope: parent,
-                            name: format!("{}{class}", facts::RUBY_FORWARD).into(),
-                            type_name: String::new().into(),
-                            line: symbol.line,
-                            visibility: None,
-                            value_byte: NO_BYTE,
-                            declared: true,
-                        });
-                    }
-                    continue;
-                }
-                Values::Unknown => continue,
-            };
-            names.sort_unstable();
-            names.dedup();
-            names.truncate(MOST_MADE);
-            made += names.len();
-            for name in names {
-                if !block.is_empty() {
-                    let scope = u32::try_from(facts.symbols.len()).ok();
-                    facts.bindings.push(block_use(scope, &block, symbol.line));
-                }
-                facts.symbols.push(Symbol {
-                    name: name.into(),
-                    ..symbol.clone()
-                });
+                return;
             }
+            Values::Unknown => return,
+        };
+        names.sort_unstable();
+        names.dedup();
+        names.truncate(MOST_MADE);
+        making.made += names.len();
+        for name in names {
+            if !block.is_empty() {
+                let scope = u32::try_from(facts.symbols.len()).ok();
+                facts.bindings.push(block_use(scope, &block, symbol.line));
+            }
+            facts.symbols.push(Symbol {
+                signature: how.signature_of(&name).into(),
+                name: name.into(),
+                ..symbol.clone()
+            });
         }
     }
 
@@ -1326,11 +1407,31 @@ impl<'t> Words<'t> {
         HTTP_METHODS.contains(&name).then_some(name)
     }
 
+    /// Methods in `class << self` belong to the class, as those of `def self.open` do; their head
+    /// tells it.
+    fn of_classes(&self, spans: &Spans, facts: &mut Facts) {
+        for (symbol, &(start, _)) in facts.symbols.iter_mut().zip(spans) {
+            if symbol.kind().is_callable()
+                && self.is_of_class(start)
+                && let Some(head) = symbol.signature.strip_prefix("def ")
+                && !head.starts_with("self.")
+            {
+                symbol.signature = format!("def self.{head}").into();
+            }
+        }
+    }
+
+    fn is_of_class(&self, byte: usize) -> bool {
+        let ranges = &self.branches.of_class;
+        let behind = ranges.partition_point(|range| range.start <= byte);
+        behind > 0 && ranges[behind - 1].contains(&byte)
+    }
+
     /// `alias rows cells` and `alias_method :rows, :cells`: a second name, which takes what the
     /// first one takes.
     fn aliases(&self, scopes: &Scopes<'_>, facts: &mut Facts) {
         // The heads of the methods, made for the first alias.
-        let mut heads: Option<FastMap<(Option<u32>, &str), Name>> = None;
+        let mut heads: Option<Heads<'_>> = None;
         for at in 0..self.tokens.len() {
             let statement = self.at(at) == "alias";
             if !statement && self.at(at) != "alias_method"
@@ -1365,18 +1466,22 @@ impl<'t> Words<'t> {
                 let methods = facts.symbols.iter();
                 let methods = methods.filter(|symbol| symbol.kind().is_callable());
                 methods
-                    .map(|method| ((method.parent, method.name.as_str()), method.signature))
+                    .map(|method| {
+                        let own = method.signature.starts_with("def self.");
+                        ((own, method.parent, method.name.as_str()), method.signature)
+                    })
                     .collect()
             });
-            if let Some(head) = heads.get(&(Some(parent), old)).and_then(|signature| {
+            let own = if self.is_of_class(start) { "self." } else { "" };
+            let head = heads.get(&(own == "self.", Some(parent), old));
+            if let Some(head) = head.and_then(|signature| {
                 let head = signature.as_str().strip_prefix("def ")?;
-                let rest = head
-                    .strip_prefix("self.")
-                    .unwrap_or(head)
-                    .strip_prefix(old)?;
-                Some(format!("def {name}{rest}"))
+                let rest = head.strip_prefix("self.").unwrap_or(head);
+                Some(format!("def {own}{name}{}", rest.strip_prefix(old)?))
             }) {
                 symbol.signature = head.into();
+            } else if !own.is_empty() {
+                symbol.signature = format!("def {own}{name}(\u{2026})").into();
             }
             symbol.exported = true;
             symbol.parent = Some(parent);
@@ -2126,6 +2231,7 @@ impl<'t> Words<'t> {
         // Parameters without a type, and the block of those that a block takes.
         let mut untyped: Vec<(usize, Option<usize>)> = Vec::new();
         let mut parameters: FastSet<(Option<u32>, &str)> = FastSet::default();
+        let locals = self.locals(scopes);
         let mut read = 0;
         for at in 0..self.tokens.len() {
             let word = self.at(at);
@@ -2232,18 +2338,41 @@ impl<'t> Words<'t> {
                         let scope = scopes.at(start);
                         handed::from_parameter(written, scope, &handed_over, &documented)
                     });
-                    let written = written
-                        .filter(|written| written.starts_with(|ch: char| ch.is_ascii_uppercase()));
+                    // `@scanner = scanner` of a method means the same in the whole class.
+                    let of_class = |written: &String| {
+                        let path = written
+                            .strip_prefix(facts::TYPEOF_PREFIX)
+                            .unwrap_or(written);
+                        let head = path.split(['.', '(']).next().unwrap_or_default();
+                        let scope = scopes.at(start);
+                        path.starts_with(|ch: char| ch.is_ascii_uppercase())
+                            || head.starts_with(|ch: char| ch.is_ascii_lowercase() || ch == '_')
+                                && !path.contains([':', '@'])
+                                && self.inside[at].is_none()
+                                && !locals.contains(&(scope, head))
+                                && !parameters.contains(&(scope, head))
+                    };
+                    let written = written.filter(of_class);
                     known.unsure |= written.is_none() && handed.is_none();
                     let types = match handed {
                         Some(_) => &mut known.handed,
                         None => &mut known.types,
                     };
                     if let Some(written) = handed.or(written)
-                        && types.len() < 2
                         && !types.contains(&written)
                     {
-                        types.push(written);
+                        // A class says more than a method that gives something.
+                        let class = is_constant(&written);
+                        let known_class = types.iter().any(|known| is_constant(known));
+                        if class && !known_class && !types.is_empty() {
+                            known.unsure = true;
+                            types.clear();
+                        }
+                        if !class && known_class {
+                            known.unsure = true;
+                        } else if types.len() < 2 {
+                            types.push(written);
+                        }
                     }
                     continue;
                 }
@@ -2374,6 +2503,16 @@ impl<'t> Words<'t> {
             }
         });
         found.append(&mut hides);
+        // `table = new([])` in `def self.open` makes one of the class around it.
+        for binding in &mut found {
+            if binding.type_name.as_str() == "new()"
+                && let Some(method) = binding.scope.and_then(|at| facts.symbols.get(at as usize))
+                && method.signature.starts_with("def self.")
+                && !method.owner.is_empty()
+            {
+                binding.type_name = method.owner;
+            }
+        }
         // `shop = Class.new(Shop)` is more than a class.
         let made: FastSet<(&str, u32)> = found
             .iter()
@@ -2529,6 +2668,8 @@ impl<'t> Words<'t> {
         let mut inside = Vec::with_capacity(self.tokens.len());
         let mut open: Vec<Open> = Vec::new();
         let mut current: Option<u32> = None;
+        // `class << self` with the number of things that were open.
+        let mut of_class: Option<(usize, usize)> = None;
         for at in 0..self.tokens.len() {
             inside.push(current);
             branches
@@ -2565,6 +2706,13 @@ impl<'t> Words<'t> {
                         _ => continue,
                     };
                     open.pop();
+                    if let Some((outside, start)) = of_class
+                        && outside == open.len()
+                    {
+                        let end = self.tokens[at].start as usize;
+                        branches.of_class.push(start..end);
+                        of_class = None;
+                    }
                     if let Some((Some(branch), true)) = started.pop() {
                         branches.ranges[branch as usize].1 = at;
                     }
@@ -2587,6 +2735,11 @@ impl<'t> Words<'t> {
                 "while" | "until" if self.starts_value(at) => (false, true),
                 _ => continue,
             };
+            if word == "class"
+                && (self.at(at + 1), self.at(at + 2), self.at(at + 3)) == ("<", "<", "self")
+            {
+                of_class = Some((open.len(), self.tokens[at].start as usize));
+            }
             let opened = block.then_some(blocks.len() as u32);
             if block {
                 blocks.push(Block {
@@ -3057,18 +3210,20 @@ impl<'t> Words<'t> {
             .map(|symbol| symbol.name.as_str())
             .filter(|name| !KEYWORDS.contains(name))
             .collect();
-        if methods.is_empty() {
-            return;
-        }
         let known: FastSet<u32> = facts.refs.iter().map(|reference| reference.byte).collect();
         let locals = self.locals(scopes);
         let mut found = Vec::new();
         for at in 0..self.tokens.len() {
             let name = self.at(at);
-            if !self.is_word(at) || !methods.contains(name) {
+            let before = at.checked_sub(1).map_or("", |before| self.at(before));
+            // `"#{folder}/rows"`: the method can stand in another part of the class.
+            let in_text = before.ends_with("#{")
+                && self.at(at + 1).starts_with('}')
+                && name.starts_with(|ch: char| ch.is_ascii_lowercase() || ch == '_')
+                && !KEYWORDS.contains(&name);
+            if !self.is_word(at) || !in_text && !methods.contains(name) {
                 continue;
             }
-            let before = at.checked_sub(1).map_or("", |before| self.at(before));
             let named = matches!(before, "." | "def" | "alias" | "undef")
                 || before == ":" && self.joined(at - 1)
                 || at > 1 && self.at(at - 2) == "alias";
@@ -3188,6 +3343,22 @@ impl<'t> Words<'t> {
         }
         Some(scope)
     }
+}
+
+/// The place behind the bracket that ends `"a", rows[1]].size`.
+fn closing_bracket(text: &str) -> Option<usize> {
+    let mut depth = 1_usize;
+    for (at, ch) in text.char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return Some(at + 1);
+        }
+    }
+    None
 }
 
 fn add_field(facts: &mut Facts, owner: u32, name: &str, written: String) {

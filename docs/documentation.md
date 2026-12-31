@@ -635,6 +635,16 @@ A Rust call through a path reaches the `impl` that its first argument or its typ
 - A module and a function can share a name (`use crate::wrap; wrap(1)`, `ast::visit(ast)`): in front of `::` stands the module, a call means the function. A struct with named fields is never called.
 - A receiver that is known to be of the language or its library (`text.len().max(1)`) never reaches a method of a type of the project by its name alone.
 
+Ruby keeps the methods of a class and those of its objects apart:
+
+- A call in the body of a class, on `self.class`, on a constant or on `shop = Class.new(Base)` reaches `def self.open`; one in a method of an object or on an object reaches `def open`. Methods and aliases in `class << self` count as those of the class, and their head says `def self.`.
+- Signs are calls: `rows << row`, `self == other`, `row[key]`, `row[key] = 1` (`src/extract/ruby_values/operators.rs`). They need a known object; a sign alone is never matched by its name, and one without a target is no gap.
+- `class_eval` and `module_eval` with a text declare the methods in it, one for each name when a loop over a list fills in `def #{name}` (`src/extract/ruby_values/written_code.rs`). The line is that of the `def` in the text.
+- `FileList = Rake::FileList` is a second name of the class; a call through it also uses the constant. `EMPTY = Rows.new` and `Clock.instance` of `include Singleton` are objects of the class.
+- `def self.included(base) base.extend(ClassMethods) end` gives both modules to whoever includes the first.
+- A value whose branches make different classes (`if path then FileRows.new else TextRows.new end`) can be each of them, inferred. A field that different places set to different classes says nothing.
+- A class that only `examples/`, `bin/` or `benchmark/` declares does not exist for files that do not load it.
+
 Java, C#, Dart and Kotlin follow type arguments (`src/resolve/flow.rs`, for Dart also `src/resolve/dart_flow.rs`, for Kotlin `src/resolve/kotlin_flow.rs`): the elements of lists, arrays, maps, tuples and streams, the results of generic methods whose type parameters the receiver, an argument (`make(Row.class)`), a written `<Row>` or the result of a lambda tells, the parameters of lambdas by the function type that the callee takes, and the types that a class states above itself (`class Rows extends Base<Row>`). `src/extract/written_types.rs` keeps the types of fields and local names with their arguments. Tables name what collections, `Optional`, streams, LINQ, tasks and the hosting packages of .NET give and take. Calls are read in the order of the source, so that a chain goes on from the method that was found. In Dart this covers futures with and without `await`, function types (`void Function(Row)`), aliases of them, closures under a named argument (`onTap: (row) { .. }`), getters, methods that an extension adds and constants outside of a class. Such a receiver is inferred; an unknown argument ends the way without an answer.
 
 Values of Java, C# and Kotlin that are no path are read as expressions (`src/resolve/flow_expression.rs`): `wide ? row : other`, `??`, `?:`, casts, `new Row[] { .. }`, `new Two<>(row, page)`, tuples with the names of their parts, `if`, `when`, `switch` and `try` as values, `(from row in rows select row.Page)`, `row + other` of Kotlin. Branches give what they agree on, or the type above the others, and nothing where they differ. Patterns give their parts (`value is Frame { Sheet: var sheet }`, `Line(var row, _)`, `var (sheet, cell) = frame`), type parameters their bound (`where T : Row`), and `maker()` what the function in a field gives.
@@ -1099,7 +1109,7 @@ The retained timing artifacts and exact source identities are required when comp
 
 ### Relation accuracy
 
-Measured 2026-12-30 with extraction 404 and resolution 342. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
+Measured 2026-12-31 with extraction 405 and resolution 343. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
 
 Recall counts distinct reference pairs found. Exact and inferred count right/wrong claims, including compiler-confirmed targets whose caller remains unproven in the compiler index comparison. Unjudged counts explicit unknown verdicts outside precision. Files counts extracted files of all roles across the project. Oracle scope differs by language. SQL lacks a pinned run. Bash, Groovy, Kotlin and Scala lack comparable totals.
 
@@ -1155,8 +1165,8 @@ Recall counts distinct reference pairs found. Exact and inferred count right/wro
 | razor | razor-pages † | 335/338 | 574/0 | 37/3 | 0 | 351 |
 | robot | robotdemo | 23/23 | 23/0 | 0/0 | 0 | 13 |
 | robot | webdemo † | 21/21 | 21/0 | 0/0 | 0 | 19 |
-| ruby | grape † | 2323/2568 | 1274/0 | 1456/13 | 1034 | 472 |
-| ruby | rack | 836/955 | 734/0 | 330/4 | 215 | 177 |
+| ruby | grape † | 2335/2568 | 1277/0 | 1463/13 | 1069 | 472 |
+| ruby | rack | 840/955 | 737/0 | 331/4 | 285 | 177 |
 | rust | ripgrep | 3320/3332 | 7484/0 | 2406/2 | 534 | 204 |
 | solidity | solidity-erc721 † | 149/149 | 237/0 | 0/0 | 18 | 76 |
 | solidity | solmate | 92/92 | 149/0 | 0/0 | 1644 | 67 |
