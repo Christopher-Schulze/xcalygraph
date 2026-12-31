@@ -302,7 +302,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 415;
+const EXTRACTION_VERSION: u32 = 416;
 
 /// Keeps the whole parameter lists of functions whose signature is cut. A build with none of the
 /// languages that read arguments leaves them out.
@@ -2229,7 +2229,8 @@ END
             .filter(|reference| reference.kind == RefKind::Call && reference.name == "cleanup")
             .map(|reference| reference.line)
             .collect();
-        assert_eq!(trap_calls, [8, 9, 10]);
+        // `trap - EXIT` and `trap -p EXIT` below them call nothing.
+        assert_eq!(trap_calls, [8, 9, 10, 11]);
         assert!(!parsed.facts.refs.iter().any(|reference| {
             reference.kind == RefKind::Call
                 && ["EXIT", "INT", "TERM", "HUP"].contains(&reference.name.as_str())

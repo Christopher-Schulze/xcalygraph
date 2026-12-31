@@ -340,14 +340,17 @@ fn trap_reference(
     trap_call(literal_value(action, source)?, source_line(action), facts)
 }
 
-/// The call of the function that a literal trap action names.
+/// The call of the function that a literal trap action begins with (`trap 'clean_up "$dir"' EXIT`).
 pub fn trap_call(
-    name: &str,
+    action: &str,
     line: u32,
     facts: &crate::domain::facts::Facts,
 ) -> Option<crate::domain::facts::Ref> {
     use crate::domain::facts::{NO_ARITY, Ref, RefKind, SymKind};
 
+    let action = action.trim_start();
+    let end = action.find(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '&' | '|'));
+    let name = &action[..end.unwrap_or(action.len())];
     if name.starts_with('-') || !function_name(name) || builtin(name) {
         return None;
     }

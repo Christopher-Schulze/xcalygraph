@@ -3,7 +3,8 @@ Usage: score-call-oracle.py WORK CORPUS SUFFIX...
   Reads CORPUS.calls.tsv, CORPUS.methods.tsv and CORPUS.edges.tsv in WORK; SUFFIX names the source
   files that count. A target that CORPUS.compiled.tsv, if there is one, does not name belongs to
   another variant of the build and stays unknown, as does a call of the form `skipped`, which has no
-  target. The form `also` names a second right target of a call: the constructor beside its class.
+  target; at one of the form `external` every claim is wrong. SUFFIX `*` takes the files that
+  CORPUS.calls.tsv names. The form `also` names a second right target of a call: the constructor beside its class.
   A recursive call and one that makes the type around it are no relations of the graph on purpose:
   CORPUS.bodies.tsv, if there is one, names the first line, the last line and the kind of every
   function and type. Writes CORPUS.incorrect.tsv and CORPUS.missed.tsv, the summary to stdout.
@@ -25,6 +26,7 @@ def rows(kind):
 # (file, line, name) of a call -> targets (file, first line, last line).
 calls = collections.defaultdict(set)
 skipped = set()
+outside = set()
 also = collections.defaultdict(set)
 for form, source, line, target, first, last, name in rows("calls"):
     # `this(...)` and `super(...)` are the relation of a class to itself and its parent.
@@ -33,8 +35,13 @@ for form, source, line, target, first, last, name in rows("calls"):
     if form == "skipped":
         skipped.add((source, int(line), name))
         continue
+    if form == "external":
+        outside.add((source, int(line), name))
+        continue
     named = also if form == "also" else calls
     named[(source, int(line), name)].add((target, int(first), int(last)))
+if suffixes == ("*",):
+    suffixes = tuple({row[1] for row in rows("calls")})
 overridden = collections.defaultdict(set)
 for target, first, last, name, over in rows("methods"):
     for place in filter(None, over.split(";")):
@@ -61,7 +68,10 @@ for edge in rows("edges"):
     label = "exact" if confidence == "1" else "inferred"
     stated = calls.get((source, line, name))
     built = compiled is None or any((target, target_line + step) in compiled for step in (-1, 0, 1))
-    if not stated or not built:
+    if not stated and (source, line, name) in outside:
+        counts[label, "incorrect"] += 1
+        incorrect.append(("wrong", label, source, line, name, f"{target}:{target_line}", "external"))
+    elif not stated or not built:
         counts[label, "unknown"] += 1
     elif any(names(place, target, target_line) for place in stated):
         counts[label, "correct"] += 1

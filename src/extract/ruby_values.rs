@@ -3424,7 +3424,12 @@ mod tests {
     /// No pass looks for the end of something once per token.
     #[test]
     fn repeated_text_is_read_once() {
-        let started = std::time::Instant::now();
+        // Four times the text takes about four times as long; a second pass per token takes 16 times.
+        let took = |code: &str| {
+            let started = std::time::Instant::now();
+            read(code);
+            started.elapsed()
+        };
         for text in [
             "do |x| ",
             "foo do |x| x.go ",
@@ -3480,9 +3485,12 @@ mod tests {
             "@a = @a.with(b: ",
             "a.new self.class.new(b), ",
         ] {
-            read(&text.repeat(20_000));
+            let (short, long) = (text.repeat(2_000), text.repeat(8_000));
+            let slack = std::time::Duration::from_millis(50);
+            // Another program may slow down one of the readings.
+            let steady = (0..5).any(|_| took(&long) < took(&short) * 9 + slack);
+            assert!(steady, "{text:?} takes longer the more of it there is");
         }
-        assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
     }
 
     #[test]

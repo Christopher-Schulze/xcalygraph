@@ -6050,7 +6050,11 @@ pub fn type_name(text: &str) -> String {
             "unsigned ",
             "static ",
         ] {
-            rest = rest.trim_start_matches(prefix).trim_start();
+            // `trim_start_matches` prepares a search of the text for each of them.
+            while let Some(tail) = rest.strip_prefix(prefix) {
+                rest = tail;
+            }
+            rest = rest.trim_start();
         }
         if rest.starts_with('\'') {
             rest = rest.split_once(' ').map_or("", |(_, tail)| tail);

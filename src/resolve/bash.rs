@@ -1,6 +1,6 @@
 //! Bash `source` imports and functions called through a command wrapper.
 
-use super::{Ids, Imports, Index, Outcome, Targets, exact, modules, scope_chain};
+use super::{HashMap, Ids, Imports, Index, Outcome, Targets, exact, modules, scope_chain};
 use crate::domain::facts::{self, BashSite, Facts, NO_ARITY, Ref, SourceIdentityKind, SymKind};
 use crate::domain::filetype::FileType;
 use crate::domain::graph::{Confidence, Edge, EdgeKind};
@@ -8,6 +8,11 @@ use crate::domain::graph::{Confidence, Edge, EdgeKind};
 /// Bound recursion independently from the breadth of a suite's helper set.
 const MAX_SOURCE_DEPTH: usize = 64;
 const MAX_SOURCE_SEGMENTS: usize = 256;
+
+/// Functions of one name in the scripts around a file, all of them given; more say nothing.
+const MAX_SHARED_FUNCTIONS: usize = 8;
+/// Scripts followed to those that load them.
+const MAX_LOADERS: usize = 128;
 
 /// One-based source line and byte offset within the file.
 type Position = (u32, u32);
@@ -34,6 +39,8 @@ pub(super) struct Sources {
     /// Potential entries into deferred function bodies, including wrappers.
     commands: Vec<Position>,
     clipped: bool,
+    /// File names of loads below the own folder that lead to no file of the tree.
+    lost: Vec<String>,
 }
 
 fn site(facts: &Facts, kind: SourceIdentityKind, index: usize) -> BashSite {
@@ -67,6 +74,12 @@ impl Index<'_> {
         let mut stack: Ids = smallvec::smallvec![file];
         for (index, import) in facts.imports.iter().enumerate() {
             let Some((target, certain)) = self.sourced_file(file, &import.spec) else {
+                // A path that leaves the tree names a file outside.
+                let outside = [facts::COMPUTED_SOURCE, "..", "/", "~", "$"];
+                if !outside.iter().any(|it| import.spec.starts_with(it)) {
+                    let name = crate::domain::role::file_name(&import.spec);
+                    sources.lost.push(name.to_owned());
+                }
                 continue;
             };
             if target == file {
@@ -102,6 +115,8 @@ impl Index<'_> {
         }
         // Keep load order for precedence, then group intervals so a lookup only
         // visits the files that actually define its name.
+        sources.lost.sort_unstable();
+        sources.lost.dedup();
         for (order, item) in sources.segments.iter_mut().enumerate() {
             item.order = order + 1;
         }
@@ -273,9 +288,17 @@ impl Index<'_> {
         }
     }
 
+    /// The function a command runs: a loaded one, else the one that `bash_lone_function` finds.
+    pub(super) fn bash_call(&self, file: u32, imports: &Imports, reference: &Ref) -> Outcome {
+        match self.bash_loaded(file, imports, reference) {
+            Outcome::Unresolved => self.bash_lone_function(file, imports, &reference.name),
+            found => found,
+        }
+    }
+
     /// Keep a definite binding plus all later conditional alternatives. The
     /// lookup uses indexed names, never a graph traversal per command.
-    pub(super) fn bash_call(&self, file: u32, imports: &Imports, reference: &Ref) -> Outcome {
+    fn bash_loaded(&self, file: u32, imports: &Imports, reference: &Ref) -> Outcome {
         let Some(facts) = self.facts(file) else {
             return Outcome::Unresolved;
         };
@@ -420,6 +443,130 @@ impl Index<'_> {
         }
     }
 
+    /// A function that no load of the file proves: one declared inside of another function of the
+    /// file, which exists once that one has run, else the only one of that name in the project, for
+    /// scripts loaded by a path that only the run knows (`. "$plugin"`). A name in plain lower case
+    /// may as well be a program, and what a test declares serves tests alone.
+    fn bash_lone_function(&self, file: u32, imports: &Imports, name: &str) -> Outcome {
+        let Some(ids) = self.by_name.get(name) else {
+            return Outcome::Unresolved;
+        };
+        let path = |file: u32| self.input.files[file as usize].path.as_str();
+        // Helpers beside the `.bats` files belong to the tests as well.
+        let is_test = |file: u32| {
+            crate::domain::role::is_test_path(FileType::Bash, path(file))
+                || path(file).rsplit_once('/').is_some_and(|(folders, _)| {
+                    folders
+                        .split('/')
+                        .any(|it| matches!(it, "test" | "tests" | "spec"))
+                })
+        };
+        let mut functions = ids.iter().copied().filter(|&id| {
+            let symbol = &self.symbols[id as usize];
+            symbol.kind == SymKind::Fn && self.file_type(symbol.file) == Some(FileType::Bash)
+        });
+        let lasting = |&id: &u32| {
+            let symbol = &self.symbols[id as usize];
+            let local = (id - self.base[symbol.file as usize]) as usize;
+            self.facts(symbol.file).is_some_and(|facts| {
+                site(facts, SourceIdentityKind::BashDefinitionSite, local)
+                    .end
+                    .is_none()
+            })
+        };
+        // Bats runs each test in a process of its own.
+        let within_test = |id: u32| {
+            let mut around = self.symbols[id as usize].parent;
+            while around != super::NONE {
+                let symbol = &self.symbols[around as usize];
+                if symbol.name.starts_with("@test ") {
+                    return true;
+                }
+                around = symbol.parent;
+            }
+            false
+        };
+        let inner: Ids = functions
+            .clone()
+            .filter(|&id| {
+                let symbol = &self.symbols[id as usize];
+                symbol.file == file && symbol.parent != super::NONE && !within_test(id)
+            })
+            .filter(lasting)
+            .collect();
+        if !inner.is_empty() {
+            return super::pick(&inner, Confidence::Inferred);
+        }
+        let own_word = name.contains(['_', ':', '.']) || name.contains(char::is_uppercase);
+        // `load test_helper` of a link, which the tree does not hold: a file of that name.
+        let sources = imports.bash.as_deref();
+        let lost = sources.map_or(&[][..], |sources| &sources.lost);
+        let named = |home: u32| {
+            let name = crate::domain::role::file_name(path(home));
+            lost.iter().any(|it| it == name)
+        };
+        if !own_word && lost.is_empty() {
+            return Outcome::Unresolved;
+        }
+        // One function of each file.
+        let mut homes: Ids = Ids::new();
+        for id in functions.by_ref() {
+            let home = self.symbols[id as usize].file;
+            let known = homes
+                .iter()
+                .any(|&it| self.symbols[it as usize].file == home);
+            let shown = own_word && (is_test(file) || !is_test(home)) || named(home);
+            if !known && home != file && lasting(&id) && shown && !within_test(id) {
+                homes.push(id);
+            }
+            if homes.len() > MAX_LOADERS {
+                return Outcome::Unresolved;
+            }
+        }
+        if let [only] = homes.as_slice() {
+            return super::pick(&[*only], Confidence::Inferred);
+        }
+        homes.retain(|id| self.bash_share_a_start(file, self.symbols[*id as usize].file));
+        if homes.is_empty() || homes.len() > MAX_SHARED_FUNCTIONS {
+            return Outcome::Unresolved;
+        }
+        let targets = homes.iter().map(|&id| (id, Confidence::Inferred));
+        Outcome::Targets(targets.collect(), Confidence::Inferred)
+    }
+
+    /// Whether some script loads both files, or one of them the other: `format.bash` calls the
+    /// functions that each script around it declares.
+    fn bash_share_a_start(&self, one: u32, other: u32) -> bool {
+        let loaders = self.bash_loaders.get_or_init(|| {
+            let mut loaders: HashMap<u32, Ids> = HashMap::default();
+            for file in 0..self.input.files.len() as u32 {
+                if self.file_type(file) != Some(FileType::Bash) {
+                    continue;
+                }
+                let imports = self.facts(file).into_iter().flat_map(|it| &it.imports);
+                for (target, _) in imports.filter_map(|it| self.sourced_file(file, &it.spec)) {
+                    loaders.entry(target).or_default().push(file);
+                }
+            }
+            loaders
+        });
+        let around = |file: u32| {
+            let mut found: Vec<u32> = vec![file];
+            let mut at = 0;
+            while at < found.len() && found.len() < MAX_LOADERS {
+                for loader in loaders.get(&found[at]).into_iter().flatten() {
+                    if !found.contains(loader) {
+                        found.push(*loader);
+                    }
+                }
+                at += 1;
+            }
+            found
+        };
+        let one = around(one);
+        around(other).iter().any(|file| one.contains(file))
+    }
+
     /// File a `source` path names, and whether the path proves it.
     fn sourced_file(&self, file: u32, spec: &str) -> Option<(u32, bool)> {
         let shell = |&target: &u32| self.file_type(target) == Some(FileType::Bash);
@@ -430,17 +577,9 @@ impl Index<'_> {
                 .map(|target| (target, false));
         }
         let path = &self.input.files[file as usize].path;
-        let spec = if let Some(tail) = spec.strip_prefix("$BATS_TEST_DIRNAME/") {
-            if !path.ends_with(".bats") {
-                return self
-                    .include_by_suffix(false, tail)
-                    .filter(shell)
-                    .map(|id| (id, false));
-            }
-            tail
-        } else {
-            spec
-        };
+        // In a helper the folder is the one of the test that loads it, often the same.
+        let helper = !path.ends_with(".bats") && spec.starts_with("$BATS_TEST_DIRNAME/");
+        let spec = spec.strip_prefix("$BATS_TEST_DIRNAME/").unwrap_or(spec);
         if spec.starts_with(['/', '~']) {
             return None;
         }
@@ -460,6 +599,10 @@ impl Index<'_> {
                 .filter(shell)
         };
         let dir = modules::parent_dir(path);
+        if helper {
+            let by_suffix = || self.include_by_suffix(false, spec).filter(shell);
+            return lookup(dir).or_else(by_suffix).map(|id| (id, false));
+        }
         if let Some(id) = lookup(dir) {
             return Some((id, true));
         }
@@ -485,7 +628,14 @@ impl Index<'_> {
         // A user definition always wins, with its original argument positions.
         let (wrapper, role) = command.split_once(' ').unwrap_or((command, ""));
         lookup.name = wrapper.into();
-        let runs = match self.resolve_plain(file, imports, &lookup, false, false) {
+        // What Bats brings itself (`run`, `bats_pipe`) is no function that some other file declares.
+        let found = match self.bash_loaded(file, imports, &lookup) {
+            Outcome::Unresolved if role.is_empty() => {
+                self.bash_lone_function(file, imports, wrapper)
+            }
+            found => found,
+        };
+        let runs = match found {
             Outcome::Targets(targets, _)
                 if usize::from(reference.arity) < facts::BASH_WRAPPED_POSITIONS =>
             {
@@ -506,7 +656,7 @@ impl Index<'_> {
                     }
                     lookup.name = "run".into();
                     matches!(
-                        self.resolve_plain(file, imports, &lookup, false, false),
+                        self.bash_loaded(file, imports, &lookup),
                         Outcome::Unresolved
                     )
                 })
@@ -524,7 +674,7 @@ impl Index<'_> {
                     ("run", "bats_pipe") => {
                         lookup.name = "bats_pipe".into();
                         matches!(
-                            self.resolve_plain(file, imports, &lookup, false, false),
+                            self.bash_loaded(file, imports, &lookup),
                             Outcome::Unresolved
                         )
                     }
@@ -537,7 +687,7 @@ impl Index<'_> {
             return Outcome::External;
         }
         lookup.name = reference.name;
-        match self.resolve_plain(file, imports, &lookup, false, false) {
+        match self.bash_call(file, imports, &lookup) {
             Outcome::Targets(targets, _) => Outcome::Targets(
                 targets
                     .into_iter()

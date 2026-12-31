@@ -170,7 +170,16 @@ impl<'a> Index<'a> {
         let Some(_guard) = DepthGuard::enter() else {
             return false;
         };
-        self.resolve_type(candidate.file, None, Some(scope), name)
+        // The methods of an `impl` ask for one name: from around them its answer is kept once. Only
+        // `impl<T> Store for T` needs the parameters of the method.
+        let parameters = self.rust_generic_parameters.get(&(candidate.file, scope));
+        let around = if parameters.is_some_and(|names| names.iter().any(|it| **it == *name)) {
+            Some(scope)
+        } else {
+            (candidate.parent != NONE)
+                .then(|| candidate.parent - self.base[candidate.file as usize])
+        };
+        self.resolve_type(candidate.file, None, around, name)
             .is_some_and(|(types, _)| types.as_slice() == [owner])
     }
 

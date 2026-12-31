@@ -164,7 +164,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 354;
+pub const RESOLVE_VERSION: u32 = 355;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -330,6 +330,8 @@ struct Index<'a> {
     ))]
     written_fields: std::sync::OnceLock<HashMap<(u32, &'a str), &'a str>>,
     by_cics: std::sync::OnceLock<HashMap<String, Ids>>,
+    /// Shell scripts by the script that they load.
+    bash_loaders: std::sync::OnceLock<HashMap<u32, Ids>>,
     powershell: std::sync::OnceLock<powershell::PowerShell<'a>>,
 
     /// The local module that a `module` block of a file calls.
@@ -1138,6 +1140,7 @@ impl<'a> Index<'a> {
             ))]
             written_fields: std::sync::OnceLock::new(),
             by_cics: std::sync::OnceLock::new(),
+            bash_loaders: std::sync::OnceLock::new(),
             powershell: std::sync::OnceLock::new(),
 
             terraform_calls: std::sync::OnceLock::new(),

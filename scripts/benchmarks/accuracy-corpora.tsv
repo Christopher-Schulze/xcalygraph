@@ -1,4 +1,5 @@
 name	url	commit
+acme.sh	https://github.com/acmesh-official/acme.sh	f5e0d74f8472e1088ee9c9b116da1e1ef609fe75
 argparse	https://github.com/mpeterv/argparse	412e6aca393e365f92c0315dfe50181b193f1ace
 cl-ppcre	https://github.com/edicl/cl-ppcre	a2ea581c23fdc184168423adbd4b4c1f48d42743
 commonmark	https://github.com/thephpleague/commonmark	bf0034efd4b967cd069dc4a520e87bff967d8661

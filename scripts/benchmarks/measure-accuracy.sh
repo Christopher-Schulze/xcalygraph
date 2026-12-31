@@ -61,6 +61,7 @@ ejs|text|template ejs||express ejs-sample
 jinja|text|template jinja||ansible-role-nginx ansible-role-mysql
 terraform|text|terraform||microservices-demo terraform-null-label
 powershell|text|powershell||psslack posh-git
+bash|shell|shell-calls.py|*|nvm bats-core acme.sh
 '
 
 record=0

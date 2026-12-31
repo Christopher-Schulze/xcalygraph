@@ -1,0 +1,36 @@
+app.sh._twice -calls-> app.sh._say @3
+app.sh.guard -calls-> app.sh.clean_up @11
+app.sh.info -calls-> app.sh._say @5
+app.sh.library.read_options -calls-> app.sh._twice @14
+app.sh.main -calls-> app.sh.library @17
+app.sh.main -calls-> app.sh.run_plugin @19
+app.sh.main -calls?-> app.sh.library.read_options @18
+file:app.sh -calls-> app.sh.guard @21
+file:app.sh -calls-> app.sh.main @22
+file:formats/f1.sh -calls-> formats/f1.sh.main @7
+file:formats/f1.sh -imports-> file:lib/format.bash @2
+file:formats/f2.sh -calls-> formats/f2.sh.main @7
+file:formats/f2.sh -imports-> file:lib/format.bash @2
+file:tests/app.bats -imports-> file:tests/helper.bash @2
+file:tests/helper.bash -imports?-> file:lib/checks.bash @2
+file:tools/other.sh -calls-> tools/other.sh.main @6
+formats/f1.sh.main -calls-> lib/format.bash.read_lines @5
+formats/f2.sh.main -calls-> lib/format.bash.read_lines @5
+lib/format.bash.read_lines -calls?-> formats/f1.sh.on_line @4
+lib/format.bash.read_lines -calls?-> formats/f2.sh.on_line @4
+plugins/dns.sh.dns_add -calls?-> app.sh._twice @3
+tests/app.bats.@test has a helper of its own -tests-> tests/app.bats.@test has a helper of its own.only_here @9
+tests/app.bats.@test prepares -tests-> tests/helper.bash._fake @5
+tests/app.bats.@test prepares -tests-> tests/helper.bash.prepare @4
+tests/helper.bash.prepare -calls?-> lib/checks.bash.check_file @4
+tools/other.sh.main -calls-> tools/other.sh.on_line @4
+entry app.sh
+entry formats/f1.sh
+entry formats/f2.sh
+entry lib/checks.bash
+entry lib/format.bash
+entry old/lib/checks.bash
+entry plugins/dns.sh
+entry tests/app.bats
+entry tests/helper.bash
+entry tools/other.sh
