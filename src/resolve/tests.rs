@@ -196,7 +196,12 @@ fn golden_edges_match() -> Result<(), Box<dyn std::error::Error>> {
 
 /// `//= first second` behind a line names the lines that its calls go to, each of which ends with
 /// `//@first`: the golden files do not tell overloads apart.
-#[cfg(all(feature = "lang-csharp", feature = "lang-dart", feature = "lang-swift"))]
+#[cfg(all(
+    feature = "lang-csharp",
+    feature = "lang-dart",
+    feature = "lang-julia",
+    feature = "lang-swift"
+))]
 #[test]
 fn marked_calls_go_to_their_overloads() -> Result<(), Box<dyn std::error::Error>> {
     for (name, least) in [
@@ -255,7 +260,12 @@ fn names_behind_many_exports_stay_visible() {
 }
 
 /// Every line with `//= labels` calls what the lines with `//@label` declare and nothing else.
-#[cfg(all(feature = "lang-csharp", feature = "lang-dart", feature = "lang-swift"))]
+#[cfg(all(
+    feature = "lang-csharp",
+    feature = "lang-dart",
+    feature = "lang-julia",
+    feature = "lang-swift"
+))]
 fn check_marks(name: &str, least: usize) -> Result<(), Box<dyn std::error::Error>> {
     let case = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/resolve")
@@ -265,10 +275,10 @@ fn check_marks(name: &str, least: usize) -> Result<(), Box<dyn std::error::Error
     for (path, content) in read_sources(&case)? {
         for (at, text) in String::from_utf8(content)?.lines().enumerate() {
             let line = at as u32 + 1;
-            if let Some((_, label)) = text.split_once("//@") {
+            if let Some((_, label)) = text.split_once("//@").or(text.split_once("#@")) {
                 labels.insert(label.trim().to_owned(), (path.clone(), line));
             }
-            if let Some((_, wanted)) = text.split_once("//= ") {
+            if let Some((_, wanted)) = text.split_once("//= ").or(text.split_once("# = ")) {
                 let wanted: Vec<String> = wanted.split_whitespace().map(str::to_owned).collect();
                 marks.push((path.clone(), line, wanted));
             }

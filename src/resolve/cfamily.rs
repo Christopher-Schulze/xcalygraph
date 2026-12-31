@@ -285,12 +285,24 @@ impl Index<'_> {
         }
     }
 
-    /// The definition a reference to a declaration means: the single definition of the same name,
-    /// kind and owner, preferring the declaring header's paired implementation file.
+    /// The definition a reference to a declaration means, where there is one.
     pub(super) fn definition_of(&self, declaration: u32) -> Option<u32> {
-        let symbol = self.symbols.get(declaration as usize)?;
+        match self.definitions_of(declaration).as_slice() {
+            [only] => Some(*only),
+            _ => None,
+        }
+    }
+
+    /// The definitions a reference to a declaration means: those of the same name, kind, owner and
+    /// parameters, preferring the declaring header's paired implementation file. Several are the
+    /// forms of one function for several platforms, in branches of one file or in files of their own
+    /// (`src/unix/core.c`, `src/win/handle.c`).
+    pub(super) fn definitions_of(&self, declaration: u32) -> Ids {
+        let Some(symbol) = self.symbols.get(declaration as usize) else {
+            return Ids::new();
+        };
         if symbol.flags & FLAG_DECLARATION == 0 || !is_cfamily(self.file_type(symbol.file)) {
-            return None;
+            return Ids::new();
         }
         let owner = Self::normalized_owner(&self.owner_name(declaration));
         let definitions: Ids = self
@@ -312,8 +324,16 @@ impl Index<'_> {
             })
             .collect();
         match definitions.as_slice() {
-            [] => None,
-            [only] => Some(*only),
+            [] | [_] => definitions,
+            // C has no overloads: every definition of the name is a form of the one function.
+            several
+                if several.iter().all(|&candidate| {
+                    let file = self.symbols[candidate as usize].file;
+                    self.file_type(file) == Some(FileType::C)
+                }) =>
+            {
+                self.platform_forms(declaration, definitions)
+            }
             several => {
                 // Overloads: the definition with the declaration's parameter count.
                 let count = |candidate: u32| {
@@ -326,8 +346,8 @@ impl Index<'_> {
                     .copied()
                     .filter(|&candidate| count(candidate) == declared)
                     .collect();
-                if let [only] = several.as_slice() {
-                    return Some(*only);
+                if several.len() < 2 {
+                    return several;
                 }
                 // `Compare(Slice, Slice)` beside `Compare(Key, Key)`: the same parameter types.
                 let types = |candidate: u32| {
@@ -336,23 +356,64 @@ impl Index<'_> {
                 };
                 let written = types(declaration);
                 let same = |candidate: &u32| written.is_some() && types(*candidate) == written;
-                let mut same = several.iter().copied().filter(same);
-                if let (Some(only), None) = (same.next(), same.next()) {
-                    return Some(only);
+                let same: Ids = several.iter().copied().filter(same).collect();
+                if same.len() == 1 {
+                    return same;
                 }
-                let stem = stem(&self.input.files[symbol.file as usize].path);
-                let paired: Ids = several
-                    .iter()
-                    .copied()
-                    .filter(|&candidate| {
-                        stem == self::stem(
-                            &self.input.files[self.symbols[candidate as usize].file as usize].path,
-                        )
-                    })
-                    .collect();
-                (paired.len() == 1).then(|| paired[0])
+                if !same.is_empty() {
+                    return self.platform_forms(declaration, same);
+                }
+                // Other types are other overloads, unless one file alone stands for the header.
+                let mut forms = self.platform_forms(declaration, several);
+                if forms.len() > 1 {
+                    forms.clear();
+                }
+                forms
             }
         }
+    }
+
+    /// The forms of one function for several platforms that a header can mean; nothing where they
+    /// are too many to say so.
+    fn platform_forms(&self, declaration: u32, several: Ids) -> Ids {
+        const PLATFORMS: usize = 6;
+        let path = |id: u32| {
+            self.input.files[self.symbols[id as usize].file as usize]
+                .path
+                .as_str()
+        };
+        let home = path(declaration);
+        let stem = stem(home);
+        let paired: Ids = several
+            .iter()
+            .copied()
+            .filter(|&candidate| stem == self::stem(path(candidate)))
+            .collect();
+        if paired.len() == 1 {
+            return paired;
+        }
+        // What a file keeps to itself defines nothing for the header of another one.
+        let mut forms = if paired.is_empty() { several } else { paired };
+        let tested = self.is_test(declaration);
+        forms.retain(|&mut form| {
+            let hidden = self.symbols[form as usize].signature.contains("static ");
+            path(form) == home || !hidden && (tested || !self.is_test(form))
+        });
+        // A copy of the library elsewhere is another program.
+        let shared = |id: u32| {
+            let folders = modules::parent_dir(home).split('/');
+            let others = modules::parent_dir(path(id)).split('/');
+            folders
+                .zip(others)
+                .take_while(|(one, other)| one == other)
+                .count()
+        };
+        let nearest = forms.iter().map(|&form| shared(form)).max();
+        forms.retain(|&mut form| Some(shared(form)) == nearest);
+        if forms.len() > PLATFORMS {
+            forms.clear();
+        }
+        forms
     }
 
     /// Owning type name of a member: its parent type (with enclosing types) or its `Type::`

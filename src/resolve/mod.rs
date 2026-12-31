@@ -162,7 +162,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 350;
+pub const RESOLVE_VERSION: u32 = 351;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -5123,11 +5123,14 @@ impl<'a> Index<'a> {
                     // C-family declarations stand for their definitions.
                     let targets: Vec<(u32, Confidence)> = targets
                         .into_iter()
-                        .map(|(target, target_confidence)| {
-                            (
-                                self.definition_of(target).unwrap_or(target),
-                                target_confidence,
-                            )
+                        .flat_map(|(target, target_confidence)| {
+                            let mut meant = self.definitions_of(target);
+                            if meant.is_empty() {
+                                meant.push(target);
+                            }
+                            meant
+                                .into_iter()
+                                .map(move |target| (target, target_confidence))
                         })
                         .filter(|(target, _)| {
                             let Some(target_symbol) = self.symbols.get(*target as usize) else {

@@ -492,6 +492,23 @@ const CPP_WORDS: [&str; 7] = [
     "static_cast",
 ];
 
+/// `std::string load();`: C has no scopes. Comments of C name them, so their lines do not count.
+fn names_a_scope(text: &str) -> bool {
+    let word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let mut code = text.lines().map(str::trim_start).filter(|line| {
+        let comment = ["//", "/*", "*", "\\", "@"];
+        !comment.iter().any(|sign| line.starts_with(sign))
+    });
+    code.any(|line| {
+        let line = line.split("//").next().unwrap_or(line);
+        let line = line.split("/*").next().unwrap_or(line);
+        line.match_indices("::").any(|(at, _)| {
+            let quoted = line[..at].matches('"').count() % 2 == 1;
+            !quoted && line[..at].ends_with(word) && line[at + 2..].starts_with(word)
+        })
+    })
+}
+
 /// Decides an ambiguous suffix from the first 8 KiB; `cpp_sibling` is true when a C++ source
 /// with the same stem exists next to a `.h` file.
 pub fn resolve_ambiguous(ambiguous: Ambiguous, head: &[u8], cpp_sibling: bool) -> Option<FileType> {
@@ -501,7 +518,10 @@ pub fn resolve_ambiguous(ambiguous: Ambiguous, head: &[u8], cpp_sibling: bool) -
         Ambiguous::Header => {
             if text.contains("@interface") || text.contains("#import") {
                 Some(FileType::ObjC)
-            } else if cpp_sibling || CPP_WORDS.iter().any(|word| has_word(word)) {
+            } else if cpp_sibling
+                || CPP_WORDS.iter().any(|word| has_word(word))
+                || names_a_scope(&text)
+            {
                 Some(FileType::Cpp)
             } else {
                 Some(FileType::C)

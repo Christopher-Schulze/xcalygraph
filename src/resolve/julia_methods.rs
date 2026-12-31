@@ -281,6 +281,20 @@ impl<'a> Index<'a> {
                 followed,
             );
         }
+        // `JF.format(s)` behind `import ..JuliaFormatter as JF` or `const JF = JuliaFormatter`
+        if let Some(meant) = reference
+            .qualifier
+            .as_deref()
+            .and_then(|qualifier| self.julia_module_alias(file, qualifier))
+        {
+            let mut renamed = reference.clone();
+            renamed.qualifier = Some(meant.into());
+            let found = self.module_qualified(file, imports, &renamed, meant);
+            let outcome = found.unwrap_or(Outcome::Unresolved);
+            return self
+                .julia_methods(file, imports, &renamed, forms, &outcome, followed)
+                .or(Some(outcome));
+        }
         // `Structures.push!(s, 1)` names the package or module.
         let named = reference.qualifier.as_deref().map(|qualifier| {
             let module = qualifier.rsplit('.').next().unwrap_or(qualifier);
@@ -425,6 +439,33 @@ impl<'a> Index<'a> {
                     .map(|general| targets_of(&[general], Confidence::Inferred)),
             },
         }
+    }
+
+    /// The module of the project that a file calls by another name.
+    fn julia_module_alias(&self, file: u32, name: &str) -> Option<&'a str> {
+        if !is_identifier(name) || !self.module_symbols(name, FileType::Julia).is_empty() {
+            return None;
+        }
+        let facts = self.facts(file)?;
+        let imported = facts.imports.iter().find_map(|import| {
+            let own = import.alias.as_deref() == Some(name);
+            own.then(|| import.spec.as_str())
+        });
+        let meant = imported.or_else(|| {
+            let mut named = self.by_name.get(name)?.iter();
+            named.find_map(|&symbol| {
+                let record = &self.symbols[symbol as usize];
+                let own = record.kind == SymKind::Const
+                    && package(&self.input.files[record.file as usize].path)
+                        == package(&self.input.files[file as usize].path);
+                let signature: &'a str = record.signature.as_str();
+                own.then(|| signature.split_once('='))?
+                    .map(|(_, meant)| meant.trim())
+            })
+        })?;
+        let last = meant.trim_start_matches('.').rsplit('.').next()?;
+        let known = is_identifier(last) && !self.module_symbols(last, FileType::Julia).is_empty();
+        (known && last != name).then_some(last)
     }
 
     /// The type behind a constant that only gives it another name, and the parameters that the

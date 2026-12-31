@@ -2,7 +2,7 @@ language	corpus	pairs	found	exact_right	exact_wrong	inferred_right	inferred_wron
 apex	apex-mocks	4671	4671	4629	0	10	0	0	86
 apex	apex-recipes	2790	2790	2243	0	153	0	5	545
 blade	laravel.io	668	668	520	0	152	0	91	563
-c	lua	1587	1587	3331	0	40	0	9757	109
+c	lua	1587	1587	3331	0	40	0	9758	109
 cobol	cobol-programming-course	1036	1036	984	0	2	0	0	362
 cpp	leveldb	1157	1140	1971	0	773	2	4927	147
 csharp	eshoponweb	286	285	374	0	48	0	71	426

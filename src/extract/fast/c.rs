@@ -1215,7 +1215,8 @@ impl<'a> Skim<'a> {
                 }
             }
             "define" => self.define(index, rest, offset, blank)?,
-            "" if rest.trim().is_empty() => self.written.beyond = true,
+            // `#  // why` is a line without a directive.
+            "" if without_comments(rest).trim().is_empty() => self.written.beyond = true,
             "" => return Err(()),
             "undef" | "pragma" | "error" | "warning" | "line" | "ident" | "sccs" | "assert"
             | "unassert" => {
@@ -2004,7 +2005,13 @@ impl<'a> Skim<'a> {
         } else if next == self.pos && self.is_name(next) {
             // `unsigned word a`: the type names something, `unsigned a` declares it.
             let behind = next + 1;
-            if self.is_part(behind) && !is_macro_like(self.txt(behind)) || self.sign(behind, "*") {
+            // `(unsigned __int64)`, `Limits<unsigned __int64>`
+            let ends = [")", ">", ","].iter().any(|sign| self.sign(behind, sign));
+            let sized = ends && self.txt(next).starts_with('_');
+            if self.is_part(behind) && !is_macro_like(self.txt(behind))
+                || self.sign(behind, "*")
+                || sized
+            {
                 self.type_of(next);
                 self.pos = behind;
             }
@@ -2355,13 +2362,16 @@ impl<'a> Skim<'a> {
         }
         // Where the tokens end that the grammar takes for a template and the language compares.
         let mut compares = None;
+        let inside = self.angle;
         let found = self.attempt(|skim| {
             let joined = skim.deeper(Self::template_list)?;
             if typed {
                 return Ok(());
             }
             // `a < b >> 2`, `a < b || c > (d)`
-            if (skim.at(">") || skim.at("=") || skim.at("==")) && skim.glued(skim.pos) {
+            // `connect<&sort<int>>()` and `not_v<!is_v<Row>>` close the list around them.
+            let shifts = skim.at(">") && !inside;
+            if (shifts || skim.at("=") || skim.at("==")) && skim.glued(skim.pos) {
                 compares = Some(skim.pos + 2);
                 return Err(());
             }
@@ -2371,7 +2381,8 @@ impl<'a> Skim<'a> {
             }
             // `a < b > c` compares twice.
             let operand = match skim.class(skim.pos) {
-                Class::Sign => matches!(skim.txt(skim.pos), "~" | "!" | "="),
+                // `limit<Row> = 2;` sets a variable of a template.
+                Class::Sign => matches!(skim.txt(skim.pos), "~" | "!"),
                 Class::Operator | Class::Bad => false,
                 _ => true,
             };
@@ -2411,10 +2422,34 @@ impl<'a> Skim<'a> {
             });
             if typed.is_none() {
                 (self.angle, self.constraint) = (true, false);
-                let shape = self.assignment()?;
-                if self.at("...") {
-                    self.pos += 1;
-                }
+                let value = |skim: &mut Self| {
+                    let shape = skim.assignment()?;
+                    if skim.at("...") {
+                        skim.pos += 1;
+                    }
+                    let ends = skim.at(",") || skim.closes_angle();
+                    ends.then_some(shape).ok_or(())
+                };
+                let shape = match self.attempt(value) {
+                    Some(shape) => shape,
+                    // `enable_if<I < count<Row>::value, int>`: `I` is a number.
+                    None if self.is_name(first) && self.sign(first + 1, "<") => {
+                        let fresh = self.no_template.insert(first + 1);
+                        match self.attempt(value) {
+                            Some(shape) => {
+                                self.beyond();
+                                shape
+                            }
+                            None => {
+                                if fresh {
+                                    self.no_template.remove(&(first + 1));
+                                }
+                                return Err(());
+                            }
+                        }
+                    }
+                    None => return Err(()),
+                };
                 joined |= shape == Shape::Binary
                     && (first..self.pos).any(|index| {
                         self.sign(index, "&&")
@@ -2720,15 +2755,27 @@ impl<'a> Skim<'a> {
                 return true;
             }
         }
+        // `unsigned char z_const *rows`: no name stands between a built-in type and a star.
+        if self.sign(next, "*") && matches!(self.class(index - 1), Class::Primitive | Class::Size) {
+            return true;
+        }
         if !is_macro_like(self.txt(index)) {
             return false;
         }
+        // `bool ROW_CALL operator&&(..)`
+        if self.cpp && self.word_is(next, "operator") {
+            return true;
+        }
         if self.sign(next, "(") {
             next = self.behind_brackets(next);
-            return self.is_name(next) && !self.is_final(next);
+            // `int _load(int id) UNUSED {` and `int _load(int id) UNUSED;` name a function.
+            let marks = self.sign(next + 1, "{")
+                || self.sign(next + 1, ";") && is_macro_like(self.txt(next));
+            return self.is_name(next) && !self.is_final(next) && !marks;
         }
         if self.sign(next, "*") {
-            let abstracted = self.txt(index).starts_with("__") && self.sign(next + 1, ")");
+            // `(struct row FAR *) next`, `void copy(void FAR *, int)`
+            let abstracted = self.sign(next + 1, ")") || self.sign(next + 1, ",");
             return self.is_name(next + 1) || self.sign(next + 1, "*") || abstracted;
         }
         if !self.is_name(next) || self.is_final(next) {
@@ -3081,6 +3128,10 @@ impl<'a> Skim<'a> {
         self.pos += 1;
         let constraint = std::mem::replace(&mut self.constraint, true);
         loop {
+            // `requires !requires { typename Row::Key; };`
+            if self.eat("!") {
+                self.beyond();
+            }
             match self.class(self.pos) {
                 Class::Sign if self.at("(") => {
                     self.pos += 1;
@@ -3950,8 +4001,9 @@ impl<'a> Skim<'a> {
                 "public" | "private" | "protected" | "virtual"
             ) || sure && self.class(behind + 1) != Class::Number);
         if self.sign(behind, "{") || derives {
-            // `class Row final {`
-            return !self.is_final(next);
+            // `class Row final {`; `struct row next{1};` in a function declares a value.
+            let value = self.cpp && self.local && !sure && !derives;
+            return !self.is_final(next) && !value;
         }
         self.is_final(behind)
             || self.word_is(index - 1, "class")
@@ -4055,7 +4107,15 @@ impl<'a> Skim<'a> {
             // `ROWS(X)` writes several with their commas.
             let called = self.sign(self.pos - 1, ")");
             let turns = self.events.iter().any(|event| event.at == self.pos);
-            if self.pos != close && !called && !turns {
+            // `LAST = 4` and `OLD_NAME(4)` on the next line, which brings its comma.
+            let brought = self.is_name(self.pos)
+                && self.sign(self.pos + 1, "(")
+                && is_macro_like(self.txt(self.pos))
+                && self.on_new_line(self.pos);
+            if brought {
+                self.beyond();
+            }
+            if self.pos != close && !called && !turns && !brought {
                 return Err(());
             }
             if commas && !open.is_empty() {
@@ -4231,10 +4291,16 @@ impl<'a> Skim<'a> {
     /// Whether the macro at `start` and the word on the next line are two macros in a row.
     fn follows_macro(&self, start: usize) -> bool {
         let next = start + 1;
+        // `PUSH_WARNINGS` and `IGNORE("-Wall")` on the next line
+        let behind = if self.sign(next + 1, "(") {
+            self.behind_brackets(next + 1)
+        } else {
+            next + 1
+        };
         is_macro_like(self.txt(start))
             && self.is_name(next)
             && is_macro_like(self.txt(next))
-            && (self.on_new_line(next + 1) || self.sign(next + 1, "}"))
+            && (self.on_new_line(behind) || self.sign(behind, "}"))
     }
 
     /// `int a : 3, *b;`, `static const int limit = 5;`, `row *next() const { .. }`
@@ -4949,6 +5015,11 @@ impl<'a> Skim<'a> {
             Class::Qualifier if word == "__extension__" && self.word_is(start + 1, "typedef") => {
                 return self.typedef();
             }
+            Class::Qualifier if word == "__extension__" && self.word_is(start + 1, "using") => {
+                self.beyond();
+                self.pos += 1;
+                return self.using();
+            }
             Class::Storage if word == "inline" && self.word_is(start + 1, "namespace") => {
                 return self.namespace();
             }
@@ -5134,8 +5205,13 @@ impl<'a> Skim<'a> {
             let leads = place == Place::Block
                 && is_macro_like(self.txt(start))
                 && self.class(behind) == Class::Statement;
+            // `EXPORT extern template Row load(int);`
+            let exports = is_macro_like(self.txt(start))
+                && self.word_is(behind, "extern")
+                && self.word_is(behind + 1, "template");
             let lone = in_front
                 || leads
+                || exports
                 || is_macro_like(self.txt(start))
                     && fresh
                     && (another
@@ -5169,7 +5245,11 @@ impl<'a> Skim<'a> {
             Class::Name if self.is_final(behind) => None,
             Class::Name if !fresh => {
                 // `ROW_OF(a) b;` declares, `foreach(a) run(b);` calls.
-                let declares = !self.sign(behind + 1, "(") || place != Place::Block;
+                let changes = matches!(
+                    self.txt(behind + 1),
+                    "(" | "+=" | "-=" | "*=" | "/=" | "|=" | "&=" | "^=" | "++" | "--" | "->"
+                );
+                let declares = !changes || place != Place::Block;
                 (!declares).then(|| self.stray_macro())
             }
             Class::Qualifier if !fresh => None,
@@ -5659,6 +5739,7 @@ impl<'a> Skim<'a> {
             {
                 self.beyond();
             }
+            Shape::Template(_) if self.cpp => self.beyond(),
             Shape::Binary | Shape::Fixed | Shape::Text | Shape::Template(_) => return Err(()),
             // `++a = b` and `(row &)a = b` are errors to the grammar.
             Shape::Other | Shape::New(..) | Shape::TemplateScoped(..) => self.beyond(),
@@ -6159,7 +6240,12 @@ impl<'a> Skim<'a> {
         if self.is_name(name) {
             self.pos += 1;
             if self.at("<") && self.template_arguments(false)? {
-                return Ok(Shape::Member);
+                // `row.value<int>()` calls `value`.
+                return Ok(if self.at("(") {
+                    Shape::Field(start, dot, name)
+                } else {
+                    Shape::Member
+                });
             }
             if !self.at("::") {
                 return Ok(Shape::Field(start, dot, name));
@@ -6408,6 +6494,17 @@ impl<'a> Skim<'a> {
             }
             Class::Number | Class::Character | Class::Literal => {
                 self.pos += 1;
+                // `64 KB` with `#define KB *(1 << 10)`
+                let unit = self.is_name(self.pos)
+                    && self.txt(self.pos).len() > 1
+                    && self
+                        .txt(self.pos)
+                        .bytes()
+                        .all(|byte| byte.is_ascii_uppercase())
+                    && !self.on_new_line(self.pos);
+                if unit && self.class(index) == Class::Number && !self.objc {
+                    self.stray_macro()?;
+                }
                 self.joined_macros()?;
                 Ok(Shape::Fixed)
             }
@@ -7564,6 +7661,46 @@ mod differential_oracle {
                 "x.cc",
                 "class Row : public QObject {\n  Q_OBJECT\n public slots:\n  void run();\n};",
                 &[".Row Class", "Row.run Method"],
+            ),
+            (
+                "x.c",
+                "#  // no directive\nint f(void) { int a = 64 KB; return (4 MB) + a; }",
+                &[".f Fn"],
+            ),
+            (
+                "x.c",
+                "void f(void FAR *, int);\nint g(char z_const **a) { return *(int FAR *)a; }",
+                &[".f Fn", ".g Fn"],
+            ),
+            (
+                "x.c",
+                "static int _load(int a) UNUSED { return a; }\nenum row { A = 1\n OLD(A) };",
+                &["._load Fn", ".row Enum", ".A Const"],
+            ),
+            (
+                "x.cc",
+                "void f() { a.connect<&sort<int>>(); limit<int> = 2; struct row next{1}; }",
+                &[".f Fn"],
+            ),
+            (
+                "x.cc",
+                "template <typename T> struct Row : enable_if<I < count<T>::value, int> {};",
+                &[".Row Struct"],
+            ),
+            (
+                "x.cc",
+                "struct Row {\n  PUSH\n  IGNORE(\"-Wall\")\n  int id() { return 1; }\n};",
+                &[".Row Struct", "Row.id Method"],
+            ),
+            (
+                "x.cc",
+                "bool ROW_CALL operator&&(Row a, Row b);\nint a = f<unsigned __int64>();",
+                &[".operator&& Fn", ".a Var"],
+            ),
+            (
+                "x.cc",
+                "EXPORT extern template int load<int>(int);\nint g() { return 1; }",
+                &[".g Fn"],
             ),
         ];
         for (path, source, expected) in cases {

@@ -13,8 +13,44 @@ const ARGUMENTS: usize = 8;
 
 /// Adds one file-level identity with a line `byte<TAB>form,form` per telling call: `=Int64` for a
 /// known type, `@row` for a variable, `?` for anything else. `{2}` in front counts the type
+/// `import ..Shop as SH` calls the module `SH`, which the readers leave out.
+fn import_aliases(source: &str, facts: &mut Facts) {
+    if !source.contains(" as ") {
+        return;
+    }
+    for (at, line) in source.lines().enumerate() {
+        let Some(list) = line.trim_start().strip_prefix("import ") else {
+            continue;
+        };
+        let list = list.split('#').next().unwrap_or(list);
+        // `import Shop: sell as sold` renames a function.
+        if list.contains(": ") {
+            continue;
+        }
+        let line = at as u32 + 1;
+        for (module, alias) in list.split(',').filter_map(|part| part.split_once(" as ")) {
+            let (module, alias) = (module.trim(), alias.trim());
+            if !is_name(alias) || !is_name(module.rsplit('.').next().unwrap_or(module)) {
+                continue;
+            }
+            let mut known = facts.imports.iter_mut();
+            match known.find(|import| import.line == line && import.spec.as_str() == module) {
+                Some(import) => import.alias = Some(alias.into()),
+                None => facts.imports.push(crate::domain::facts::Import {
+                    spec: module.into(),
+                    alias: Some(alias.into()),
+                    line,
+                    ..crate::domain::facts::Import::default()
+                }),
+            }
+        }
+    }
+    super::engine::sort_imports(&mut facts.imports);
+}
+
 /// parameters of a call like `Table{Int, Row}(3)`; `!` alone marks a call of a local value.
 pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
+    import_aliases(source, facts);
     add_imported_names(source, facts);
     let deprecated = add_deprecated(source, spans, facts);
     let blocks = test_blocks(source);

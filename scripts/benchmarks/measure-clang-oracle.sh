@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Measure call precision and recall for C, C++ and Objective-C corpora against Apple/Clang ASTs (libclang).
-# Usage: scripts/benchmarks/measure-clang-oracle.sh CORPUS...
-#   CORPORA: pinned names in .cache/edge-baseline/roots.tsv (lua, leveldb,
-#   afnetworking).
+# Usage: scripts/benchmarks/measure-clang-oracle.sh CORPUS_OR_DIRECTORY...
+#   CORPUS: a pinned name in .cache/edge-baseline/roots.tsv (lua, leveldb, afnetworking), or the
+#   directory of a project; CLANG_FLAGS adds what its units need (-Isrc -DHAVE_CONFIG_H).
 #   Corpora are read from the verified source snapshots below .cache/corpus-snapshots/;
 #   translation units that do not parse cleanly with clang are skipped and listed. Objective-C
 #   units keep the messages clang resolves when a framework (UIKit, XCTest) is not installed.
@@ -14,7 +14,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && /bin/pwd -P)"
 readonly REPO_ROOT
-(( $# > 0 )) || { echo "usage: measure-clang-oracle.sh CORPUS..." >&2; exit 2; }
+(( $# > 0 )) || { echo "usage: measure-clang-oracle.sh CORPUS_OR_DIRECTORY..." >&2; exit 2; }
 for tool in clang python3 cargo; do
   command -v "${tool}" >/dev/null || { echo "measure-clang-oracle.sh: ${tool} is required" >&2; exit 1; }
 done
@@ -39,7 +39,11 @@ echo "evidence: ${WORK}" >&2
 printf 'corpus\tlanguage\tkind\tconfidence\tedges\tcorrect\tincorrect\tunknown\tprecision\n' > "${WORK}/summary.tsv"
 
 for corpus in "$@"; do
-  root="$(awk -F '\t' -v name="${corpus}" '$1 == name { print $4; exit }' .cache/edge-baseline/roots.tsv)"
+  root="${corpus}"
+  if [[ ! -d "${root}" ]]; then
+    root="$(awk -F '\t' -v name="${corpus}" '$1 == name { print $4; exit }' .cache/edge-baseline/roots.tsv)"
+  fi
+  corpus="$(basename "${corpus}")"
   [[ -n "${root}" && -d "${root}" ]] || { echo "measure-clang-oracle.sh: unknown corpus ${corpus}" >&2; exit 1; }
   edges="${WORK}/${corpus}.edges.tsv"
   SILPHSCOPE_DUMP_ROOT="${root}" SILPHSCOPE_DUMP_FILE="${edges}" \
@@ -304,6 +308,8 @@ def parse_flags(source, suffix):
         if (Path(root) / "include" / "leveldb").is_dir():
             flags += ["-DLEVELDB_PLATFORM_POSIX", "-DHAVE_FDATASYNC=1", "-DHAVE_FULLFSYNC=1",
                       "-DHAVE_O_CLOEXEC=1", "-DHAVE_UNISTD_H=1"]
+    for flag in os.environ.get("CLANG_FLAGS", "").split():
+        flags.append(f"-I{root}/{flag[2:]}" if flag.startswith("-I") else flag)
     for path, framework in search:
         flags += ["-F" + path] if framework else ["-isystem", path]
     return flags
