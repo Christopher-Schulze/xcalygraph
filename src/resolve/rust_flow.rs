@@ -411,7 +411,9 @@ impl<'x, 'a> RustFlow<'x, 'a> {
                 // `self.into_service()` in `impl<H: Handler> HandlerExt for H`.
                 let base = self.index.base[self.file as usize];
                 let around = reference.scope.filter(|_| qualifier == "self")?;
-                self.beside(name, base + around)
+                let method = self.beside(name, base + around)?;
+                rust_text::takes_self(self.index.header(method))
+                    .then(|| super::pick(&[method], Confidence::Inferred))
             })
     }
 
@@ -514,9 +516,9 @@ impl<'x, 'a> RustFlow<'x, 'a> {
             };
         }
         if qualifier == "Self"
-            && let Some(found) = self.beside(name, base + site.scope?)
+            && let Some(method) = self.beside(name, base + site.scope?)
         {
-            return Some(found);
+            return Some(super::pick(&[method], Confidence::Inferred));
         }
         if head == qualifier
             && matches!(before, Outcome::Unresolved | Outcome::Ambiguous)
@@ -593,26 +595,30 @@ impl<'x, 'a> RustFlow<'x, 'a> {
     }
 
     /// `Self::limits()` in `impl Float for f32`: the function of the same block.
-    fn beside(&self, name: &str, around: u32) -> Option<Outcome> {
+    fn beside(&self, name: &str, around: u32) -> Option<u32> {
         let symbols = &self.index.symbols;
+        let block = self.index.rust_trait_block(around)?;
         let owner = self.index.rust_owner(around)?;
         let named = self.index.by_name.get(owner).into_iter().flatten();
-        if named.copied().any(|id| symbols[id as usize].kind.is_type()) {
+        if named.copied().any(|id| symbols[id as usize].kind.is_type())
+            && !self.index.rust_owner_is_parameter(around, owner)
+        {
             return None;
         }
-        let block = self.index.rust_trait_of(around)?;
         let of_block = |method: &u32| {
             symbols[*method as usize].file == self.file
                 && symbols[*method as usize].kind.is_callable()
                 && self.index.rust_owner(*method) == Some(owner)
-                && self.index.rust_trait_of(*method) == Some(block)
+                && self.index.rust_trait_block(*method) == Some(block)
         };
-        let known = self.index.by_name.get(name)?.iter().copied();
-        let line = symbols[around as usize].line;
-        let nearest = known
-            .filter(of_block)
-            .min_by_key(|&method| symbols[method as usize].line.abs_diff(line))?;
-        Some(super::pick(&[nearest], Confidence::Inferred))
+        let mut methods = self
+            .index
+            .by_name
+            .get(name)?
+            .iter()
+            .copied()
+            .filter(of_block);
+        methods.next().filter(|_| methods.next().is_none())
     }
 
     /// `Inner::seed()` with one `type Inner = ..;` for each platform.
@@ -1148,7 +1154,8 @@ impl<'x, 'a> RustFlow<'x, 'a> {
                 Some(_) => format!(".{}{given}()", reference.name),
                 None => format!(".{}({given})", reference.name),
             };
-            self.behind_value(&mut Text::new(&call), receiver, site)
+            let on_self = reference.qualifier.as_deref() == Some("self");
+            self.behind_value(&mut Text::new(&call), receiver, site, on_self)
         })();
         if !self.limited.get() {
             self.called.borrow_mut().insert(byte, value.clone());
@@ -1176,7 +1183,7 @@ impl<'x, 'a> RustFlow<'x, 'a> {
                 let name = step.split('(').next()?;
                 let call = format!(".{name}({before}");
                 *self.asked.borrow_mut() = None;
-                self.behind_value(&mut Text::new(&call), value, site);
+                self.behind_value(&mut Text::new(&call), value, site, false);
                 let takes = self.asked.borrow_mut().take()?;
                 value = known(takes.get(place.parse::<usize>().ok()?)?.clone());
                 at += 2;
@@ -1185,7 +1192,8 @@ impl<'x, 'a> RustFlow<'x, 'a> {
             value = if at == 0 && value.is_none() {
                 self.value(step, site)
             } else {
-                self.behind_value(&mut Text::new(&format!(".{step}")), value, site)
+                let on_self = at == 1 && steps[0] == "self";
+                self.behind_value(&mut Text::new(&format!(".{step}")), value, site, on_self)
             };
             value.as_ref()?;
             at += 1;
@@ -1261,8 +1269,10 @@ impl<'x, 'a> RustFlow<'x, 'a> {
             let value = self.prefixed(text, site, literals)?;
             self.unary("not", value, site)
         } else {
+            let mut start = *text;
+            let on_self = start.eats("self") && start.starts(".");
             let value = self.atom(text, site, literals);
-            self.behind_value(text, value, site)
+            self.behind_value(text, value, site, on_self)
         }
     }
 
@@ -1312,8 +1322,10 @@ impl<'x, 'a> RustFlow<'x, 'a> {
         text: &mut Text<'_>,
         mut value: Option<String>,
         site: Site<'_>,
+        mut on_self: bool,
     ) -> Option<String> {
         loop {
+            let first_on_self = std::mem::take(&mut on_self);
             if text.eats("?") {
                 value = value.and_then(|value| self.unwrapped(&value));
             } else if text.starts("[") {
@@ -1356,8 +1368,20 @@ impl<'x, 'a> RustFlow<'x, 'a> {
                     }
                     return None;
                 }
-                value = value
-                    .and_then(|value| self.member(&value, name, named, &arguments.given, site));
+                value = value.and_then(|value| {
+                    self.member(&value, name, named, &arguments.given, site)
+                        .or_else(|| {
+                            // A bound describes the receiver but omits methods of this impl.
+                            let scope = site.scope.filter(|_| first_on_self)?;
+                            let method =
+                                self.beside(name, self.index.base[self.file as usize] + scope)?;
+                            let count = self.index.rust_parameter_count(method)?;
+                            if count != (arguments.given.len(), true) {
+                                return None;
+                            }
+                            self.result(method, Some(&value), named, &arguments.given, site)
+                        })
+                });
             } else {
                 return value.and_then(known);
             }

@@ -92,8 +92,14 @@ thread_local! {
 /// Line, type and first type argument of an `impl` header.
 pub(super) type ImplHeader = (u32, Name, Option<Name>);
 
-/// Line of the type, trait and type of `impl Shape for Row`.
-pub(super) type ImplTrait = (u32, Name, Name);
+/// The header of `impl Shape for Row` or `impl<T> Shape for T`.
+#[derive(PartialEq, Eq)]
+pub(super) struct ImplTrait {
+    pub line: u32,
+    pub name: Name,
+    pub owner: Name,
+    pub parameter: bool,
+}
 
 /// `Pin::new(&mut self.io).poll(cx)` runs the method of what is pinned.
 #[cfg(feature = "lang-rust")]
@@ -104,8 +110,7 @@ pub(super) fn is_pinned(reference: &Ref) -> bool {
 
 /// Whether the owner of a method is the type of a block: `ext::Row` or `Row`.
 fn same_owner(owner: &str, block: &str) -> bool {
-    let last = |path: &'_ str| path.rsplit("::").next().map(str::to_owned);
-    last(owner) == last(block)
+    owner.rsplit("::").next() == block.rsplit("::").next()
 }
 
 /// The `impl` blocks of a file that implement a trait.
@@ -120,10 +125,15 @@ pub(super) fn impl_traits(references: &[Ref]) -> Vec<ImplTrait> {
             let name = path.rsplit("::").next().unwrap_or(path);
             // The type of `impl Shape for [u8]` has no name.
             let owner = known.qualifier.unwrap_or_else(|| "".into());
-            (known.line, name.into(), owner)
+            ImplTrait {
+                line: known.line,
+                name: name.into(),
+                owner,
+                parameter: false,
+            }
         })
         .collect();
-    found.sort_unstable_by_key(|(line, ..)| *line);
+    found.sort_unstable_by_key(|block| block.line);
     found
 }
 
@@ -159,6 +169,10 @@ impl<'a> Index<'a> {
             return false;
         };
         let name = facts.symbols[scope as usize].owner.as_str();
+        // A blanket impl does not belong to an unrelated type named like its parameter.
+        if self.rust_owner_is_parameter(method, name) {
+            return false;
+        }
         if candidate.file == target.file
             && candidate.parent == target.parent
             && name == target.name.as_str()
@@ -183,15 +197,8 @@ impl<'a> Index<'a> {
         let Some(_guard) = DepthGuard::enter() else {
             return false;
         };
-        // The methods of an `impl` ask for one name: from around them its answer is kept once. Only
-        // `impl<T> Store for T` needs the parameters of the method.
-        let parameters = self.rust_generic_parameters.get(&(candidate.file, scope));
-        let around = if parameters.is_some_and(|names| names.iter().any(|it| **it == *name)) {
-            Some(scope)
-        } else {
-            (candidate.parent != NONE)
-                .then(|| candidate.parent - self.base[candidate.file as usize])
-        };
+        let around = (candidate.parent != NONE)
+            .then(|| candidate.parent - self.base[candidate.file as usize]);
         self.resolve_type(candidate.file, None, around, name)
             .is_some_and(|(types, _)| types.as_slice() == [owner])
     }
@@ -611,12 +618,8 @@ impl<'a> Index<'a> {
                 && self.file_type(symbol.file) == Some(FileType::Rust)
                 && (symbol.parent == NONE || !self.symbols[symbol.parent as usize].kind.is_type())
                 && self.rust_owner(member).is_some_and(|owner| {
-                    let scope = (symbol.file, member - self.base[symbol.file as usize]);
                     // `impl<M: Matcher> Matcher for &M` covers what satisfies the bound only.
-                    let parameter = self
-                        .rust_generic_parameters
-                        .get(&scope)
-                        .is_some_and(|names| names.iter().any(|name| **name == *owner));
+                    let parameter = self.rust_owner_is_parameter(member, owner);
                     let declared = self.by_name.get(owner).is_some_and(|named| {
                         named
                             .iter()
@@ -679,34 +682,80 @@ impl<'a> Index<'a> {
 
     /// The trait whose `impl` block holds a method; none for one of the type itself.
     pub(super) fn rust_trait_of(&self, method: u32) -> Option<&str> {
-        let (_, name, _) = self.rust_trait_block(method)?;
-        Some(name.as_str())
+        Some(self.rust_trait_block(method)?.name.as_str())
     }
 
     /// The type of a list in `impl Shape for [Row]`, whose methods have no owner.
     #[cfg(feature = "lang-rust")]
     pub(super) fn rust_list_owner(&self, method: u32) -> Option<&str> {
-        let (_, _, owner) = self.rust_trait_block(method)?;
+        let owner = &self.rust_trait_block(method)?.owner;
         owner.starts_with('[').then_some(owner.as_str())
     }
 
-    fn rust_trait_block(&self, method: u32) -> Option<&ImplTrait> {
+    /// An impl header has no symbol scope. Of names repeated in inline modules, use the
+    /// innermost declaration visible at the header, never one in a sibling module.
+    pub(super) fn rust_impl_type(
+        &self,
+        file: u32,
+        imports: &Imports,
+        header: &Ref,
+        name: &str,
+    ) -> Option<(Ids, Confidence)> {
+        let (mut types, confidence) = self.resolve_type(file, Some(imports), header.scope, name)?;
+        if types.len() > 1 && header.scope.is_none() && !name.contains("::") {
+            let parent_line = |&id: &u32| {
+                let symbol = &self.symbols[id as usize];
+                let Some(parent) = self.symbols.get(symbol.parent as usize) else {
+                    return Some(0);
+                };
+                if parent.file != file || parent.kind != SymKind::Mod {
+                    return Some(0);
+                }
+                (parent.line..=parent.end_line)
+                    .contains(&header.line)
+                    .then_some(parent.line)
+            };
+            let nearest = types.iter().filter_map(parent_line).max()?;
+            types.retain(|id| parent_line(id) == Some(nearest));
+        }
+        Some((types, confidence))
+    }
+
+    pub(super) fn rust_blanket_impl(&self, file: u32, header: &Ref) -> bool {
+        let Some(blocks) = self.rust_impl_traits.get(&file) else {
+            return false;
+        };
+        let at = blocks.partition_point(|block| block.line < header.line);
+        blocks.get(at).is_some_and(|block| {
+            block.line == header.line && block.parameter && Some(block.owner) == header.qualifier
+        })
+    }
+
+    pub(super) fn rust_owner_is_parameter(&self, method: u32, owner: &str) -> bool {
+        let file = self.symbols[method as usize].file;
+        let scope = method - self.base[file as usize];
+        self.rust_generic_parameters
+            .get(&(file, scope))
+            .is_some_and(|names| names.iter().any(|name| **name == *owner))
+    }
+
+    pub(super) fn rust_trait_block(&self, method: u32) -> Option<&ImplTrait> {
         let symbol = &self.symbols[method as usize];
         let owner = self.rust_owner(method)?;
         if owner.is_empty() && symbol.kind != SymKind::Method {
             return None;
         }
         let traits = self.rust_impl_traits.get(&symbol.file)?;
-        let behind = traits.partition_point(|(line, ..)| *line <= symbol.line);
+        let behind = traits.partition_point(|block| block.line <= symbol.line);
         let block = traits[..behind].last()?;
-        let (line, _, known) = block;
+        let known = &block.owner;
         // `impl Flat { .. }` behind `impl Shape for Row {}`.
         if !owner.is_empty() && !known.is_empty() && !same_owner(owner, known) {
             return None;
         }
         // Another `impl` starts between the trait and the method: `impl Row {`.
         let headers = self.rust_impl_arguments.get(&symbol.file)?;
-        let from = headers.partition_point(|(known, ..)| known < line);
+        let from = headers.partition_point(|(known, ..)| *known < block.line);
         let mut lines = headers[from..]
             .iter()
             .take_while(|(known, ..)| *known <= symbol.line)
@@ -714,7 +763,11 @@ impl<'a> Index<'a> {
             .map(|(line, ..)| *line);
         // `impl From<&Row> for Row` names the type twice on its line.
         let first = lines.next();
-        lines.all(|line| Some(line) == first).then_some(block)
+        // A type parameter cannot have an inherent impl. In `impl<T> Ext for T`
+        // a second `T` in `where T: Read` still belongs to the same header.
+        (lines.all(|line| Some(line) == first)
+            || block.parameter && self.rust_owner_is_parameter(method, owner))
+        .then_some(block)
     }
 
     /// Method `name` of these traits with those of their implementations, unless they are many.
@@ -806,7 +859,7 @@ impl<'a> Index<'a> {
             })
     }
 
-    fn rust_parameter_count(&self, symbol: u32) -> Option<(usize, bool)> {
+    pub(super) fn rust_parameter_count(&self, symbol: u32) -> Option<(usize, bool)> {
         super::known::declared(&COUNTS, self.generation, symbol, || {
             #[cfg(feature = "lang-rust")]
             let count = super::rust_text::parameter_count(self.header(symbol));

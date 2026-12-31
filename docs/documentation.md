@@ -635,6 +635,7 @@ A Rust call through a path reaches the `impl` that its first argument or its typ
 - One of the type itself comes before one that a trait gives, if both take as many arguments. A function that cannot take the number of arguments is never a target; Rust leaves none out.
 - `impl Call<Head>` and `impl Call<Body>` have methods of their own; the type argument of the receiver chooses, also when a macro makes `Head` and no symbol exists. A receiver with an open argument keeps all of them, inferred.
 - A method of a trait reaches the declaration and its implementations, those for types of the language included (`impl Shape for u8`); a method of the same name in an `impl` without a trait is none of them.
+- In `impl<T> Ext for T where T: Read`, the repeated `T` belongs to the same header. A call such as `self.pack().finish()` can reach the unique `pack` in that block and follow its declared result to `finish`. Both links are inferred. An unrelated type named `T` does not acquire the methods of the block.
 - Functions of one name that differ by the build (`#[cfg(unix)] pub use unix::*;`) are all targets, inferred. A re-export of another crate beside one of the project proves nothing.
 - A module and a function can share a name (`use crate::wrap; wrap(1)`, `ast::visit(ast)`): in front of `::` stands the module, a call means the function. A struct with named fields is never called.
 - A receiver that is known to be of the language or its library (`text.len().max(1)`) never reaches a method of a type of the project by its name alone.

@@ -12,3 +12,4 @@ mod made;
 mod picked;
 mod opened;
 mod prim;
+mod blanket;

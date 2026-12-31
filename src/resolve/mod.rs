@@ -164,7 +164,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 356;
+pub const RESOLVE_VERSION: u32 = 357;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -804,10 +804,7 @@ impl<'a> Index<'a> {
                 names.any(|name| !name.token().starts_with(|ch: char| ch.is_ascii_digit()))
             });
             rust_named_fields.extend(named.map(|field| (file as u32, field.owner)));
-            let traits = rust::impl_traits(&references);
-            #[cfg(feature = "lang-rust")]
-            rust_implemented.extend(traits.iter().map(|(_, name, owner)| (*name, *owner)));
-            rust_impl_traits.insert(file as u32, traits);
+            let mut traits = rust::impl_traits(&references);
             rust_impl_arguments.insert(file as u32, headers);
             for (index, reference) in references.iter().enumerate() {
                 let Some(scope) = reference.scope else {
@@ -832,6 +829,18 @@ impl<'a> Index<'a> {
                             bounds.push((parameter.into(), reference.name.as_str().into()));
                         }
                     } else {
+                        // The reader repeats the impl parameters for each method. Mark the
+                        // header here so empty impls never scan ahead to the next method.
+                        let method = &surface.symbols[scope as usize];
+                        if method.owner == reference.name {
+                            let behind = traits.partition_point(|block| block.line <= method.line);
+                            if let Some(block) = traits[..behind].last_mut()
+                                && block.line <= reference.line
+                                && block.owner == reference.name
+                            {
+                                block.parameter = true;
+                            }
+                        }
                         rust_generic_parameters
                             .entry(key)
                             .or_default()
@@ -839,6 +848,14 @@ impl<'a> Index<'a> {
                     }
                 }
             }
+            #[cfg(feature = "lang-rust")]
+            rust_implemented.extend(
+                traits
+                    .iter()
+                    .filter(|block| !block.parameter)
+                    .map(|block| (block.name, block.owner)),
+            );
+            rust_impl_traits.insert(file as u32, traits);
         }
         let mut base = Vec::with_capacity(input.files.len());
         let symbol_total = input
@@ -3456,6 +3473,13 @@ impl<'a> Index<'a> {
                 } else {
                     symbol.owner.to_string()
                 };
+                if self.file_type(file) == Some(FileType::Rust)
+                    && self.rust_owner_is_parameter(self.base[file as usize] + local, &owner)
+                {
+                    return self
+                        .rust_owner_bound(file, Some(local), &owner)
+                        .filter(|types| !types.is_empty());
+                }
                 if let Some(types) = self
                     .resolve_type(file, None, None, &owner)
                     .map(|(types, _)| types)
@@ -4015,8 +4039,11 @@ impl<'a> Index<'a> {
                 && let Some(method) = self.symbols.get(source as usize)
                 && method.line > reference.line
             {
+                let generic = self
+                    .rust_owner(source)
+                    .is_some_and(|name| self.rust_owner_is_parameter(source, name));
                 source = match self.owner_type(file, reference.scope).as_deref() {
-                    Some(&[owner]) => owner,
+                    Some(&[owner]) if !generic => owner,
                     _ => file_node,
                 };
                 // Extraction repeats the bound for each method, at the byte of the method.
@@ -4288,9 +4315,10 @@ impl<'a> Index<'a> {
                                     || self
                                         .resolve_type(file, Some(imports), None, target)
                                         .is_none()
+                                    || self.rust_blanket_impl(file, reference)
                             }) =>
                     {
-                        self.resolve_type(file, Some(imports), reference.scope, &reference.name)
+                        self.rust_impl_type(file, imports, reference, &reference.name)
                             .map_or(Outcome::Unresolved, |(targets, confidence)| {
                                 Outcome::Targets(
                                     targets.into_iter().map(|id| (id, confidence)).collect(),
@@ -11658,12 +11686,20 @@ impl<'a> Index<'a> {
                     }
                     continue;
                 };
-                let types = self.resolve_type(file, Some(&imports[file as usize]), None, qualifier);
-                let Some((traits, confidence)) =
-                    self.resolve_type(file, Some(&imports[file as usize]), None, &reference.name)
-                else {
+                let rust = self.file_type(file) == Some(FileType::Rust);
+                let resolve = |name: &str| {
+                    let imports = &imports[file as usize];
+                    if rust {
+                        self.rust_impl_type(file, imports, reference, name)
+                    } else {
+                        self.resolve_type(file, Some(imports), None, name)
+                    }
+                };
+                let Some((traits, confidence)) = resolve(&reference.name) else {
                     continue;
                 };
+                let types = resolve(qualifier)
+                    .filter(|_| !rust || !self.rust_blanket_impl(file, reference));
                 // A name that only some type of the project shares says nothing about `R`.
                 if self.file_type(file) == Some(FileType::Rust)
                     && confidence == Confidence::Exact
