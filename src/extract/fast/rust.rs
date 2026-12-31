@@ -3589,9 +3589,12 @@ impl<'a> Parser<'a> {
     /// Engine `operator_call`: the operator of `count` tokens applied to the tokens of `operand`.
     fn emit_operator(&mut self, operator: usize, count: usize, (start, end): (usize, usize)) {
         let text = self.text_of(self.byte_of(operator), self.end_of(operator + count - 1));
-        let Some(method) = crate::domain::rust_text::operator_method(text) else {
-            return;
-        };
+        if let Some(method) = crate::domain::rust_text::operator_method(text) {
+            self.emit_operator_call(operator, method, (start, end));
+        }
+    }
+
+    fn emit_operator_call(&mut self, operator: usize, method: &str, (start, end): (usize, usize)) {
         let operand = self.text_of(self.byte_of(start), self.end_of(end - 1));
         if operand.len() > QUALIFIER_BUDGET {
             return;
@@ -3619,7 +3622,21 @@ impl<'a> Parser<'a> {
             match byte {
                 b'-' | b'!' | b'*' => {
                     self.bump()?;
-                    let (_, _, end) = self.parse_prefix(no_struct)?;
+                    let (value, start, end) = self.parse_prefix(no_struct)?;
+                    let operand = match value {
+                        Atom::Other => None,
+                        _ => self.operand(&value, start, end),
+                    };
+                    let sign = self.text_of(self.byte_of(first), self.end_of(first));
+                    if let Some(operand) = operand
+                        && let Some(method) = crate::domain::rust_text::prefix_method(sign)
+                    {
+                        self.emit_operator_call(first, method, operand);
+                    }
+                    // `*total += part`
+                    self.borrowed = operand
+                        .filter(|_| byte == b'*' && !matches!(value, Atom::Try(_)))
+                        .map(|(start, end)| Borrowed { first, start, end });
                     return Some((Atom::Other, first, end));
                 }
                 b'&' => {
@@ -7416,7 +7433,8 @@ impl<'a> Parser<'a> {
             let is_builtin = raw.qualifier.is_none() && (self.hooks.builtin)(&raw.name);
             let is_macro_identity = raw.identity.as_deref() == Some("rust:macro");
             let is_local = local_functions.contains(&(raw.name, is_macro_identity));
-            let rebound = kind == RefKind::Type && rebound_types.contains(raw.name.as_str());
+            let rebound = matches!(kind, RefKind::Type | RefKind::Value)
+                && rebound_types.contains(raw.name.as_str());
             if is_builtin && !is_local && !rebound {
                 continue;
             }

@@ -69,7 +69,8 @@ pub struct JsTables {
 #[derive(Debug, Default)]
 struct DenoMap {
     unknown: bool,
-    keys: Vec<String>,
+    /// Names and what they lead to.
+    keys: Vec<(String, String)>,
 }
 
 /// One project config with its `extends` chain applied.
@@ -496,7 +497,8 @@ pub fn tables(
                         if link == "deno_unproven" {
                             map.unknown = true;
                         } else if let Some(key) = link.strip_prefix("deno_key=") {
-                            map.keys.push(key.to_owned());
+                            let (key, target) = key.split_once('\t').unwrap_or((key, ""));
+                            map.keys.push((key.to_owned(), target.to_owned()));
                         }
                     }
                 }
@@ -641,12 +643,13 @@ impl JsTables {
         loop {
             if self.deno_maps.get(dir).is_some_and(|map| {
                 map.unknown
-                    || map.keys.iter().any(|key| {
-                        key == spec
+                    || map.keys.iter().any(|(key, target)| {
+                        let named = key == spec
                             || (spec.starts_with('.') && key.starts_with(['.', '/']))
-                            || spec
-                                .strip_prefix(key.as_str())
-                                .is_some_and(|suffix| key.ends_with('/') || suffix.starts_with('/'))
+                            || spec.strip_prefix(key.as_str()).is_some_and(|suffix| {
+                                key.ends_with('/') || suffix.starts_with('/')
+                            });
+                        named && !self.leads_to_own_package(path, spec, dir, target)
                     })
             }) {
                 return true;
@@ -656,6 +659,36 @@ impl JsTables {
             }
             dir = parent_dir(dir);
         }
+    }
+
+    /// Whether a map of Deno in `dir` leads `spec` to the package around `path` itself: to its
+    /// published form (`"hono": "jsr:@hono/hono@^4"`) or to a file that its `exports` name
+    /// (`"axios": "../dist/esm/axios.js"`).
+    fn leads_to_own_package(&self, path: &str, spec: &str, dir: &str, target: &str) -> bool {
+        let package = package_name(spec);
+        let mut around = self.packages.iter().filter(|(name, _, folder)| {
+            let inside = path.strip_prefix(folder.as_str());
+            *name == package && (folder.is_empty() || inside.is_some_and(|it| it.starts_with('/')))
+        });
+        let Some((_, _, folder)) = around.next() else {
+            return false;
+        };
+        if let Some(published) = target
+            .strip_prefix("jsr:")
+            .or_else(|| target.strip_prefix("npm:"))
+        {
+            let published = package_name(published.trim_start_matches('/'));
+            // The version stands behind the last `@`, a scope in front.
+            let bare = published.rfind('@').filter(|&at| at > 0);
+            let bare = bare.map_or(published.as_str(), |at| &published[..at]);
+            return bare.rsplit('/').next() == package.rsplit('/').next();
+        }
+        let target = normalize(&join(dir, target));
+        let exports = self.exports.get(&package).into_iter().flatten();
+        folder.len() < target.len()
+            && exports
+                .flat_map(|export| &export.alias.targets)
+                .any(|it| *it == target)
     }
 
     /// The config answering for `path`: the nearest ancestor config; with `references`, the

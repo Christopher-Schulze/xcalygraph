@@ -822,6 +822,15 @@ pub(super) fn is_standard(name: &str) -> bool {
     )
 }
 
+/// `key` and `row` of `key).or_insert(row`, which stands behind `rows.entry(`; `_` for what
+/// `or_default()` and its like put in.
+pub(super) fn entered(text: &str) -> Option<(&str, &str)> {
+    let (key, rest) = text.split_once(".or_")?;
+    let key = key.trim_end().strip_suffix(')')?.trim();
+    let row = rest.strip_prefix("insert(").map(str::trim);
+    Some((key, row.filter(|row| !row.is_empty()).unwrap_or("_")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

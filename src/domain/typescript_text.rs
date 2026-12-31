@@ -107,6 +107,25 @@ pub fn member_type<'a>(object: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
+/// The method `key` of the object type `{ key(row: Row): Page }` as `(row: Row) => Page`.
+#[cfg(feature = "lang-typescript")]
+pub fn member_function(object: &str, key: &str) -> Option<String> {
+    let body = object.trim().strip_prefix('{')?.strip_suffix('}')?;
+    let members = split(body, b';').into_iter();
+    members
+        .flat_map(|member| split(member, b','))
+        .find_map(|member| {
+            let rest = member.trim().strip_prefix(key)?.trim_start();
+            let rest = rest.strip_prefix('?').unwrap_or(rest);
+            if !rest.starts_with('(') {
+                return None;
+            }
+            let end = top_level(rest, b':').next().unwrap_or(rest.len());
+            let result = rest.get(end + 1..).unwrap_or("void").trim();
+            Some(format!("{} => {result}", rest[..end].trim_end()))
+        })
+}
+
 /// Positions of `wanted` outside brackets and string literals; `=>` is no `=`.
 fn top_level(text: &str, wanted: u8) -> impl Iterator<Item = usize> + '_ {
     let bytes = text.as_bytes();

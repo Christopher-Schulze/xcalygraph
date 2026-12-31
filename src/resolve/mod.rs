@@ -164,7 +164,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 353;
+pub const RESOLVE_VERSION: u32 = 354;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -325,7 +325,8 @@ struct Index<'a> {
         feature = "lang-csharp",
         feature = "lang-dart",
         feature = "lang-kotlin",
-        feature = "lang-swift"
+        feature = "lang-swift",
+        feature = "lang-rust"
     ))]
     written_fields: std::sync::OnceLock<HashMap<(u32, &'a str), &'a str>>,
     by_cics: std::sync::OnceLock<HashMap<String, Ids>>,
@@ -1132,7 +1133,8 @@ impl<'a> Index<'a> {
                 feature = "lang-csharp",
                 feature = "lang-dart",
                 feature = "lang-kotlin",
-                feature = "lang-swift"
+                feature = "lang-swift",
+                feature = "lang-rust"
             ))]
             written_fields: std::sync::OnceLock::new(),
             by_cics: std::sync::OnceLock::new(),
@@ -3914,6 +3916,21 @@ impl<'a> Index<'a> {
             for import in &facts.imports {
                 let handed = import.reexport && !import.spec.is_empty();
                 let mut scope = None;
+                // `use walk::State::*` uses the enum whose variants it names.
+                if import.names.iter().any(|name| name == "*")
+                    && let Some((path, name)) = import.spec.rsplit_once("::")
+                    && name.starts_with(|ch: char| ch.is_ascii_uppercase())
+                {
+                    references.push(Ref {
+                        kind: RefKind::Type,
+                        name: name.into(),
+                        qualifier: Some(path.into()),
+                        scope: *scope.get_or_insert_with(|| enclosing_item(facts, import.line)),
+                        line: import.line,
+                        byte: facts::NO_BYTE,
+                        arity: facts::NO_ARITY,
+                    });
+                }
                 for name in &import.names {
                     let kind = if name.starts_with(|ch: char| ch.is_ascii_uppercase()) {
                         RefKind::Type
@@ -3928,6 +3945,25 @@ impl<'a> Index<'a> {
                         qualifier: (!import.spec.is_empty())
                             .then(|| Name::new(import.spec.as_str())),
                         scope: *scope.get_or_insert_with(|| enclosing_item(facts, import.line)),
+                        line: import.line,
+                        byte: facts::NO_BYTE,
+                        arity: facts::NO_ARITY,
+                    });
+                }
+            }
+        }
+        if self.is_ecmascript(file) {
+            // `export { load as open } from './rows'` uses `load`.
+            for import in facts.imports.iter().filter(|import| import.reexport) {
+                let Some(alias) = import.alias.filter(|_| !import.spec.is_empty()) else {
+                    continue;
+                };
+                if import.names.iter().any(|name| name != "*") {
+                    references.push(Ref {
+                        kind: RefKind::Value,
+                        name: alias,
+                        qualifier: None,
+                        scope: None,
                         line: import.line,
                         byte: facts::NO_BYTE,
                         arity: facts::NO_ARITY,
@@ -4655,6 +4691,15 @@ impl<'a> Index<'a> {
                 && reference.qualifier.is_some()
                 && (!matches!(outcome, Outcome::Targets(..)) || flow.is_newer(reference))
                 && let Some(found) = flow.outcome(reference)
+            {
+                outcome = found;
+            }
+            // `result.map_err(S::Error::config)`
+            #[cfg(feature = "lang-rust")]
+            if let Some(flow) = &rust_flow
+                && reference.kind == RefKind::Value
+                && !matches!(outcome, Outcome::Targets(..))
+                && let Some(found) = flow.path_value(reference)
             {
                 outcome = found;
             }
@@ -10441,6 +10486,47 @@ impl<'a> Index<'a> {
         }
     }
 
+    /// The written type of the parameter `position` of a function.
+    fn typescript_parameter(&self, callee: u32, position: usize) -> Option<String> {
+        let callee_file = self.symbols[callee as usize].file;
+        let facts = self.facts(callee_file)?;
+        let local = callee - self.base[callee_file as usize];
+        let mut params: Vec<&Binding> = facts
+            .bindings
+            .iter()
+            .filter(|candidate| {
+                candidate.scope == Some(local)
+                    && !candidate.name.is_empty()
+                    && candidate.value_byte != facts::NO_BYTE
+            })
+            .collect();
+        params.sort_by_key(|candidate| candidate.value_byte);
+        // A name inside a function-type annotation starts before the end of that
+        // annotation (the owner's visibility start): skip it in the parameter count.
+        let mut outer: Vec<&&Binding> = Vec::new();
+        let mut covered = 0u32;
+        for candidate in &params {
+            if candidate.value_byte < covered {
+                continue;
+            }
+            if let Some(visibility) = &candidate.visibility {
+                covered = visibility.start;
+            }
+            outer.push(candidate);
+        }
+        if let Some(selected) = outer.get(position) {
+            return Some(selected.type_name.to_string());
+        }
+        // A declaration without a body has its parameters in its signature alone.
+        let symbol = &self.symbols[callee as usize];
+        let (_, list) = self.header(callee).split_once(symbol.name.as_str())?;
+        let open = list.find('(')?;
+        if list[open..].contains('…') {
+            return None;
+        }
+        typescript_function_parameter(&list[open..], position)
+    }
+
     /// Type of an untyped callback parameter from the callee's declared signature:
     /// extraction links the parameter to the call as `{chain},#arg{N}x{P}` (TASK 263).
     /// The Nth parameter of the callee is selected in byte order, skipping the names
@@ -10518,33 +10604,9 @@ impl<'a> Index<'a> {
             callees.first()?.0
         };
         let callee_file = self.symbols[callee as usize].file;
-        let facts = self.facts(callee_file)?;
         let local = callee - self.base[callee_file as usize];
-        let mut params: Vec<&Binding> = facts
-            .bindings
-            .iter()
-            .filter(|candidate| {
-                candidate.scope == Some(local)
-                    && !candidate.name.is_empty()
-                    && candidate.value_byte != facts::NO_BYTE
-            })
-            .collect();
-        params.sort_by_key(|candidate| candidate.value_byte);
-        // A name inside a function-type annotation starts before the end of that
-        // annotation (the owner's visibility start): skip it in the parameter count.
-        let mut outer: Vec<&&Binding> = Vec::new();
-        let mut covered = 0u32;
-        for candidate in &params {
-            if candidate.value_byte < covered {
-                continue;
-            }
-            if let Some(visibility) = &candidate.visibility {
-                covered = visibility.start;
-            }
-            outer.push(candidate);
-        }
-        let selected = outer.get(arg)?;
-        let inner = typescript_function_parameter(&selected.type_name, param)?;
+        let selected = self.typescript_parameter(callee, arg)?;
+        let inner = typescript_function_parameter(&selected, param)?;
         #[cfg(feature = "lang-typescript")]
         if let Some(first) = first
             && let Some(types) =

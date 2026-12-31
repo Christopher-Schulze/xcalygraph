@@ -583,7 +583,11 @@ pub fn operator_call(
     {
         return None;
     }
-    crate::domain::rust_text::operator_method(operator.utf8_text(source).ok()?)
+    let sign = operator.utf8_text(source).ok()?;
+    match expression.kind() {
+        "unary_expression" => crate::domain::rust_text::prefix_method(sign),
+        _ => crate::domain::rust_text::operator_method(sign),
+    }
 }
 
 /// Walks from a pattern name to the value its pattern takes apart, collecting the steps between.

@@ -237,7 +237,7 @@ impl<'s> Reader<'s, '_> {
         self.is_name(at).then_some(at)
     }
 
-    fn opening(&self, close: usize) -> Option<usize> {
+    pub(super) fn opening(&self, close: usize) -> Option<usize> {
         const LONGEST: usize = 256;
         let mut depth = 0_usize;
         for at in (close.saturating_sub(LONGEST)..=close).rev() {

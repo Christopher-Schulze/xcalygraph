@@ -42,6 +42,8 @@ enum Held<'a> {
     Applied(u32, Given),
     /// `(id: number) => Row`
     Function(Written<'a>),
+    /// A declared function or method, and what the type parameters around it stand for.
+    Callable(u32, Given),
     /// `typeof Row`, `new () => Row`: what makes objects.
     Maker(Box<Held<'a>>),
     Container(Written<'a>),
@@ -83,6 +85,7 @@ impl Held<'_> {
             Held::Maker(made) => Held::Maker(Box::new(made.kept())),
             Held::Code(code) => Held::Code(code),
             Held::Function(written) => Held::Function(written.kept()),
+            Held::Callable(symbol, given) => Held::Callable(symbol, given),
             Held::Container(written) => Held::Container(written.kept()),
             Held::List(element) => Held::List(Box::new(element.kept())),
             Held::Parts(parts) => {
@@ -217,7 +220,10 @@ fn part(text: &str, step: Step<'_>) -> Option<String> {
                 value.to_owned()
             }
             (Container::Object(object), name, false) => {
-                typescript_text::member_type(object, name)?.to_owned()
+                match typescript_text::member_type(object, name) {
+                    Some(declared) => declared.to_owned(),
+                    None => typescript_text::member_function(object, name)?,
+                }
             }
             _ => return None,
         },
@@ -333,6 +339,13 @@ impl<'a> Index<'a> {
         }
         let mut types = Ids::new();
         for &arm in &arms {
+            // `Store | Promise<Store>`
+            let arm = computed(arm)
+                .filter(|(name, _)| *name != "ReturnType")
+                .map_or(arm, |(_, inner)| inner);
+            // `Raw | (Partial<Raw> & Heads)`
+            let bracket = arm.strip_prefix('(').and_then(|it| it.strip_suffix(')'));
+            let arm = bracket.map_or(arm, str::trim);
             // `string | Store`: only the store has members of the project.
             if PRIMITIVES.contains(&arm) {
                 continue;
@@ -575,7 +588,7 @@ impl<'a> Index<'a> {
                 (method == "then" && position == 0 && self.members(*class, method).is_empty())
                     .then(|| held.clone())
             }
-            Held::Function(_) | Held::Maker(_) | Held::Code(_) => None,
+            Held::Function(_) | Held::Callable(..) | Held::Maker(_) | Held::Code(_) => None,
             _ => (position == 0).then(|| held.clone()),
         }
     }
@@ -614,9 +627,23 @@ impl<'a> Index<'a> {
                 _ => {}
             }
         }
+        if step.name == facts::STEP_RESULT {
+            return self.run_held(held, false);
+        }
+        if step.name == facts::STEP_CONSTRUCTOR {
+            let class = *held.types()?.first()?;
+            let constructor = *self.members(class, "constructor").first()?;
+            return Some(Held::Callable(constructor, None));
+        }
+        if let Some(position) = step.name.strip_prefix(facts::STEP_PARAMETER)
+            && !matches!(held, Held::Function(_))
+        {
+            return self.declared_parameter(&held, position.parse().ok()?);
+        }
         let (types, given) = match held {
             Held::Types(types) => (types, None),
             Held::Applied(class, given) => (smallvec::smallvec![class], given),
+            Held::Callable(..) => return None,
             Held::Code(code) => {
                 let value = self.code_member(&code, step.name)?;
                 return if step.call {
@@ -729,6 +756,17 @@ impl<'a> Index<'a> {
                         given: self.given_above(part, &given, owner),
                     });
                 }
+                // `serve.open` names the method.
+                let method = self.members(part, step.name).first().copied();
+                if let Some(method) =
+                    method.filter(|&it| self.symbols[it as usize].kind.is_callable())
+                {
+                    let owner = self.symbols[method as usize].parent;
+                    return Some(Held::Callable(
+                        method,
+                        self.given_above(part, &given, owner),
+                    ));
+                }
             }
             let member = self.members(part, step.name).first().copied();
             let result = member.and_then(|it| Some((it, *self.returns.get(&it)?)));
@@ -830,10 +868,57 @@ impl<'a> Index<'a> {
         {
             return Some(held);
         }
-        match self.receiver_type(file, imports, reference, &[step.name]) {
-            Receiver::Known(types, _) => Some(self.held_types(types)),
-            _ => None,
+        if let Receiver::Known(types, _) =
+            self.receiver_type(file, imports, reference, &[step.name])
+        {
+            return Some(self.held_types(types));
         }
+        let call = receiver_call(step.name, reference.scope, reference.line, reference.byte);
+        let Outcome::Targets(callees, _) = self.resolve_ref(file, imports, &call) else {
+            return None;
+        };
+        let &(callee, _) = callees.first()?;
+        let symbol = &self.symbols[callee as usize];
+        symbol
+            .kind
+            .is_callable()
+            .then_some(Held::Callable(callee, None))
+    }
+
+    /// The type of the parameter `position` of a function, or of an interface that is called.
+    fn declared_parameter(&self, held: &Held<'a>, position: usize) -> Option<Held<'a>> {
+        let (class, given) = match held {
+            Held::Callable(callee, given) => {
+                let file = self.symbols[*callee as usize].file;
+                let scope = Some(*callee - self.base[file as usize]);
+                let text = self.typescript_parameter(*callee, position)?;
+                return self.held(Written {
+                    text: text.into(),
+                    file,
+                    scope,
+                    given: given.clone(),
+                });
+            }
+            Held::Types(types) => {
+                let class = *types.first()?;
+                (class, self.default_arguments(class, Vec::new()))
+            }
+            Held::Applied(class, given) => (*class, given.clone()),
+            _ => return None,
+        };
+        let file = self.symbols[class as usize].file;
+        // The first signature whose parameter is known decides.
+        facts::CALL_SIGNATURES.iter().find_map(|name| {
+            let written = *self.field_types.get(&(class, *name))?;
+            let (parameters, _) = typescript_text::function_type(written)?;
+            let text = super::typescript_function_parameter(parameters, position)?;
+            self.held(Written {
+                text: text.into(),
+                file,
+                scope: Some(class - self.base[file as usize]),
+                given: given.clone(),
+            })
+        })
     }
 
     fn held_by_binding(
@@ -1290,6 +1375,15 @@ impl<'a> Index<'a> {
             }
             // `api.Row.init()` of `export const Row: Maker<Row>`
             let named = receiver_call(&path, reference.scope, reference.line, reference.byte);
+            // `api.serve({ open(row) {} })`: the function that is called.
+            let taken = steps.get(at + 1);
+            if taken.is_some_and(|step| step.name.starts_with(facts::STEP_PARAMETER))
+                && let Outcome::Targets(targets, _) = self.resolve_ref(file, imports, &named)
+                && let Some(&(callee, _)) = targets.first()
+                && self.symbols[callee as usize].kind.is_callable()
+            {
+                return Some((Held::Callable(callee, None), &steps[at + 1..]));
+            }
             let named = Ref {
                 kind: facts::RefKind::Value,
                 ..named

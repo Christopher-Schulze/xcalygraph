@@ -2,6 +2,7 @@ file:index.js -imports-> file:lib/suite.js @4
 file:index.js -uses-> index.Runner @3
 file:lib/clone.js -uses-> lib/clone.clone @1
 file:lib/decoy.js -uses-> lib/decoy.Decoy @17
+file:lib/decoy.js -uses-> lib/decoy.JSON @17
 file:lib/log.js -uses-> lib/log.Log @8
 file:main.js -imports-> file:lib/clone.js @1
 file:main.js -imports-> file:lib/log.js @2

@@ -562,6 +562,39 @@ impl<'x, 'a> RustFlow<'x, 'a> {
         Some(Outcome::Targets(found, confidence))
     }
 
+    /// The function that a path names without a call: `S::Error::config`, `io::Error::message` of
+    /// a trait of the project, `Data::from_path` with one form per platform.
+    pub(super) fn path_value(&self, reference: &Ref) -> Option<Outcome> {
+        let qualifier = reference.qualifier.as_deref()?;
+        if !rust_text::is_path(qualifier) || !qualifier.contains(char::is_uppercase) {
+            return None;
+        }
+        if let Some(found) = self.path_outcome(reference, &Outcome::Unresolved)
+            && matches!(found, Outcome::Targets(..))
+        {
+            return Some(found);
+        }
+        let site = Site {
+            scope: reference.scope,
+            line: reference.line,
+            byte: reference.byte,
+            names: None,
+        };
+        let value = self.plain(qualifier, self.here(site), 0);
+        match class_of(&value) {
+            Some(class) => self.found(&value, class, &reference.name),
+            None => self
+                .implemented(&value, &reference.name)
+                .or_else(|| self.added(&value, &reference.name, reference))
+                .or_else(|| {
+                    // `io::Error::message` of `impl Message for io::Error`
+                    let owner = qualifier.rsplit("::").next()?;
+                    let found: Ids = self.methods_of(owner, &reference.name).collect();
+                    (found.len() == 1).then(|| super::pick(&found, Confidence::Inferred))
+                }),
+        }
+    }
+
     fn first_taken(&self, method: u32) -> Option<String> {
         if let Some(known) = self.taken.borrow().get(&method) {
             return known.clone();
@@ -1231,7 +1264,14 @@ impl<'x, 'a> RustFlow<'x, 'a> {
         };
         let signature = self.index.symbols[stated as usize].signature.as_str();
         match signature.trim_end_matches([';', ' ']).split_once(':') {
-            Some((_, bound)) => self.plain(bound.trim(), self.written_in(class, None, &[]), 0),
+            Some((_, bound)) => {
+                // The bound of `type Rows: Rows;` is the trait beside the one around.
+                let place = Written {
+                    scope: None,
+                    ..self.written_in(class, None, &[])
+                };
+                self.plain(bound.trim(), place, 0)
+            }
             None => unknown(),
         }
     }
@@ -2395,6 +2435,17 @@ impl<'x, 'a> RustFlow<'x, 'a> {
             }
             return self.result(target, this.as_deref(), named, rest, site);
         }
+        // `let (tx, rx) = mpsc::channel::<Row>();`
+        if matches!(
+            last,
+            "bounded" | "channel" | "sync_channel" | "unbounded" | "unbounded_channel"
+        ) {
+            let types = named
+                .strip_prefix("::<")
+                .and_then(|it| it.strip_suffix('>'));
+            let held = self.plain(types.unwrap_or("_"), self.here(site), 0);
+            return Some(format!("(Sender<{held}>,Receiver<{held}>)"));
+        }
         let this = self.type_of_path(path, site)?;
         if this == "Default" && last == "default" {
             return None;
@@ -2537,7 +2588,12 @@ impl<'x, 'a> RustFlow<'x, 'a> {
             let more = match line.kind {
                 RustValueKind::Held => self.value(line.value, at),
                 RustValueKind::Item => {
-                    let parts: Vec<String> = list(line.value)
+                    // `rows.entry(key).or_insert(row)`
+                    let parts = match rust_text::entered(line.value) {
+                        Some((key, row)) => vec![key, row],
+                        None => list(line.value),
+                    };
+                    let parts: Vec<String> = parts
                         .into_iter()
                         .map(|part| self.value(part, at).unwrap_or_else(|| "_".to_owned()))
                         .collect();
@@ -2911,6 +2967,14 @@ impl<'x, 'a> RustFlow<'x, 'a> {
             place.scope,
             &crate::extract::engine::type_name(head),
         );
+        // `io::Error` is no `type Error` of a trait of the project.
+        let named = named.filter(|(types, _)| {
+            head == last
+                || !types.iter().all(|&id| {
+                    let record = &self.index.symbols[id as usize];
+                    record.kind == SymKind::Alias && record.parent != NONE
+                })
+        });
         let own = self.index.rust_project_path(place.file, head);
         if own && !matches!(named, Some((_, Confidence::Exact))) {
             // The path is not followed, inside of a macro for one: the name has to be the only one.
@@ -3014,7 +3078,14 @@ impl<'x, 'a> RustFlow<'x, 'a> {
         while let Some(local) = scope {
             let symbol = self.index.base[place.file as usize] + local;
             if let Some(bound) = bound_of(self.index.header(symbol), name)
-                && (rust_text::is_function(bound) || bound.contains('='))
+                && (rust_text::is_function(bound)
+                    || bound.contains('=')
+                    // `as_ref()` gives what it names; a list in it is none of the value.
+                    || ["AsRef<", "Borrow<", "Into<"].iter().any(|it| {
+                        bound
+                            .strip_prefix(it)
+                            .is_some_and(|held| !held.trim_start().starts_with('['))
+                    }))
             {
                 return self.plain(bound, place, depth + 1);
             }

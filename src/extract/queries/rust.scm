@@ -149,9 +149,17 @@
   left: (reference_expression
     value: [(identifier) (self) (field_expression) (call_expression)] @qualifier)
   operator: ["+" "-" "*" "/" "%" "&" "|" "^" "<<" ">>"] @name) @reference.operator
+(binary_expression
+  left: (unary_expression "*" [(identifier) (self) (field_expression) (call_expression)] @qualifier)
+  operator: ["+" "-" "*" "/" "%" "&" "|" "^" "<<" ">>"] @name) @reference.operator
 (compound_assignment_expr
   left: [(identifier) (self) (field_expression) (call_expression)] @qualifier
   operator: _ @name) @reference.operator
+(compound_assignment_expr
+  left: (unary_expression "*" [(identifier) (self) (field_expression) (call_expression)] @qualifier)
+  operator: _ @name) @reference.operator
+(unary_expression
+  ["-" "!" "*"] @name . [(identifier) (self) (field_expression) (call_expression) (try_expression)] @qualifier) @reference.operator
 (index_expression . [(identifier) (self) (field_expression) (call_expression) (try_expression)] @qualifier "[" @name) @reference.operator
 (macro_invocation macro: (identifier) @name) @reference.call
 (macro_invocation

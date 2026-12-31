@@ -8345,6 +8345,7 @@ impl<'a> Skim<'a> {
             })
             .map(|symbol| symbol.name.to_string())
             .collect();
+        let own_names = typescript::own_names(&self.imports, symbols);
         let mut assembled: Vec<AssembledRef> = Vec::new();
         for byte in order {
             if def_name_bytes.contains(&byte) {
@@ -8352,7 +8353,8 @@ impl<'a> Skim<'a> {
             }
             let raw = &merged[&byte];
             let builtin = raw.qualifier.is_none() && (hooks.builtin)(&raw.name);
-            if builtin && !local_functions.contains(raw.name.as_str()) {
+            let name = raw.name.as_str();
+            if builtin && !local_functions.contains(name) && !own_names.contains(name) {
                 continue;
             }
             assembled.push(AssembledRef {
@@ -8599,7 +8601,7 @@ impl<'a> Skim<'a> {
         scope_of: &dyn Fn(usize) -> Option<u32>,
         imports: &[Import],
         refs: &[Ref],
-        stated: Vec<Binding>,
+        mut stated: Vec<Binding>,
     ) -> Vec<Binding> {
         let mut bindings = self.bindings.clone();
         if bindings.iter().any(|raw| raw.reassignment) {
@@ -8672,6 +8674,7 @@ impl<'a> Skim<'a> {
                 declared: raw.declared,
             });
         }
+        super::super::js_types::drop_known(&mut stated, &facts_bindings);
         facts_bindings.extend(stated);
         if !self.locals.is_empty() {
             engine::js_hiding_locals(

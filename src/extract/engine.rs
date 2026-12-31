@@ -3915,6 +3915,12 @@ fn assemble(assembly: Assembly) -> Parsed {
         let known = super::lang::typescript::module_values(&owners, &symbols);
         (owners, known)
     });
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    let own_names = if super::bindings::javascript(path) {
+        super::lang::typescript::own_names(&facts_imports, &symbols)
+    } else {
+        Default::default()
+    };
     let mut facts_refs: Vec<AssembledRef> = refs
         .into_iter()
         .filter(|(name_node, _)| !def_name_nodes.contains(name_node))
@@ -3932,6 +3938,8 @@ fn assemble(assembly: Assembly) -> Parsed {
                 return None;
             }
             let builtin = raw.qualifier.is_none() && (hooks.builtin)(&raw.name);
+            #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+            let builtin = builtin && !own_names.contains(raw.name.as_str());
             let local_function = local_functions.contains(&(
                 raw.name.as_str(),
                 path.ends_with(".rs") && raw.source_identity.as_deref() == Some("rust:macro"),
@@ -3939,7 +3947,8 @@ fn assemble(assembly: Assembly) -> Parsed {
             let julia_builtin =
                 path.ends_with(".jl") && builtin && !local_function && kind == RefKind::Call;
             #[cfg(feature = "lang-rust")]
-            let rebound = kind == RefKind::Type && rebound_types.contains(raw.name.as_str());
+            let rebound = matches!(kind, RefKind::Type | RefKind::Value)
+                && rebound_types.contains(raw.name.as_str());
             #[cfg(not(feature = "lang-rust"))]
             let rebound = false;
             let own_method = kind == RefKind::Call && own_methods.contains(raw.name.as_str());
@@ -4461,6 +4470,8 @@ fn assemble(assembly: Assembly) -> Parsed {
             .binary_search(&(binding.value_byte as usize))
             .is_err()
     });
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    super::js_types::drop_known(&mut stated.bindings, &facts_bindings);
     #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
     facts_bindings.extend(stated.bindings);
     #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]

@@ -736,15 +736,28 @@ pub(in crate::extract) fn field_type(text: &str, optional: bool) -> String {
     if let Some(literals) = typescript_text::literal_type(&text) {
         return literals;
     }
-    // `make: (id: number) => Row`
+    // `make: (id: number) => Row`, `onOpen: (row: Row) => void`
+    let named = |list: &str| {
+        let types = list.split(": ").skip(1);
+        types
+            .into_iter()
+            .any(|name| name.starts_with(char::is_uppercase))
+    };
     if text.len() <= typescript_text::LONGEST_KEPT
-        && typescript_text::function_type(&text).is_some_and(|(_, result)| {
+        && typescript_text::function_type(&text).is_some_and(|(parameters, result)| {
             typescript_text::plain_name(result).is_some() && result.starts_with(char::is_uppercase)
+                || named(parameters)
         })
     {
         return format!("{FULL_TYPE_PREFIX}{text}");
     }
-    let arms = typescript_text::arms(&text);
+    let mut arms = typescript_text::arms(&text);
+    // `run: Handler | Handler[]` takes a handler.
+    let all = arms.clone();
+    arms.retain(|arm| {
+        let one = arm.strip_suffix("[]");
+        one.is_none_or(|one| typescript_text::plain_name(one).is_none() || !all.contains(&one))
+    });
     let [value] = arms.as_slice() else {
         return typescript_text::arm_names(&arms).map_or_else(String::new, |names| {
             let absent = if optional || typescript_text::is_nullable(&text) {
@@ -2645,6 +2658,20 @@ pub(in crate::extract) fn member_owners<'a>(
         .filter(|symbol| matches!(symbol.kind, Some(SymKind::Enum | SymKind::Class)))
         .map(|symbol| symbol.name.as_str());
     imported_names(imports).chain(declared).collect()
+}
+
+/// Names of the platform that mean something else in a file, because it declares or imports them:
+/// `interface Set<E> {}`, `import { Map } from './map'`.
+pub(in crate::extract) fn own_names(imports: &[Import], symbols: &[Symbol]) -> FastSet<String> {
+    let declared = symbols
+        .iter()
+        .filter(|symbol| symbol.kind.is_some_and(SymKind::is_type) && symbol.parent.is_none())
+        .map(|symbol| symbol.name.as_str());
+    imported_names(imports)
+        .chain(declared)
+        .filter(|name| builtin(name))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The names under which a file knows what it imports.

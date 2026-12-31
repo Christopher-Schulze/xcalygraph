@@ -241,6 +241,91 @@ impl<'s> Reader<'s, '_> {
         Some((position, facts::CONSTRUCT_SIGNATURE, made.to_owned()))
     }
 
+    /// Whether a line ends between two tokens.
+    fn breaks(&self, last: usize, at: usize) -> bool {
+        let between = self.tokens[last].end as usize..self.tokens[at].start as usize;
+        self.source
+            .get(between)
+            .is_some_and(|text| text.contains('\n'))
+    }
+
+    /// `;`, `,` or the end of a line that the fast reader takes for one.
+    fn ends_member(&self, at: usize) -> bool {
+        matches!(self.text(at), ";" | ",") || self.text(at).trim().is_empty()
+    }
+
+    /// The type that a member of an interface ends with, up to its `;`, `,` or the end of a line
+    /// behind which the type does not go on.
+    fn member_result(&self, first: usize, close: usize) -> Option<&'s str> {
+        let mut last = first;
+        loop {
+            let end = match self.text(last) {
+                "(" | "[" | "{" => self.closing(last)?,
+                _ => last,
+            };
+            let next = self.after(end);
+            let open = |sign: &str| matches!(sign, "|" | "&" | ">" | "=" | "." | ":" | "<");
+            let over = next >= close
+                || self.ends_member(next) && self.angles(first, end) == 0
+                || self.breaks(end, next)
+                    && self.angles(first, end) == 0
+                    && !matches!(self.text(next), "|" | "&" | "=" | "." | ">")
+                    && (!open(self.text(end)) || self.text(end) == ">");
+            if over {
+                return self.span(first, end);
+            }
+            last = next;
+        }
+    }
+
+    /// Open `<` between two tokens; `=>` closes none.
+    fn angles(&self, first: usize, last: usize) -> usize {
+        let mut open = 0_usize;
+        for at in first..=last {
+            match self.text(at) {
+                "<" => open += 1,
+                ">" if at == 0 || self.text(at - 1) != "=" => open = open.saturating_sub(1),
+                _ => {}
+            }
+        }
+        open
+    }
+
+    /// The functions that `interface Load { (id: number): Row }` can be called as.
+    pub(super) fn call_signatures(&self, keyword: usize) -> Option<Vec<WrittenField<'s>>> {
+        let open = self.body_of(keyword)?;
+        let close = self.closing(open)?;
+        let mut names = facts::CALL_SIGNATURES.iter();
+        let mut found = Vec::new();
+        let mut last = open;
+        let mut at = self.after(open);
+        while at < close {
+            let begins = last == open || self.ends_member(last) || self.breaks(last, at);
+            if begins && matches!(self.text(at), "(" | "<") {
+                let mut list = at;
+                while self.text(list) != "(" {
+                    list = (list < close).then(|| self.after(list))?;
+                }
+                let end = self.closing(list)?;
+                let colon = self.after(end);
+                if self.text(colon) == ":"
+                    && let Some(result) = self.member_result(self.after(colon), close)
+                    && let Some(parameters) = self.span(list, end)
+                {
+                    let position = self.tokens[at].start as usize;
+                    let written = format!("{parameters} => {result}");
+                    found.push((position, *names.next()?, facts::normalize_space(&written)));
+                }
+            }
+            last = match self.text(at) {
+                "(" | "[" | "{" => self.closing(at)?,
+                _ => at,
+            };
+            at = self.after(last);
+        }
+        Some(found)
+    }
+
     /// The members `[key]: Row` of a class or interface, whose key is a constant.
     pub(super) fn computed_members(&self, keyword: usize) -> Option<Vec<WrittenField<'s>>> {
         let open = self.body_of(keyword)?;
@@ -375,22 +460,7 @@ impl<'s> Reader<'s, '_> {
             "async" => self.before(call)?,
             _ => call,
         };
-        let mut last = (self.text(call) == "(").then(|| self.before(call))??;
-        if self.text(last) == ">" {
-            // `new Observable<Row>(`
-            let floor = last.saturating_sub(FAR);
-            let mut angles = 0_usize;
-            let start = (floor..=last).rev().find(|&at| {
-                match self.text(at) {
-                    ">" if self.text(at - 1) != "=" => angles += 1,
-                    "<" => angles -= 1,
-                    _ => {}
-                }
-                angles == 0
-            })?;
-            last = self.before(start)?;
-        }
-        let first = self.chain_start(last)?;
+        let (first, last) = self.callee(call)?;
         let class = self.after(first);
         let path = (self.text(first) == "new").then(|| self.span(class, last))??;
         let path = typescript_text::plain_name(path)?.replace('.', ",");
@@ -408,6 +478,124 @@ impl<'s> Reader<'s, '_> {
         Some(names)
     }
 
+    /// First and last token of what the bracket at `call` calls: `new Observable` in front of
+    /// `<Row>(`.
+    fn callee(&self, call: usize) -> Option<(usize, usize)> {
+        let mut last = (self.text(call) == "(").then(|| self.before(call))??;
+        if self.text(last) == ">" {
+            let floor = last.saturating_sub(FAR);
+            let mut angles = 0_usize;
+            let start = (floor..=last).rev().find(|&at| {
+                match self.text(at) {
+                    ">" if self.text(at - 1) != "=" => angles += 1,
+                    "<" => angles -= 1,
+                    _ => {}
+                }
+                angles == 0
+            })?;
+            last = self.before(start)?;
+        }
+        Some((self.chain_start(last)?, last))
+    }
+
+    /// The key of a function in an object whose parameters open at `open`: `onOpen(ws) { .. }`,
+    /// `onOpen: (ws) => ..`, `onOpen: async function (ws) { .. }`.
+    fn function_key(&self, open: usize) -> Option<&'s str> {
+        let mut at = self.before(open)?;
+        for word in ["function", "async"] {
+            if self.text(at) == word && self.text(self.before(at)?) != "{" {
+                at = self.before(at)?;
+            }
+        }
+        if self.text(at) == ":" {
+            at = self.before(at)?;
+        }
+        let word = self.tokens[at].kind == Tok::Word && !super::CONTROL.contains(&self.text(at));
+        let mut before = self.before(at)?;
+        if self.text(before) == "async" {
+            before = self.before(before)?;
+        }
+        (word && matches!(self.text(before), "{" | ",")).then(|| self.text(at))
+    }
+
+    /// The untyped parameters of a function that stands in an object, by what the object has to be:
+    /// `const it: Handler = { open(ws) {} }`, `serve({ open(ws) {} })`, `serve(() => ({ .. }))`.
+    /// `around` has the open brackets, `objects` those whose type is written.
+    pub(super) fn member_parameters(
+        &self,
+        around: &[usize],
+        objects: &[(usize, &'s str)],
+        open: usize,
+        close: usize,
+    ) -> Option<Vec<(usize, String)>> {
+        let mut keys = vec![self.function_key(open)?];
+        let mut level = around.len().checked_sub(1)?;
+        let base = loop {
+            let brace = *around.get(level)?;
+            if self.text(brace) != "{" {
+                return None;
+            }
+            if let Some((_, declared)) = objects.iter().rev().find(|it| it.0 == brace) {
+                break format!("(_ as {declared})");
+            }
+            let before = self.before(brace)?;
+            match self.text(before) {
+                // `{ on: { open(ws) {} } }`
+                ":" => {
+                    let key = self.before(before)?;
+                    keys.push((self.tokens[key].kind == Tok::Word).then(|| self.text(key))?);
+                    level = level.checked_sub(1)?;
+                }
+                "(" | "," => {
+                    let mut value = brace;
+                    let mut call = *around.get(level.checked_sub(1)?)?;
+                    let mut given = "";
+                    let arrow = self.before(call).filter(|_| before == call);
+                    if let Some(sign) = arrow.and_then(|at| at.checked_sub(1))
+                        && self.arrow(sign)
+                    {
+                        // `(c) => ({ .. })`
+                        let last = self.before(sign)?;
+                        value = match self.text(last) {
+                            ")" => self.opening(last)?,
+                            _ => last,
+                        };
+                        if self.text(self.before(value)?) == "async" {
+                            value = self.before(value)?;
+                        }
+                        call = *around.get(level.checked_sub(2)?)?;
+                        given = facts::STEP_RESULT;
+                    }
+                    let (first, last) = self.callee(call)?;
+                    let made = self.text(first) == "new";
+                    let first = if made { self.after(first) } else { first };
+                    let (mut text, end) = self.written_until(first, last)?;
+                    if end != last {
+                        return None;
+                    }
+                    if made {
+                        text = format!("{text}.{}", facts::STEP_CONSTRUCTOR);
+                    }
+                    let mut position = 0;
+                    let mut at = self.after(call);
+                    while at < value {
+                        at = self.behind_comma(at, value);
+                        position += usize::from(at <= value && self.text(self.before(at)?) == ",");
+                    }
+                    let given = if given.is_empty() {
+                        String::new()
+                    } else {
+                        format!(".{given}")
+                    };
+                    break format!("{text}.{}{position}{given}", facts::STEP_PARAMETER);
+                }
+                _ => return None,
+            }
+        };
+        let path: String = keys.iter().rev().map(|key| format!(".{key}")).collect();
+        Some(self.expected_values(open, close, &format!("{base}{path}")))
+    }
+
     /// The names of the untyped parameters between `open` and `close` of a function that has to be
     /// a `declared`: `const build: Handler = ({ host }, id) => ..`.
     pub(super) fn expected_parameters(
@@ -416,6 +604,10 @@ impl<'s> Reader<'s, '_> {
         close: usize,
         declared: &str,
     ) -> Vec<(usize, String)> {
+        self.expected_values(open, close, &format!("(_ as {declared})"))
+    }
+
+    fn expected_values(&self, open: usize, close: usize, function: &str) -> Vec<(usize, String)> {
         let mut names = Vec::new();
         let mut position = 0;
         let mut at = self.after(open);
@@ -426,7 +618,7 @@ impl<'s> Reader<'s, '_> {
             };
             if matches!(self.text(self.after(last)), "," | ")") && self.text(at) != "." {
                 let step = format!("{}{position}", facts::STEP_PARAMETER);
-                let value = format!("(_ as {declared}).{step}");
+                let value = format!("{function}.{step}");
                 names.extend(self.pattern_names(at, last, &value));
             }
             while at < close && self.text(at) != "," {

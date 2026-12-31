@@ -1149,7 +1149,11 @@ fn located(
             }
         }
     }
-    Some(path)
+    // `from conftest import Server` in the package `tests`: pytest reads the file next to it. Any
+    // other name is a package outside, as `celery` beside `shop/celery.py`.
+    let beside = current.rsplit_once('.').filter(|_| head == "conftest");
+    let beside = beside.map(|(package, _)| format!("{package}.{path}"));
+    Some(beside.filter(|beside| holds(beside)).unwrap_or(path))
 }
 
 /// Whether a name of no file and no import is one that Python itself defines.

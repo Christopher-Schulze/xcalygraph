@@ -48,6 +48,17 @@ pub fn operator_method(operator: &str) -> Option<&'static str> {
     })
 }
 
+/// The method that `-a`, `!a` or `*a` calls on `a`.
+#[cfg(feature = "lang-rust")]
+pub fn prefix_method(operator: &str) -> Option<&'static str> {
+    Some(match operator {
+        "-" => "neg",
+        "!" => "not",
+        "*" => "deref",
+        _ => return None,
+    })
+}
+
 /// The callback among the call `arguments`, which is the last of them: `Object::as_dict` as
 /// written, `|o| o.get(b"Key").ok()` as `|o|o.get().ok()`. `None` for a body that is more than
 /// one chain of members. The short form gives itself.

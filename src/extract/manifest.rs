@@ -117,11 +117,12 @@ fn deno_config(value: &Value) -> Option<Manifest> {
             links.push("deno_unproven".to_owned());
             return;
         }
-        for (key, _, _) in map.entries() {
+        for (key, _, target) in map.entries() {
             if key.is_empty() {
                 links.push("deno_unproven".to_owned());
             } else {
-                links.push(format!("deno_key={key}"));
+                let target = target.as_str().unwrap_or_default();
+                links.push(format!("deno_key={key}\t{target}"));
             }
         }
     };

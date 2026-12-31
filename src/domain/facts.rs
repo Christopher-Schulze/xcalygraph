@@ -674,7 +674,10 @@ pub const STEP_SHIFT: &str = "#shift";
     feature = "lang-csharp",
     feature = "lang-dart",
     feature = "lang-kotlin",
-    feature = "lang-swift"
+    feature = "lang-swift",
+    feature = "lang-c",
+    feature = "lang-cpp",
+    feature = "lang-objc"
 ))]
 pub const STEP_PART: &str = "#part";
 /// Name of what the lambda of a call gives back among the written locals, by the byte of the call.
@@ -777,6 +780,14 @@ pub const CONSTRUCT_SIGNATURE: &str = "new";
 /// Step to the parameter at the position behind it, of a function type.
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
 pub const STEP_PARAMETER: &str = "#parameter";
+/// Step to what a function gives, `#result`, and to the constructor of a class, `#new`.
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+pub const STEP_RESULT: &str = "#result";
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+pub const STEP_CONSTRUCTOR: &str = "#new";
+/// Fields of an interface that hold its call signatures: `(id: number) => Row`.
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+pub const CALL_SIGNATURES: [&str; 4] = ["()", "()1", "()2", "()3"];
 /// Symbol identity of a union alias, followed by `A|B`.
 pub const TYPESCRIPT_UNION_ALIAS_PREFIX: &str = "ts-union:";
 

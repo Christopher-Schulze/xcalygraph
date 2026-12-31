@@ -1,0 +1,1 @@
+{ "name": "shopkit", "types": "index.d.ts", "main": "./dist/shop.cjs", "type": "module", "exports": { ".": { "types": { "default": "./index.d.ts" }, "browser": "./dist/esm/shop.js", "default": "./dist/shop.js" } } }

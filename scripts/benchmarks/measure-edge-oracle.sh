@@ -458,14 +458,15 @@ def is_silent(path, line, name):
                                      for start, end in named_columns.get((path, line), ()))
 
 def is_object_key(path, line, symbol):
-    # `{ send: (text) => .. }` names the member it gives a value to and calls nothing. SCIP counts
-    # characters, so the columns fit the text.
+    # `{ send: (text) => .. }` and `{ close(code) {` name the member they give a value to and call
+    # nothing. SCIP counts characters, so the columns fit the text.
     lines = source_lines(path)
     places = symbol_columns.get((path, line, symbol))
     if language not in ("typescript", "javascript") or line > len(lines) or not places:
         return False
     text = lines[line - 1]
-    return all(re.match(r"\s*:", text[end:]) and re.search(r"(?:^|[{,])\s*$", text[:start]) is not None
+    defines = r"\s*:|\s*\([^()]*\)\s*(?::[^{]*)?\{\s*$"
+    return all(re.match(defines, text[end:]) and re.search(r"(?:^|[{,])\s*$", text[:start]) is not None
                for start, end in places)
 
 def macro_owner(path, line, expected):
@@ -631,8 +632,15 @@ for kind, confidence in sorted({(k, c) for k, c, _ in stats}):
 # Recall: compiler references from the corpus to in-repo callables and types, against edges on
 # the same source file to the same target (any kind, any confidence).
 edge_targets = collections.defaultdict(set)
-for row in open(edges_path, encoding="utf-8"):
-    kind, confidence, source, line, target, target_line, name = row.rstrip("\n").split("\t")[:7]
+edge_rows = [row.rstrip("\n").split("\t")[:7] for row in open(edges_path, encoding="utf-8")]
+# `const server: Handler = { open() {} }`: a call of `server.open()` reaches the function that runs,
+# and the edge from there to the declared member says what it implements.
+contracts = collections.defaultdict(set)
+for kind, confidence, source, line, target, target_line, name in edge_rows:
+    if kind == "implements":
+        contracts[(source, line, name)].update(targets_of(target, name, int(target_line)))
+for kind, confidence, source, line, target, target_line, name in edge_rows:
+    edge_targets[source].update(contracts.get((target, target_line, name), ()))
     for symbol in targets_of(target, name, int(target_line)):
         edge_targets[source].add(symbol)
         edge_targets[source].update(implements.get(symbol, ()))
@@ -649,6 +657,9 @@ for (path, line), symbols in references.items():
         if group == "recall-types" and language == "rust" and symbol.count("#") >= 2 and kind in (None, 0, 12, "EnumMember", "UnspecifiedKind"):
             group = "recall-variants"
         if group == "recall-calls" and is_object_key(path, line, symbol):
+            continue
+        # A member of an inline type `{ toString(): string }` has no declaration of its own to name.
+        if language in ("typescript", "javascript") and re.search(r"typeLiteral\d+:", symbol):
             continue
         if group is not None:
             pair = (group, path, symbol)

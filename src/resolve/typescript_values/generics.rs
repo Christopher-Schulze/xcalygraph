@@ -58,11 +58,37 @@ impl<'a> Index<'a> {
             };
         }
         let arguments = typescript_text::split(arguments, b',');
-        let mut found: Vec<_> = arguments
+        let found: Vec<_> = arguments
             .into_iter()
             .take(names.len())
             .map(|argument| self.held(written.with(argument)).map(Held::kept))
             .collect();
+        self.default_arguments(class, found)
+    }
+
+    /// The type parameters of a class with the arguments `found`, and what the others are without
+    /// one: `interface Serve<T, E = Events<T>>`.
+    pub(super) fn default_arguments(
+        &self,
+        class: u32,
+        mut found: Vec<Option<Held<'static>>>,
+    ) -> Given {
+        let names = self.parameter_names(class)?;
+        let symbol = &self.symbols[class as usize];
+        let (_, list, _) = typescript_text::declared_parameters(&symbol.signature)?;
+        let _guard = super::DepthGuard::enter()?;
+        for declared in typescript_text::split(list, b',').iter().skip(found.len()) {
+            let default = typescript_text::split(declared, b'=');
+            let held = default.get(1).and_then(|text| {
+                self.held(Written {
+                    text: (*text).to_owned().into(),
+                    file: symbol.file,
+                    scope: Some(class - self.base[symbol.file as usize]),
+                    given: inside(&names, found.clone(), None),
+                })
+            });
+            found.push(held.map(Held::kept));
+        }
         found.resize(names.len(), None);
         inside(&names, found, None)
     }

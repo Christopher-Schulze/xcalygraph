@@ -211,6 +211,8 @@ fn marked_calls_go_to_their_overloads() -> Result<(), Box<dyn std::error::Error>
         ("cpp-chosen-overloads", 80),
         ("c-platform-forms", 8),
         ("java-nested-and-generic", 60),
+        ("rust-operators-and-paths", 20),
+        ("ts-expected-objects", 34),
     ] {
         check_marks(name, least)?;
     }

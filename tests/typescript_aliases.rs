@@ -91,6 +91,46 @@ fn deno_import_maps_do_not_select_a_different_package_entry() -> TestResult {
 }
 
 #[test]
+fn a_deno_map_to_the_package_around_the_file_names_that_package() -> TestResult {
+    let root = support::exclusive_dir("alias-deno-own-package")?;
+    write(
+        &root,
+        &[
+            (
+                "package.json",
+                r#"{"name":"shared","module":"./runtime.ts","exports":{".":{"default":"./runtime.ts","browser":"./dist/esm/shared.js"}}}"#,
+            ),
+            ("runtime.ts", WHO),
+            (
+                "app/main.ts",
+                "import { who } from 'shared';\nexport function denoEntry() { return who(); }\n",
+            ),
+        ],
+    )?;
+    for (target, own) in [
+        ("jsr:@shared/shared@^4.1.0", true),
+        ("npm:shared@4", true),
+        ("npm:shared", true),
+        ("../dist/esm/shared.js", true),
+        ("jsr:@shared/other@^4.1.0", false),
+        ("npm:shared-kit@4", false),
+        ("../dist/esm/other.js", false),
+        ("https://example.com/shared", false),
+    ] {
+        let map = format!(r#"{{"imports":{{"shared":"{target}"}}}}"#);
+        fs::write(root.join("app/deno.json"), map)?;
+        let shown = show(&root, "denoEntry")?;
+        assert_eq!(
+            shown.contains("> who runtime.ts:1"),
+            own,
+            "{target}: {shown}"
+        );
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn deno_scopes_external_maps_and_relative_keys_do_not_prove_targets() -> TestResult {
     let root = support::exclusive_dir("alias-deno-uncertain")?;
     write(

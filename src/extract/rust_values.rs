@@ -267,7 +267,7 @@ impl<'t> Reader<'t> {
                     "match" => self.matched(at),
                     "matches" if self.code.at(at + 1) == "!" => self.tested(at),
                     "fn" => self.parameters(at),
-                    "push" | "push_back" | "push_front" | "insert"
+                    "push" | "push_back" | "push_front" | "insert" | "entry"
                         if self.code.before(at, 1) == "." && self.code.at(at + 1) == "(" =>
                     {
                         self.filled(at);
@@ -431,8 +431,19 @@ impl<'t> Reader<'t> {
         {
             return;
         }
-        let value = at + 2..self.code.behind(at + 1).saturating_sub(1);
+        let mut value = at + 2..self.code.behind(at + 1).saturating_sub(1);
         let holds = at..self.block_end().max(at + 1);
+        // `rows.entry(key).or_insert(row)`: the key and the value
+        if self.code.at(at) == "entry" {
+            let behind = value.end + 1;
+            if self.code.at(behind) != "."
+                || !self.code.at(behind + 1).starts_with("or_")
+                || !self.code.opens(behind + 2)
+            {
+                return;
+            }
+            value.end = self.code.behind(behind + 2).saturating_sub(1);
+        }
         self.keep(RustValueKind::Item, at - 2..at - 1, value, holds);
     }
 

@@ -302,7 +302,24 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 414;
+const EXTRACTION_VERSION: u32 = 415;
+
+/// Keeps the whole parameter lists of functions whose signature is cut. A build with none of the
+/// languages that read arguments leaves them out.
+#[cfg(any(feature = "lang-typescript", feature = "lang-cpp"))]
+fn whole_parameters(content: &[u8], spans: &engine::Spans, facts: &mut Facts) {
+    #[cfg(any(
+        feature = "lang-java",
+        feature = "lang-csharp",
+        feature = "lang-kotlin",
+        feature = "lang-scala",
+        feature = "lang-groovy",
+        feature = "lang-dart",
+        feature = "lang-swift"
+    ))]
+    call_arguments::add_parameters(&String::from_utf8_lossy(content), spans, facts);
+    let _ = (content, spans, facts);
+}
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -951,12 +968,15 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
             kotlin_routes::add(&String::from_utf8_lossy(content), &spans, &mut facts);
         }
     }
+    #[cfg(feature = "lang-typescript")]
+    if record.file_type == Some(FileType::TypeScript) {
+        whole_parameters(content, &spans, &mut facts);
+    }
     #[cfg(feature = "lang-cpp")]
     if record.file_type == Some(FileType::Cpp) {
         lang::c::cpp_operator_references(content, &mut facts);
         cpp_types::add(content, &mut facts);
-        let text = String::from_utf8_lossy(content);
-        call_arguments::add_parameters(&text, &spans, &mut facts);
+        whole_parameters(content, &spans, &mut facts);
     }
     #[cfg(any(feature = "lang-c", feature = "lang-cpp", feature = "lang-objc"))]
     if matches!(

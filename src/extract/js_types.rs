@@ -12,6 +12,23 @@ use crate::domain::hash::{FastMap, FastSet};
 use crate::domain::name::Name;
 use crate::domain::typescript_text;
 
+/// Leaves out the parameters of functions in objects whose type the reader wrote down already.
+pub(super) fn drop_known(stated: &mut Vec<Binding>, known: &[Binding]) {
+    let expected =
+        |binding: &Binding| binding.type_name.contains(facts::STEP_PARAMETER) && binding.declared;
+    if !stated.iter().any(expected) {
+        return;
+    }
+    let known: FastSet<(u32, &str)> = known
+        .iter()
+        .filter(|binding| !binding.type_name.is_empty())
+        .map(|binding| (binding.value_byte, binding.name.as_str()))
+        .collect();
+    stated.retain(|binding| {
+        !expected(binding) || !known.contains(&(binding.value_byte, binding.name.as_str()))
+    });
+}
+
 /// The words before `(` that open no parameter list.
 const CONTROL: [&str; 8] = [
     "if", "for", "while", "switch", "catch", "with", "await", "return",
@@ -684,6 +701,13 @@ impl<'s> Reader<'s, '_> {
                                 if let Some((_, of)) = expected.take_if(|it| it.0 == opener) {
                                     let names = self.expected_parameters(opener, at, of);
                                     parts.extend(self.seen_inside(names, at, declared));
+                                } else if self.typed && self.after(opener) < at {
+                                    let around: Vec<usize> =
+                                        open.iter().rev().take(8).rev().map(|it| it.0).collect();
+                                    let names =
+                                        self.member_parameters(&around, &objects, opener, at);
+                                    let names = names.unwrap_or_default();
+                                    parts.extend(self.seen_inside(names, at, declared));
                                 }
                             }
                         }
@@ -843,6 +867,7 @@ impl<'s> Reader<'s, '_> {
                         (position, facts::INDEX_SIGNATURE, value.to_owned())
                     }));
                     indexed.extend(self.construct_signature(at));
+                    indexed.extend(self.call_signatures(at).unwrap_or_default());
                     indexed.extend(self.computed_members(at).unwrap_or_default());
                 }
                 "=" if self.typed && self.arrow(at) => {
