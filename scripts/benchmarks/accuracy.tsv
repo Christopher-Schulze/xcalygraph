@@ -13,7 +13,7 @@ dart	shelf	324	315	333	0	27	0	142	191
 ejs	ejs-sample	8	8	8	0	0	0	0	8
 ejs	express	40	40	31	0	9	0	5	187
 elixir	ecto	1790	1736	2635	0	0	0	601	155
-elixir	plug	691	681	902	0	1	0	101	83
+elixir	plug	691	684	907	0	1	0	101	83
 erlang	cowboy	1262	1262	5150	0	0	0	614	256
 erlang	gun	827	827	3532	0	1	0	21	102
 fortran	fpm	36	36	38	0	1	0	3360	409
@@ -37,7 +37,7 @@ ocaml	ocaml-containers	1452	1448	1946	0	23	0	2397	317
 ocaml	ocaml-uri	339	335	334	0	0	0	90	32
 pascal	HashLib4Pascal	1307	1302	1792	0	140	5	1067	282
 pascal	horse	97	96	149	0	2	0	5048	369
-php	commonmark	3127	3101	4786	0	801	0	60	1027
+php	commonmark	3127	3104	4787	0	820	0	61	1027
 php	laravel.io	641	632	702	0	56	0	755	563
 php	slim	537	535	1237	0	313	0	116	139
 powershell	posh-git	275	273	432	3	44	0	78	47

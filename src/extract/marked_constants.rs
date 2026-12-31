@@ -111,6 +111,9 @@ pub(super) fn add(file_type: FileType, source: &[u8], spans: &Spans, facts: &mut
         piped(text, facts);
         renamed(text, facts);
         delegated(spans, facts);
+        records(text, &scopes, facts);
+        templates(text, &scopes, facts);
+        before_compile(text, facts);
     }
     let mut defined: FastSet<(Option<u32>, &str)> = FastSet::default();
     let mut seen: FastSet<(Option<u32>, &str)> = FastSet::default();
@@ -175,6 +178,101 @@ pub(super) fn add(file_type: FileType, source: &[u8], spans: &Spans, facts: &mut
     }
 }
 
+/// `defrecord :row, id: 1` and `Record.defrecordp(:row, id: 1)` make the macro `row`.
+fn records(text: &str, scopes: &Scopes<'_>, facts: &mut Facts) {
+    let mut lines = Lines {
+        text,
+        byte: 0,
+        line: 1,
+    };
+    for at in memchr::memmem::find_iter(text.as_bytes(), b"defrecord") {
+        let line_start = text[..at].rfind('\n').map_or(0, |end| end + 1);
+        let before = text[line_start..at].trim_start();
+        let rest = &text[at + "defrecord".len()..];
+        let (private, rest) = match rest.strip_prefix('p') {
+            Some(rest) => (true, rest),
+            None => (false, rest),
+        };
+        let written = rest.trim_start_matches([' ', '(']);
+        let Some(name) = written.strip_prefix(':').map(|name| name_at(name, 0)) else {
+            continue;
+        };
+        let parent = scopes.at(at);
+        let module = parent.and_then(|parent| facts.symbols.get(parent as usize));
+        let Some(module) = module.filter(|module| module.kind().is_type()) else {
+            continue;
+        };
+        if !matches!(before, "" | "Record.") || name.is_empty() || rest.len() == written.len() {
+            continue;
+        }
+        facts.symbols.push(Symbol {
+            parent,
+            owner: module.name,
+            exported: !private,
+            ..line_symbol(text, SymKind::Method, name, at, lines.at(at), '#')
+        });
+    }
+}
+
+/// `EEx.function_from_file(:defp, :page, "page.eex", [:rows])` makes the function `page`.
+fn templates(text: &str, scopes: &Scopes<'_>, facts: &mut Facts) {
+    let mut lines = Lines {
+        text,
+        byte: 0,
+        line: 1,
+    };
+    for at in memchr::memmem::find_iter(text.as_bytes(), b"EEx.function_from_") {
+        let rest = &text[at + "EEx.function_from_".len()..];
+        let written = rest
+            .strip_prefix("file")
+            .or_else(|| rest.strip_prefix("string"))
+            .map(|rest| rest.trim_start_matches([' ', '(']));
+        let Some((kind, name)) = written.and_then(|written| written.split_once(',')) else {
+            continue;
+        };
+        let name = name
+            .trim_start()
+            .strip_prefix(':')
+            .map(|name| name_at(name, 0));
+        let parent = scopes.at(at);
+        let module = parent.and_then(|parent| facts.symbols.get(parent as usize));
+        if let (":def" | ":defp", Some(name), Some(module)) = (kind.trim(), name, module)
+            && module.kind().is_type()
+            && !name.is_empty()
+        {
+            facts.symbols.push(Symbol {
+                parent,
+                owner: module.name,
+                exported: kind.trim() == ":def",
+                ..line_symbol(text, SymKind::Method, name, at, lines.at(at), '#')
+            });
+        }
+    }
+}
+
+/// `@before_compile Store.Compiler` runs a macro of `Store.Compiler` that writes into the module.
+fn before_compile(text: &str, facts: &mut Facts) {
+    let mut lines = Lines {
+        text,
+        byte: 0,
+        line: 1,
+    };
+    for at in memchr::memmem::find_iter(text.as_bytes(), b"@before_compile ") {
+        let written = text[at + "@before_compile ".len()..].trim_start_matches([' ', '{']);
+        let end = written
+            .find(|ch: char| !ch.is_alphanumeric() && ch != '_' && ch != '.')
+            .unwrap_or(written.len());
+        if written.starts_with(|ch: char| ch.is_ascii_uppercase()) {
+            facts.imports.push(Import {
+                spec: written[..end].into(),
+                line: lines.at(at),
+                reexport: true,
+                ..Import::default()
+            });
+        }
+    }
+}
+
 /// `Store.Repo` of `&Store.Repo.load/1`, `store` of `fun store:load/1`.
 fn qualifier(text: &str, name: usize) -> Option<&str> {
     let before = text[..name].strip_suffix(['.', ':'])?;
@@ -225,8 +323,8 @@ fn piped(text: &str, facts: &mut Facts) {
             }
             continue;
         }
-        let path = text[..start]
-            .trim_end_matches(|ch: char| ch.is_alphanumeric() || ch == '.' || ch == '_');
+        let path =
+            text[..start].trim_end_matches(|ch: char| ch.is_alphanumeric() || "._@".contains(ch));
         let into = path.trim_end().ends_with("|>");
         let behind = start + reference.name.len();
         let given = match bytes.get(behind) {

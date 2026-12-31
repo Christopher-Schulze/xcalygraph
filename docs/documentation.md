@@ -635,7 +635,9 @@ A Rust call through a path reaches the `impl` that its first argument or its typ
 - A module and a function can share a name (`use crate::wrap; wrap(1)`, `ast::visit(ast)`): in front of `::` stands the module, a call means the function. A struct with named fields is never called.
 - A receiver that is known to be of the language or its library (`text.len().max(1)`) never reaches a method of a type of the project by its name alone.
 
-Elixir reads a module path as the compiler does: `State.Row` behind `alias Shop.State` whether or not `Shop.State` is a module, `__MODULE__.Row`, `@rows.load()` with `@rows Shop.Rows` above it in the module, and `import Row` of an alias. `use Shop.Check` makes only those functions visible that its macro writes or imports, also from a `using do` block of `ExUnit.CaseTemplate`; the functions of `Shop.Check` itself stay behind its name. Keywords at the end of a head or a call are one argument.
+Elixir reads a module path as the compiler does: `State.Row` behind `alias Shop.State` whether or not `Shop.State` is a module, `__MODULE__.Row`, `@rows.load()` with `@rows Shop.Rows` above it in the module, and `import Row` of an alias. `use Shop.Check` makes only those functions visible that its macro writes or imports, also from a `using do` block of `ExUnit.CaseTemplate`; the functions of `Shop.Check` itself stay behind its name. Keywords at the end of a head or a call are one argument. `defrecord :row`, `EEx.function_from_file(:def, :page, ..)` and `@before_compile Shop.Writer` declare or bring functions as well.
+
+In PHP a method with a body comes before a declaration, wherever both stand: the class itself, its traits and the traits of those, the class above, interfaces last. `$this` in a trait also has the methods and fields of the classes that use the trait; such a call is inferred, since each class can have its own. `Expr\Fetch`, `new Parser\Php7()` and `use Traits\Date;` in a class mean the full path from the import or the namespace. `@method Query where(..)` in the comment of a class tells what a call gives, `parent` as a result is the class above, and `$row = $row->next()` reads the old value on its right side.
 
 A Lua module can be a function: `local shop = require "shop"()` is the table that this function gives back, and `local run = require "run"()` the function. `return function(shop) .. end` gets what other files hand over (`require "block"(shop)`), so `shop.open()` in it reaches that table, inferred. `require(path .. ".rows")` loads the file beside the asking one if the file made `path` from its own name (`...`).
 
@@ -1113,7 +1115,7 @@ The retained timing artifacts and exact source identities are required when comp
 
 ### Relation accuracy
 
-Measured 2026-12-31 with extraction 406 and resolution 345. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
+Measured 2026-12-31 with extraction 407 and resolution 346. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
 
 Recall counts distinct reference pairs found. Exact and inferred count right/wrong claims, including compiler-confirmed targets whose caller remains unproven in the compiler index comparison. Unjudged counts explicit unknown verdicts outside precision. Files counts extracted files of all roles across the project. Oracle scope differs by language. SQL lacks a pinned run. Bash, Groovy, Kotlin and Scala lack comparable totals.
 
@@ -1133,7 +1135,7 @@ Recall counts distinct reference pairs found. Exact and inferred count right/wro
 | ejs | ejs-sample † | 8/8 | 8/0 | 0/0 | 0 | 8 |
 | ejs | express | 40/40 | 31/0 | 9/0 | 5 | 187 |
 | elixir | ecto † | 1736/1790 | 2635/0 | 0/0 | 601 | 155 |
-| elixir | plug | 681/691 | 902/0 | 1/0 | 101 | 83 |
+| elixir | plug | 684/691 | 907/0 | 1/0 | 101 | 83 |
 | erlang | cowboy | 1262/1262 | 5150/0 | 0/0 | 614 | 256 |
 | erlang | gun † | 827/827 | 3532/0 | 1/0 | 21 | 102 |
 | fortran | fpm † | 36/36 | 38/0 | 1/0 | 3360 | 409 |
@@ -1157,7 +1159,7 @@ Recall counts distinct reference pairs found. Exact and inferred count right/wro
 | ocaml | ocaml-uri | 335/339 | 334/0 | 0/0 | 90 | 32 |
 | pascal | HashLib4Pascal † | 1302/1307 | 1792/0 | 140/5 | 1067 | 282 |
 | pascal | horse | 96/97 | 149/0 | 2/0 | 5048 | 369 |
-| php | commonmark † | 3101/3127 | 4786/0 | 801/0 | 60 | 1027 |
+| php | commonmark † | 3104/3127 | 4787/0 | 820/0 | 61 | 1027 |
 | php | laravel.io | 632/641 | 702/0 | 56/0 | 755 | 563 |
 | php | slim | 535/537 | 1237/0 | 313/0 | 116 | 139 |
 | powershell | posh-git † | 273/275 | 432/3 | 44/0 | 78 | 47 |

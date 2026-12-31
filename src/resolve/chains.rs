@@ -424,6 +424,9 @@ impl Index<'_> {
             self.resolve_type(file, None, scope, &result)
         } else if self.file_type(file) == Some(FileType::Ruby) {
             self.ruby_result(file, scope, result)
+        } else if result == "parent" && self.file_type(file) == Some(FileType::Php) {
+            self.php_parent(file, scope)
+                .map(|types| (types, Confidence::Inferred))
         } else if self.file_type(file) == Some(FileType::Python)
             && !result.split('.').all(is_identifier)
         {
@@ -653,6 +656,11 @@ impl Index<'_> {
                     .flatten()
             })
             .or_else(|| self.types_inside(types, step.name))
+            .or_else(|| {
+                step.call
+                    .then(|| self.php_documented(types, step.name))
+                    .flatten()
+            })
             .ok_or(ChainFailure::Unknown)
     }
 

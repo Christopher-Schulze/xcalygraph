@@ -1,0 +1,1 @@
+def split(g): pass

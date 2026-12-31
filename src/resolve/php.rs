@@ -9,6 +9,8 @@ pub(super) fn is_check(binding: &Binding) -> bool {
     let range = binding.visibility.as_ref();
     range.is_some_and(|range| range.start > binding.value_byte)
         && !is_followed_item(&binding.type_name)
+        // `$row = $row->next()` holds behind its value as well.
+        && !binding.type_name.contains(['(', '.'])
 }
 
 /// Whether a name holds an item of a local list or of what a function gives: `$rows[0]`. Where
@@ -34,7 +36,142 @@ fn partition(range: std::ops::Range<usize>, holds: impl Fn(usize) -> bool) -> us
     low
 }
 
+/// More classes and traits that use one trait say nothing about its `$this`.
+const SEVERAL: usize = 16;
+
 impl<'a> Index<'a> {
+    /// The member of a class of PHP: its own, else that of its traits, of the class above and of
+    /// what it implements. A body comes before a declaration wherever both stand. In a trait also
+    /// the member of the classes that use it.
+    pub(super) fn php_members(&self, class: u32, name: &str, own: Ids) -> Ids {
+        let found = self.php_above(class, name, own);
+        if !self.php_open(&found) {
+            return found;
+        }
+        // Traits that use this trait stand for the classes that use them.
+        let mut users = self.php_users(class);
+        let mut next = 0;
+        let mut used = Ids::new();
+        while let Some(&user) = users.get(next)
+            && users.len() <= SEVERAL
+        {
+            next += 1;
+            let mut members = self.php_above(user, name, self.members_direct(user, name));
+            members.retain(|member| !self.php_stated(*member) && !used.contains(member));
+            if members.is_empty() {
+                for further in self.php_users(user) {
+                    if !users.contains(&further) {
+                        users.push(further);
+                    }
+                }
+            }
+            used.extend(members);
+        }
+        if used.is_empty() || used.len() > MAX_DISPATCH {
+            return found;
+        }
+        used
+    }
+
+    /// A method without a body: of an interface or `abstract`.
+    fn php_stated(&self, member: u32) -> bool {
+        let member = &self.symbols[member as usize];
+        let head = member.signature.split('(').next().unwrap_or_default();
+        member.kind.is_callable()
+            && (member.parent != NONE
+                && self.symbols[member.parent as usize].kind == SymKind::Iface
+                || head.split_whitespace().any(|word| word == "abstract"))
+    }
+
+    fn php_open(&self, found: &Ids) -> bool {
+        found.iter().all(|&member| self.php_stated(member))
+    }
+
+    /// The member of a class or of what it uses, extends and implements.
+    fn php_above(&self, class: u32, name: &str, own: Ids) -> Ids {
+        if !self.php_open(&own) {
+            return own;
+        }
+        let mut found = own;
+        // Traits first, then the class above, interfaces last; depth before breadth.
+        let mut visited: HashSet<u32> = HashSet::default();
+        let mut waiting = vec![class];
+        while let Some(next) = waiting.pop() {
+            if !visited.insert(next) {
+                continue;
+            }
+            if next != class {
+                let here = self.members_direct(next, name);
+                if !self.php_open(&here) {
+                    return here;
+                }
+                if found.is_empty() {
+                    found = here;
+                }
+            }
+            let from = waiting.len();
+            waiting.extend(self.supertypes.get(&next).into_iter().flatten().copied());
+            waiting[from..].sort_by_key(|&above| match self.symbols[above as usize].kind {
+                SymKind::Trait => 2_u8,
+                SymKind::Iface => 0,
+                _ => 1,
+            });
+        }
+        found
+    }
+
+    /// What `@method Query where()` in the comment of a class says that a call gives.
+    pub(super) fn php_documented(&self, types: &Ids, name: &str) -> Option<Ids> {
+        let key = format!("@{name}()");
+        types.iter().find_map(|&class| {
+            if self.file_type(self.symbols[class as usize].file) != Some(FileType::Php) {
+                return None;
+            }
+            let above = self.declaring_types(class);
+            let (holder, stated) = above
+                .iter()
+                .find_map(|&above| Some((above, self.php_stated_item(above, &key)?)))?;
+            if stated == "$this" {
+                return Some(smallvec::smallvec![class]);
+            }
+            self.php_item_type(holder, stated).map(|(types, _)| types)
+        })
+    }
+
+    /// `parent` as the result of a method: the class above the one around it.
+    pub(super) fn php_parent(&self, file: u32, scope: Option<u32>) -> Option<Ids> {
+        let around = self.owner_type(file, scope)?;
+        let above = around
+            .iter()
+            .flat_map(|class| self.supertypes.get(class).into_iter().flatten().copied());
+        let above: Ids = above
+            .filter(|&above| self.symbols[above as usize].kind == SymKind::Class)
+            .collect();
+        (!above.is_empty()).then_some(above)
+    }
+
+    /// The classes and traits that name a trait of PHP in their body.
+    fn php_users(&self, class: u32) -> Ids {
+        let symbol = &self.symbols[class as usize];
+        if symbol.kind != SymKind::Trait || self.file_type(symbol.file) != Some(FileType::Php) {
+            return Ids::new();
+        }
+        let below = self.implementations.get(&class).into_iter().flatten();
+        let direct = below.copied().filter(|below| {
+            let above = self.supertypes.get(below);
+            above.is_some_and(|above| above.contains(&class))
+        });
+        direct.take(MAX_DISPATCH + 1).collect()
+    }
+
+    /// The only class that uses a trait: its fields are those of `$this` in the trait.
+    pub(super) fn php_trait_user(&self, class: u32) -> Option<u32> {
+        match self.php_users(class).as_slice() {
+            &[user] => Some(user),
+            _ => None,
+        }
+    }
+
     /// The declarations of `\App\Row`; of several applications in one tree those nearest to the
     /// file.
     pub(super) fn php_absolute(&self, file: u32, name: &str) -> Ids {
@@ -412,6 +549,19 @@ impl<'a> Index<'a> {
         types: &Ids,
         confidence: Confidence,
     ) -> Confidence {
+        // `$this->sold()` in a trait: the class that uses it can have a method of its own.
+        let borrowed = types.iter().any(|&class| {
+            let of = &self.symbols[class as usize];
+            of.kind == SymKind::Trait
+                && self.file_type(of.file) == Some(FileType::Php)
+                && self
+                    .members(class, &reference.name)
+                    .iter()
+                    .any(|&member| self.symbols[member as usize].parent != class)
+        });
+        if borrowed {
+            return Confidence::Inferred;
+        }
         // `$this->row = $given->load();` beside `$this->row = new Row();`
         if let &["$this", name] = chain
             && confidence == Confidence::Exact

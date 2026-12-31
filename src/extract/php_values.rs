@@ -509,6 +509,7 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     }
     words.unions(facts);
     words.keep_apart(&scopes, facts, renewed);
+    words.hold_behind(facts);
     words.hand_over(&untyped, facts);
 }
 
@@ -552,40 +553,152 @@ pub(super) fn qualified(source: &str, spans: &Spans, facts: &mut Facts) {
         .collect();
     let words = Words::new(source, tokens);
     words.qualified(&Scopes::new(spans), facts);
+    words.whole_types(source, facts);
 }
 
 impl Words<'_> {
-    fn qualified(&self, scopes: &Scopes<'_>, facts: &mut Facts) {
-        let spaces = (0..self.tokens.len())
-            .filter(|&at| self.at(at) == "namespace" && self.is_word(at + 1))
-            .count();
-        // What a path starts with that is not rooted; nothing in a file of several namespaces.
-        let space_of = |first: &str| -> Option<String> {
-            let import = facts
-                .imports
-                .iter()
-                .find(|import| match import.alias.as_deref() {
-                    Some(alias) => alias == first,
-                    None => import.names.iter().any(|known| **known == *first),
-                });
-            let package = facts.package.as_deref().unwrap_or("");
-            let (space, name) = match import {
-                Some(import) => (
-                    &*import.spec,
-                    import.names.first().map_or(first, |name| name),
-                ),
-                None if spaces > 1 => return None,
-                None if first == "namespace" => (package, ""),
-                None => (package, first),
-            };
-            Some(
-                [space, name]
-                    .into_iter()
-                    .filter(|part| !part.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\\"),
-            )
+    /// What a path starts with that is not rooted; nothing in a file of several namespaces.
+    fn space_of(&self, first: &str, spaces: usize, facts: &Facts) -> Option<String> {
+        let import = facts
+            .imports
+            .iter()
+            .find(|import| match import.alias.as_deref() {
+                Some(alias) => alias == first,
+                None => import.names.iter().any(|known| **known == *first),
+            });
+        let package = facts.package.as_deref().unwrap_or("");
+        let (space, name) = match import {
+            Some(import) => (
+                &*import.spec,
+                import.names.first().map_or(first, |name| name),
+            ),
+            None if spaces > 1 => return None,
+            None if first == "namespace" => (package, ""),
+            None => (package, first),
         };
+        Some(
+            [space, name]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("\\"),
+        )
+    }
+
+    fn spaces(&self) -> usize {
+        (0..self.tokens.len())
+            .filter(|&at| self.at(at) == "namespace" && self.is_word(at + 1))
+            .count()
+    }
+
+    /// `$parser = new Parser\Php7()` and `@var Parser\Php7`: the readers of types keep `Php7`, which
+    /// alone means nothing here. It gets its full name where the file writes only one path to it.
+    fn whole_types(&self, source: &str, facts: &mut Facts) {
+        let spaces = self.spaces();
+        let mut full: FastMap<&str, Option<String>> = FastMap::default();
+        let part = |ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '\\');
+        for token in lex(source) {
+            if matches!(token.kind, Tok::Str | Tok::RawStr) {
+                continue;
+            }
+            if matches!(token.kind, Tok::LineComment | Tok::BlockComment) {
+                let text = &source[token.start as usize..token.end as usize];
+                for path in text
+                    .split(|ch| !part(ch))
+                    .filter(|path| path.contains('\\'))
+                {
+                    self.whole_type(path, spaces, facts, &mut full);
+                }
+            }
+        }
+        let mut at = 0;
+        while at < self.tokens.len() {
+            let first = at;
+            while self.is_word(at)
+                && self.at(at + 1) == "\\"
+                && self.is_word(at + 2)
+                && self.joined(at)
+            {
+                at += 2;
+            }
+            let before = first.checked_sub(1).map_or("", |before| self.at(before));
+            if at > first && !matches!(before, "\\" | "namespace") {
+                let path =
+                    &self.text[self.tokens[first].start as usize..self.tokens[at].end as usize];
+                self.whole_type(path, spaces, facts, &mut full);
+            } else if at == first
+                && self.is_word(at)
+                && !matches!(before, "\\" | ">" | ":" | "function" | "const" | "$")
+            {
+                // `Php7` by itself is the one of this namespace.
+                full.insert(self.at(at), None);
+            }
+            at += 1;
+        }
+        full.retain(|_, path| path.is_some());
+        if full.is_empty() {
+            return;
+        }
+        let whole = |written: &str| -> Option<String> {
+            let (mark, class) = match written.strip_prefix('?') {
+                Some(class) => ("?", class),
+                None => ("", written),
+            };
+            Some(format!("{mark}{}", full.get(class)?.as_deref()?))
+        };
+        for binding in &mut facts.bindings {
+            let written = binding.type_name.as_str();
+            if written.contains('|') {
+                let parts = written.split('|');
+                let parts = parts.map(|part| whole(part).unwrap_or_else(|| part.to_owned()));
+                binding.type_name = parts.collect::<Vec<_>>().join("|").into();
+            } else if let Some(class) = whole(written) {
+                binding.type_name = class.into();
+            }
+        }
+        for field in facts.fields.iter_mut().flat_map(|field| &mut field.types) {
+            if let Some(class) = whole(field) {
+                *field = class;
+            }
+        }
+    }
+
+    fn whole_type<'s>(
+        &self,
+        path: &'s str,
+        spaces: usize,
+        facts: &Facts,
+        full: &mut FastMap<&'s str, Option<String>>,
+    ) {
+        let Some((first, rest)) = path.split_once('\\') else {
+            return;
+        };
+        let Some((_, last)) = path.rsplit_once('\\') else {
+            return;
+        };
+        if first.is_empty() || last.is_empty() {
+            return;
+        }
+        let imported = facts.imports.iter().any(|import| match &import.alias {
+            Some(alias) => alias.as_str() == last,
+            None => import.names.iter().any(|known| **known == *last),
+        });
+        let class = self
+            .space_of(first, spaces, facts)
+            .map(|space| format!("\\{space}\\{rest}"));
+        full.insert(path, class.clone());
+        let class = class.filter(|_| !imported);
+        full.entry(last)
+            .and_modify(|known| {
+                if *known != class {
+                    *known = None;
+                }
+            })
+            .or_insert(class);
+    }
+
+    fn qualified(&self, scopes: &Scopes<'_>, facts: &mut Facts) {
+        let spaces = self.spaces();
         // By the place of the name, and of the member behind its `::`.
         let mut names: FastMap<u32, String> = FastMap::default();
         let mut members: FastMap<u32, String> = FastMap::default();
@@ -608,8 +721,13 @@ impl Words<'_> {
             }
             let last = at;
             at += 1;
+            // `use Traits\Date;` in the body of a class takes a trait.
+            let in_class = scopes
+                .at(self.tokens[start].start as usize)
+                .is_some_and(|scope| facts.symbols[scope as usize].kind().is_type());
             let declares = start.checked_sub(1).is_some_and(|before| {
-                matches!(self.at(before), "namespace" | "use" | "function" | "const")
+                matches!(self.at(before), "namespace" | "function" | "const")
+                    || self.at(before) == "use" && !in_class
             });
             if last == first && !rooted || declares {
                 continue;
@@ -619,7 +737,7 @@ impl Words<'_> {
             let full = if rooted {
                 format!("\\{path}")
             } else {
-                let Some(space) = space_of(self.at(first)) else {
+                let Some(space) = self.space_of(self.at(first), spaces, facts) else {
                     continue;
                 };
                 let full = format!("\\{space}{}", &path[self.at(first).len()..]);
@@ -849,6 +967,40 @@ impl Words<'_> {
                 let variable = variable.trim_start_matches(['&', '.']);
                 let is_variable = variable.starts_with('$');
                 match tag.trim_start_matches('@') {
+                    // `@method static Query where(string $name)` of a class
+                    "method" => {
+                        let is_name = |text: &str| {
+                            text.split('(').next().is_some_and(|name| {
+                                !name.is_empty()
+                                    && name
+                                        .bytes()
+                                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                            })
+                        };
+                        let (written, name) = match written {
+                            "static"
+                                if !rest
+                                    .split_whitespace()
+                                    .next()
+                                    .is_some_and(|word| word.contains('(')) =>
+                            {
+                                documented_type(rest)
+                            }
+                            _ => (written, rest),
+                        };
+                        let gives = match written {
+                            "$this" | "static" | "self" => Some("$this".to_owned()),
+                            _ => class_of(written),
+                        };
+                        let class = declared
+                            .filter(|&class| facts.symbols[class as usize].kind().is_type());
+                        if let (Some(class), Some(gives), true) = (class, gives, is_name(name))
+                            && let Some((name, _)) = name.split_once('(')
+                        {
+                            let key = (Some(class), format!("{DOCUMENTED}{name}()"));
+                            elements.insert(key, Some(gives));
+                        }
+                    }
                     "param" if is_variable && self.at(head) == "function" => {
                         let Some(function) = declared else {
                             continue;
@@ -1374,6 +1526,27 @@ impl Words<'_> {
         match self.at(at) {
             ">" => before != "-",
             _ => before != ":",
+        }
+    }
+
+    /// `$row = $row->next()`: the right side reads what `$row` was before, so the new value holds
+    /// behind it.
+    fn hold_behind(&self, facts: &mut Facts) {
+        for binding in &mut facts.bindings {
+            let value = binding.type_name.as_str();
+            let value = value.strip_prefix(facts::TYPEOF_PREFIX).unwrap_or(value);
+            let own = value
+                .strip_prefix(binding.name.as_str())
+                .is_some_and(|rest| rest.starts_with('.'));
+            if !own || binding.declared || binding.value_byte == NO_BYTE {
+                continue;
+            }
+            let at = self
+                .tokens
+                .partition_point(|token| token.start < binding.value_byte);
+            let start = self.start(self.expression_end(at));
+            let range = binding.visibility.get_or_insert(start..u32::MAX);
+            range.start = range.start.max(start);
         }
     }
 
@@ -3100,7 +3273,9 @@ impl Words<'_> {
     }
 }
 
-/// The element type of `$rows`, `$this.rows` or `$this.rows()`.
+/// In front of a method that only the comment of a class states.
+const DOCUMENTED: &str = "@";
+
 /// Tells other files what the lists of the classes hold: `@return Row[]` of `rows()`.
 fn share_items(facts: &mut Facts, elements: &Elements) {
     let mut lines: Vec<String> = elements

@@ -160,7 +160,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 345;
+pub const RESOLVE_VERSION: u32 = 346;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -2125,6 +2125,9 @@ impl<'a> Index<'a> {
                 }
             }
         }
+        if self.file_type(self.symbols[type_symbol as usize].file) == Some(FileType::Php) {
+            return self.php_members(type_symbol, name, found);
+        }
         if found.is_empty() {
             if self.file_type(self.symbols[type_symbol as usize].file) == Some(FileType::Python) {
                 found = self.python_inherited(type_symbol, name);
@@ -2267,7 +2270,9 @@ impl<'a> Index<'a> {
         while cursor < types.len() {
             let current = types[cursor];
             let parents = self.supertypes.get(&current).into_iter().flatten().copied();
-            for parent in self.alias_targets(current).into_iter().chain(parents) {
+            let user = self.php_trait_user(current);
+            let above = self.alias_targets(current).into_iter().chain(parents);
+            for parent in above.chain(user) {
                 if !types.contains(&parent) {
                     types.push(parent);
                 }
