@@ -3,8 +3,8 @@
 //! enclosing class visible without `this`.
 
 use super::Ids;
-use super::{HashSet, Imports, Index, Target};
-use crate::domain::facts::{Facts, SymKind};
+use super::{Confidence, HashSet, Imports, Index, Outcome, Target};
+use crate::domain::facts::{self, Facts, SymKind};
 use crate::domain::filetype::FileType;
 
 /// Package prefixes of the platform and language runtimes: never external dependencies.
@@ -123,15 +123,7 @@ impl Index<'_> {
                         continue;
                     }
                     // `import a.b.Outer.Inner`: the spec names a class of a package.
-                    let nested = import.spec.rsplit_once('.').and_then(|(package, outer)| {
-                        let module = self
-                            .modules
-                            .get(&namespace_key(self.file_type(file), package))?;
-                        let found =
-                            self.module_symbol(module, outer, Some(|kind: SymKind| kind.is_type()));
-                        (!found.is_empty()).then_some((module, found))
-                    });
-                    match nested {
+                    match self.jvm_class_path(file, &import.spec) {
                         Some((module, outers)) if name != "*" => {
                             imports.modules.push(module);
                             let types: Ids = self
@@ -264,8 +256,76 @@ impl Index<'_> {
         (!current.is_empty()).then_some(current)
     }
 
-    /// `import static a.b.C.m`: members `m` of class `C`; `*` makes no names visible here
-    /// (class members are found through the enclosing-class rule when inherited).
+    /// `List(1)` is a method, of the class around the call or of an `import static`, and
+    /// `new SQL()` a class, whatever method has its name.
+    pub(super) fn java_named_like_a_class(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &facts::Ref,
+        called: bool,
+    ) -> Option<Outcome> {
+        let name = reference.name.as_str();
+        let method = |id: &u32| {
+            let symbol = &self.symbols[*id as usize];
+            let around = self.symbols.get(symbol.parent as usize);
+            symbol.kind.is_callable() && around.is_none_or(|class| class.name != symbol.name)
+        };
+        let mut found = self.enclosing_members(file, reference.scope, name);
+        found.retain(|id| method(id));
+        if !called {
+            return (!found.is_empty()).then(|| {
+                self.resolve_type(file, Some(imports), reference.scope, name)
+                    .map_or(Outcome::External, |(types, confidence)| {
+                        super::pick(&types, confidence)
+                    })
+            });
+        }
+        if found.is_empty()
+            && let Some(Target::Symbols(named)) = imports.names.get(name)
+        {
+            found = named.iter().copied().filter(method).collect();
+        }
+        if found.is_empty() {
+            let all = self.facts(file)?.imports.iter();
+            let stars = all.filter(|import| import.names.iter().any(|name| name == "*"));
+            for import in stars {
+                if let Some(path) = import.spec.strip_prefix("static:")
+                    && let Some((_, classes)) = self.jvm_class_path(file, path)
+                {
+                    let members = classes.iter().flat_map(|&id| self.members(id, name));
+                    found.extend(members.filter(method));
+                }
+            }
+        }
+        (!found.is_empty())
+            .then(|| super::pick_members(self, found, Confidence::Exact, reference.arity))
+    }
+
+    /// The class behind `a.b.Outer.Inner` and the package it stands in.
+    pub(super) fn jvm_class_path(&self, file: u32, path: &str) -> Option<(u32, Ids)> {
+        let is_type = |kind: SymKind| kind.is_type();
+        let mut end = path.len();
+        loop {
+            end = path[..end].rfind('.')?;
+            let key = namespace_key(self.file_type(file), &path[..end]);
+            let Some(module) = self.modules.get(&key) else {
+                continue;
+            };
+            let mut classes = path[end + 1..].split('.');
+            let mut found = self.module_symbol(module, classes.next()?, Some(is_type));
+            for class in classes {
+                let named = self.types.get(&(module, class)).into_iter().flatten();
+                found = named
+                    .copied()
+                    .filter(|&id| found.contains(&self.symbols[id as usize].parent))
+                    .collect();
+            }
+            return (!found.is_empty()).then_some((module, found));
+        }
+    }
+
+    /// `import static a.b.C.m`: members `m` of class `C`; for `*` the module of the class is enough.
     fn jvm_static_import(
         &self,
         file: u32,
@@ -274,13 +334,7 @@ impl Index<'_> {
         local: String,
         imports: &mut Imports,
     ) {
-        let Some((package, class)) = class_path.rsplit_once('.') else {
-            return;
-        };
-        let Some(module) = self
-            .modules
-            .get(&namespace_key(self.file_type(file), package))
-        else {
+        let Some((module, classes)) = self.jvm_class_path(file, class_path) else {
             self.jvm_external(class_path, name, local, imports);
             return;
         };
@@ -288,8 +342,7 @@ impl Index<'_> {
         if name == "*" {
             return;
         }
-        let members: Ids = self
-            .module_symbol(module, class, Some(|kind: SymKind| kind.is_type()))
+        let members: Ids = classes
             .into_iter()
             .flat_map(|class| self.members(class, name))
             .collect();
@@ -310,8 +363,12 @@ impl Index<'_> {
         let mut members: std::collections::BTreeMap<&str, Vec<u32>> = Default::default();
         for member in self.base[owner_file]..end {
             let symbol = &self.symbols[member as usize];
-            // Private members (`defp`, Scala `private def`) are not imported.
-            if symbol.parent == outer && symbol.exported {
+            // Private members (`defp`, Scala `private def`) are not imported, a constructor belongs
+            // to its class: `import shop.Store.*`.
+            let made =
+                symbol.kind.is_callable() && symbol.name == self.symbols[outer as usize].name;
+            if symbol.parent == outer && symbol.exported && !(made && is_jvm(self.file_type(file)))
+            {
                 members
                     .entry(symbol.name.as_str())
                     .or_default()

@@ -115,12 +115,13 @@ public class Oracle {
             return false;
           }
 
-          // So does such a parameter of one of several methods of the name.
+          // So does such a parameter in one of several methods of the name.
           private boolean guessed(Element target) {
-            return target instanceof ExecutableElement method
-                && method.getParameters().stream().anyMatch(parameter -> broken(parameter.asType()))
-                && method.getEnclosingElement().getEnclosedElements().stream()
-                    .filter(other -> other.getSimpleName().equals(method.getSimpleName())).count() > 1;
+            if (!(target instanceof ExecutableElement method)) return false;
+            List<ExecutableElement> named = ElementFilter.methodsIn(method.getEnclosingElement().getEnclosedElements()).stream()
+                .filter(other -> other.getSimpleName().equals(method.getSimpleName())).toList();
+            return named.size() > 1 && named.stream().flatMap(other -> other.getParameters().stream())
+                .anyMatch(parameter -> broken(parameter.asType()));
           }
 
           private boolean broken(TypeMirror type) {

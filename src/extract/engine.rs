@@ -6203,6 +6203,13 @@ pub fn declared_type(path: &str, text: &str) -> Option<String> {
             && (type_parts(text, b'&').len() > 1 || text.contains(" extends "))
     };
     if alternatives.len() <= 1 {
+        if own_generics(path).is_some()
+            && trimmed
+                .split_once('<')
+                .is_some_and(|(head, _)| RUST_WRAPPERS.contains(&head))
+        {
+            return Some(type_name(&without_type_arguments(trimmed)));
+        }
         return (!composed(trimmed)).then(|| type_name(text));
     }
     let values: Vec<&str> = alternatives
@@ -6328,6 +6335,17 @@ fn composite_type_identity(path: &str, text: &str) -> Option<String> {
         .then(|| format!("{prefix}{}", parts.join(separator)))
 }
 
+/// Whether `Option<Row>`, `Result<Row>` and `Box<Row>` are classes of their own in the language of
+/// a file, unlike the wrappers of Rust, and whether a call there waits for a `Task<Row>`.
+fn own_generics(path: &str) -> Option<bool> {
+    let extension = path.rsplit('.').next().unwrap_or_default();
+    match extension {
+        "java" | "kt" | "kts" | "groovy" | "gradle" => Some(false),
+        "cs" => Some(true),
+        _ => None,
+    }
+}
+
 /// Type a call result binds: like [`declared_type`], with `Result` and `Option` unwrapped.
 pub fn result_type(path: &str, text: &str) -> String {
     let mut text = facts::normalize_space(text);
@@ -6366,6 +6384,7 @@ pub fn result_type(path: &str, text: &str) -> String {
         }
     }
     let mut wrapped = false;
+    let generics = own_generics(path);
     loop {
         let unwrapped = [
             "Result<",
@@ -6381,6 +6400,9 @@ pub fn result_type(path: &str, text: &str) -> String {
             "FutureOr<",
         ]
         .iter()
+        .filter(|wrapper| {
+            generics.is_none_or(|awaited| awaited && matches!(**wrapper, "Task<" | "ValueTask<"))
+        })
         .find_map(|wrapper| text.strip_prefix(wrapper).map(str::to_owned));
         match unwrapped {
             Some(inner) => {

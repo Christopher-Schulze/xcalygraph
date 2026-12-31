@@ -60,6 +60,8 @@ mod imports;
     feature = "lang-dart"
 ))]
 mod java_receivers;
+#[cfg(feature = "lang-java")]
+mod jdk;
 mod jinja;
 mod js;
 mod julia;
@@ -162,7 +164,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 352;
+pub const RESOLVE_VERSION: u32 = 353;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -3871,6 +3873,16 @@ impl<'a> Index<'a> {
         let mut mention_owner: Option<(u32, u32)> = None;
         // Taken, not borrowed: dropped when this file is done.
         let mut references = std::mem::take(&mut *lock(&self.input.refs[file as usize]));
+        // The calls `List(1)` of a file of Java, which are no `new List(1)`.
+        let mut bare: HashSet<u32> = HashSet::default();
+        if file_type == Some(FileType::Java) {
+            for reference in &mut references {
+                if reference.qualifier.as_deref() == Some(facts::JAVA_BARE) {
+                    reference.qualifier = None;
+                    bare.insert(reference.byte);
+                }
+            }
+        }
         if file_type == Some(FileType::VbNet) {
             for reference in &mut references {
                 if !self.by_name.contains_key(reference.name.as_str())
@@ -4180,7 +4192,21 @@ impl<'a> Index<'a> {
                         .and_then(|state| self.linked_chain_outcome(state, &reference.name))
                         .unwrap_or_else(|| {
                             source_identity.map_or_else(
-                                || self.resolve_ref(file, imports, reference),
+                                || {
+                                    let named = (file_type == Some(FileType::Java)
+                                        && reference.kind == RefKind::Call
+                                        && reference.qualifier.is_none()
+                                        && reference.name.starts_with(char::is_uppercase))
+                                    .then(|| {
+                                        let called = bare.contains(&reference.byte);
+                                        self.java_named_like_a_class(
+                                            file, imports, reference, called,
+                                        )
+                                    });
+                                    named.flatten().unwrap_or_else(|| {
+                                        self.resolve_ref(file, imports, reference)
+                                    })
+                                },
                                 |identity| {
                                     self.resolve_source_identity(file, imports, reference, identity)
                                 },
@@ -4743,6 +4769,13 @@ impl<'a> Index<'a> {
                     && let Some(member) = self.constant_member(file, imports, reference)
                 {
                     outcome = member;
+                }
+                let is_type =
+                    |&(id, _): &(u32, Confidence)| self.symbols[id as usize].kind.is_type();
+                if bare.contains(&reference.byte)
+                    && matches!(&outcome, Outcome::Targets(targets, _) if targets.iter().any(is_type))
+                {
+                    outcome = Outcome::External;
                 }
             }
             #[cfg(any(
@@ -8894,6 +8927,41 @@ impl<'a> Index<'a> {
                 .flat_map(|&class| self.members(class, name))
                 .collect();
             return pick_members(self, methods, Confidence::Inferred, reference.arity);
+        }
+        // `com.shop.Store.open(1)`: the class by its whole name.
+        if chain.len() > 1
+            && !shadowed
+            && jvm::is_jvm(self.file_type(file))
+            && let Some(classes) = if head.starts_with(char::is_uppercase) {
+                // `Outer.Inner.open(1)`
+                let classes = chain
+                    .iter()
+                    .all(|part| part.starts_with(char::is_uppercase) && is_identifier(part));
+                let found = classes
+                    .then(|| self.resolve_type(file, Some(imports), reference.scope, &dotted));
+                found.flatten().map(|(types, _)| types)
+            } else if imports.names.contains_key(head) {
+                None
+            } else {
+                self.jvm_class_path(file, &dotted)
+                    .map(|(_, classes)| classes)
+            }
+        {
+            let mut members: Ids = classes
+                .iter()
+                .flat_map(|&class| self.members(class, name))
+                .collect();
+            if members.is_empty() {
+                // `new com.shop.Store.Row()`
+                let named = self.types_by_name.get(name).into_iter().flatten();
+                members = named
+                    .copied()
+                    .filter(|&id| classes.contains(&self.symbols[id as usize].parent))
+                    .collect();
+            }
+            if !members.is_empty() {
+                return pick_members(self, members, Confidence::Exact, reference.arity);
+            }
         }
         // `((Row) value).name()`: the receiver states its class.
         let stated = self

@@ -959,7 +959,7 @@ impl Index<'_> {
         if depth > 6 {
             return None;
         }
-        let written = written.trim();
+        let written = without_annotations(written);
         let shared = if self.is_swift(file) && !written.starts_with('#') {
             Cow::Owned(swift_flow::plain(written)?)
         } else {
@@ -972,7 +972,8 @@ impl Index<'_> {
                 let bound = bound.trim_start();
                 bound
                     .strip_prefix("extends ")
-                    .or_else(|| bound.strip_prefix("super "))?
+                    .or_else(|| bound.strip_prefix("super "))
+                    .map(without_annotations)?
             }
             _ => written,
         };
@@ -1359,13 +1360,15 @@ impl Index<'_> {
             (NONE, _) => Vec::new(),
             (class, Some(receiver)) => {
                 let above = self.flow_above(receiver);
-                let holder = above.iter().find(|above| {
-                    class_of(above).is_some_and(|above| {
-                        above == class
-                            || self.symbols[above as usize].name
-                                == self.symbols[class as usize].name
-                    })
-                });
+                let of = |wanted: &dyn Fn(u32) -> bool| {
+                    let mut above = above.iter();
+                    above.find(|value| class_of(value).is_some_and(wanted))
+                };
+                // `Opt.Builder extends Arg.Builder<Builder>`: the very class before one with its
+                // name, which another part of a C# class has.
+                let named =
+                    |id: u32| self.symbols[id as usize].name == self.symbols[class as usize].name;
+                let holder = of(&|id| id == class).or_else(|| of(&named));
                 self.flow_bound(class, holder.map_or("", String::as_str))
             }
             (class, None) => self.flow_bound(class, ""),
@@ -1515,11 +1518,13 @@ impl Index<'_> {
         own: &[&'t str],
         found: &mut Variables<'t>,
     ) {
-        let written = written.trim().trim_end_matches('?').trim_end_matches("...");
+        let written = without_annotations(written)
+            .trim_end_matches('?')
+            .trim_end_matches("...");
         let written = written
             .strip_prefix("? extends ")
             .or_else(|| written.strip_prefix("? super "))
-            .unwrap_or(written);
+            .map_or(written, without_annotations);
         if let Some(name) = own.iter().find(|name| **name == written) {
             if value != "?" && !found.iter().any(|(known, _)| known == name) {
                 found.push((name, value.to_owned()));
@@ -2852,6 +2857,26 @@ fn stated_above<'t>(signature: &'t str, name: &str) -> Vec<&'t str> {
         }
     }
     found
+}
+
+/// `Row` of `@Nullable Row`.
+fn without_annotations(written: &str) -> &str {
+    let mut written = written.trim();
+    while written.starts_with('@') {
+        let Some(end) = written.find(|ch: char| ch.is_whitespace() || ch == '(') else {
+            break;
+        };
+        let close = if written[end..].starts_with('(') {
+            match super::chains::closing(written.as_bytes(), end, b'(', b')') {
+                Some(close) => close + 1,
+                None => break,
+            }
+        } else {
+            end
+        };
+        written = written[close..].trim_start();
+    }
+    written
 }
 
 #[cfg(test)]

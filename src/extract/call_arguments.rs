@@ -115,6 +115,15 @@ pub(super) fn add(
             continue;
         }
         let rest = source.get(reference.byte as usize..);
+        if file_type == FileType::Java
+            && reference.qualifier.is_none()
+            && reference.name.starts_with(char::is_uppercase)
+            && source
+                .get(..reference.byte as usize)
+                .is_some_and(|before| !before.trim_end().ends_with("new"))
+        {
+            reference.qualifier = Some(facts::JAVA_BARE.into());
+        }
         let made = made
             .binary_search_by_key(&reference.byte, |(byte, _)| *byte)
             .ok()

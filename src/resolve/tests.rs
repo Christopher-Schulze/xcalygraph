@@ -210,6 +210,7 @@ fn marked_calls_go_to_their_overloads() -> Result<(), Box<dyn std::error::Error>
         ("dart-exports-and-extensions", 100),
         ("cpp-chosen-overloads", 80),
         ("c-platform-forms", 8),
+        ("java-nested-and-generic", 60),
     ] {
         check_marks(name, least)?;
     }

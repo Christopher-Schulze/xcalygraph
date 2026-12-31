@@ -32,7 +32,7 @@ pets.Home.named -calls?-> pets.Cat.feed @32
 pets.Home.tapped -calls?-> pets.Dog.feed @42
 pets.Home.tapped -calls?-> pets.tap @42
 pets.Home.tapped -uses-> pets.Dog @42
-pets.Home.typed -calls?-> pets.Box.get @40
+pets.Home.typed -calls-> pets.Box.get @40
 pets.Home.typed -calls?-> pets.Dog.feed @40
 pets.Home.typed -uses-> pets.Box @40
 pets.Home.typed -uses-> pets.Dog @40

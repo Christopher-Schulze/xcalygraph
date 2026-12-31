@@ -566,7 +566,8 @@ impl Index<'_> {
                 .collect();
             // Java chooses among the methods of the class and of all above it.
             let mut all: Vec<Taking<'_>> = Vec::new();
-            if self.file_type(file) == Some(FileType::Java) && !fitting.is_empty() {
+            let java = self.file_type(file) == Some(FileType::Java);
+            if java && !fitting.is_empty() {
                 let above = self.methods_above(first);
                 let above = above.iter().copied();
                 let above = above.filter(|&method| self.takes(method, reference.arity));
@@ -636,6 +637,11 @@ impl Index<'_> {
                         .map(|taking| taking.symbol)
                         .filter(|&symbol| !open || !inside(symbol));
                     kept.extend(left.map(|symbol| (symbol, Confidence::Inferred)));
+                    // An argument does not tell between the own method and one above it.
+                    kept.extend(
+                        all.iter()
+                            .map(|taking| (taking.symbol, Confidence::Inferred)),
+                    );
                 }
             }
         }
@@ -1457,7 +1463,15 @@ impl Index<'_> {
             feature = "lang-kotlin",
             feature = "lang-swift"
         ))]
-        if value == Argument::Unknown
+        // `T` of `Result<char>.Value` says nothing, the receiver does; the value of `var next` is
+        // followed with its type arguments.
+        let followed = || {
+            let binding = self.binding(file, reference.scope, path, reference.line, reference.byte);
+            binding.is_some_and(|binding| !binding.declared)
+        };
+        if (value == Argument::Unknown
+            || matches!(value, Argument::Type(name, NONE) if is_variable(name))
+            || followed())
             && self.has_flow(file)
             && let Some((name, class)) = self.flow_argument(file, imports, reference, path)
         {
@@ -1662,7 +1676,11 @@ impl Index<'_> {
                         let called = part.strip_suffix("()").filter(|_| kotlin)?;
                         self.function_result(simple(name), called).map(held)
                     })
-                    .or_else(|| platform_result(shared(name), part).map(|name| (name, NONE)))
+                    .or_else(|| {
+                        let given = self.platform_gives(file, class, name, part);
+                        let given = given.or_else(|| platform_result(shared(name), part));
+                        given.map(|name| (name, NONE))
+                    })
                     .or_else(|| {
                         // `Calendar.getInstance()` makes one, `Thread.State.NEW` is one of the
                         // platform too.
@@ -2089,6 +2107,8 @@ impl Index<'_> {
                             return Some((ABOVE, last));
                         }
                         let element = last.trim_end_matches("...");
+                        // `Handler<Row>...`
+                        let element = element.split('<').next().unwrap_or(element);
                         if element == "?" {
                             let list = types.get(at).copied().unwrap_or_default();
                             let list = list.trim_start_matches("params ");
@@ -2416,6 +2436,13 @@ impl Index<'_> {
                 if let Some(takes) = takes {
                     // `(a, b) => a` is no `Action<Row>`.
                     return count.is_none_or(|count| count == takes).then_some(ABOVE);
+                }
+                if self.file_type(target_file) == Some(FileType::Java)
+                    && let Some(count) = count
+                    && let Some(takes) = self.java_function(target_file, target_scope, written)
+                {
+                    // `() -> 1` is no `Function<Row, Page>`.
+                    return (*count == takes).then_some(POSSIBLE);
                 }
                 let value = primitive(parameter).is_some()
                     || FINAL.contains(&parameter)
@@ -2791,12 +2818,68 @@ impl Index<'_> {
 
     /// The types above one of the platform, where they are all known and the file does not take the
     /// name from another library.
+    /// What a member of a type of the Java platform gives.
+    fn platform_gives(
+        &self,
+        file: u32,
+        class: u32,
+        name: &str,
+        step: &str,
+    ) -> Option<&'static str> {
+        #[cfg(feature = "lang-java")]
+        if class == NONE && self.file_type(file) == Some(FileType::Java) {
+            return self.java_result(file, name, step).or_else(|| {
+                // `Thread.State.NEW`
+                let nested = step.starts_with(char::is_uppercase) && !step.ends_with(')');
+                self.java_type(file, name).filter(|_| nested)?;
+                self.java_type(file, step).map(|it| it.name)
+            });
+        }
+        let _ = (file, class, name, step);
+        None
+    }
+
+    /// The number of parameters of a function that a parameter of Java takes.
+    fn java_function(&self, file: u32, scope: u32, written: &str) -> Option<usize> {
+        let written = written.split('<').next().unwrap_or(written);
+        if let Some((types, _)) = self.resolve_type(file, None, Some(scope), written) {
+            let &[class] = types.as_slice() else {
+                return None;
+            };
+            let symbol = &self.symbols[class as usize];
+            if symbol.kind != SymKind::Iface {
+                return None;
+            }
+            let own = self.symbols[self.base[symbol.file as usize] as usize..].iter();
+            let mut open = own
+                .take_while(|it| it.file == symbol.file)
+                .filter(|it| it.parent == class && it.kind.is_callable())
+                .filter(|it| {
+                    let head = before_name(&it.signature, &it.name);
+                    let mut words = head.split_whitespace();
+                    !words.any(|word| matches!(word, "default" | "static" | "private"))
+                });
+            let only = open.next().filter(|_| open.next().is_none())?;
+            return parameters(&only.signature, &only.name).map(|list| list.len());
+        }
+        #[cfg(feature = "lang-java")]
+        return self.java_type(file, written)?.functional;
+        #[cfg(not(feature = "lang-java"))]
+        None
+    }
+
     fn platform_types(&self, file: u32, name: &str) -> Option<&'static [&'static str]> {
         let more: &[(&str, &[&str])] = match self.file_type(file) {
             Some(FileType::Java) => &JAVA_TYPES,
             Some(FileType::CSharp) => &CSHARP_TYPES,
             _ => &[],
         };
+        #[cfg(feature = "lang-java")]
+        if self.file_type(file) == Some(FileType::Java)
+            && let Some(known) = self.java_type(file, name)
+        {
+            return Some(&known.above);
+        }
         let imports = self.file_imports.get(file as usize);
         let imported = imports.and_then(|imports| imports.names.get(name));
         if matches!(imported, Some(Target::External(library)) if !library.is_empty()) {
@@ -2989,7 +3072,7 @@ pub(super) fn before_name<'t>(signature: &'t str, name: &str) -> &'t str {
         .map_or("", |(at, _)| signature[..at].trim_end())
 }
 
-fn is_primitive(name: &str) -> bool {
+pub(super) fn is_primitive(name: &str) -> bool {
     PRIMITIVES.iter().any(|(plain, _)| *plain == name) || csharp_wider(name).is_some()
 }
 
@@ -3623,16 +3706,11 @@ fn parameter_type(parameter: &str) -> Option<&str> {
     let written = head.trim_end();
     if written.ends_with("...") {
         // `String... rest`: the dots stay with the type.
-        let start = written
-            .trim_end_matches('.')
+        let plain = written.trim_end_matches('.');
+        let start = plain[..plain.find('<').unwrap_or(plain.len())]
             .rfind([' ', '.'])
             .map_or(0, |at| at + 1);
-        let element = &written[start..];
-        return if element.contains('<') {
-            None
-        } else {
-            Some(element)
-        };
+        return Some(&written[start..]);
     }
     let end = written.find('<').unwrap_or(written.len());
     let array = written.ends_with("[]") && end < written.len();
@@ -3663,7 +3741,10 @@ fn shown_type(text: &str) -> Option<&str> {
     if end == text.len() {
         return Some(simple_type(text));
     }
-    (!text.ends_with("[]") && !text.ends_with("...")).then(|| simple(&text[..end]))
+    if text.ends_with("...") {
+        return Some(&text[text[..end].rfind('.').map_or(0, |at| at + 1)..]);
+    }
+    (!text.ends_with("[]")).then(|| simple(&text[..end]))
 }
 
 /// `Row...` of `a.b.Row...`
@@ -3809,8 +3890,12 @@ fn csharp_names<'t>(signature: &'t str, name: &str) -> Option<Vec<&'t str>> {
 
 /// The type parameters behind a name: `Send<TRow>(TRow row)`, `class Row<T>`.
 pub(super) fn csharp_variables<'t>(signature: &'t str, name: &str) -> Vec<&'t str> {
+    // `class Builder extends Row.Builder<Builder>` has none itself.
+    let parents = [" extends ", " implements ", " : "];
+    let ends = parents.iter().filter_map(|word| signature.find(word)).min();
     let open = crate::domain::places::places(signature, name)
         .map(|(at, _)| at + name.len())
+        .take_while(|&at| ends.is_none_or(|end| at <= end))
         .find(|&at| signature[at..].starts_with('<'));
     let Some(open) = open else {
         return Vec::new();
@@ -3820,7 +3905,11 @@ pub(super) fn csharp_variables<'t>(signature: &'t str, name: &str) -> Vec<&'t st
     };
     split_list(&signature[open + 1..close])
         .into_iter()
-        .filter_map(|part| without_attributes(part).split_whitespace().next_back())
+        .filter_map(|part| {
+            // `in T` of C#, `T extends Row` of Java
+            let name = without_attributes(part).split(" extends ").next()?;
+            name.split_whitespace().next_back()
+        })
         .collect()
 }
 

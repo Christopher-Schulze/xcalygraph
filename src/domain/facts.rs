@@ -251,6 +251,9 @@ pub const SALESFORCE_NAME: &str = "silphscope:salesforce:";
 pub const MODULE_ARGUMENT: &str = "silphscope:module-argument:";
 pub const MODULE_RESULT: &str = "silphscope:module-result:";
 
+/// Qualifier of the call `List(1)` of a Java method that is named like a class, unlike `new List(1)`.
+pub const JAVA_BARE: &str = "silphscope:bare";
+
 /// Qualifier of an R call through a generic function: `UseMethod("format")`.
 pub const R_DISPATCH: &str = "silphscope:r-dispatch";
 
