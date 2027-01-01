@@ -351,12 +351,15 @@ impl<'x, 'a> RustFlow<'x, 'a> {
         }
     }
 
-    /// Which of several methods of one type runs, `write` of `Call<Head>` or of `Call<Body>`.
+    /// Recover the receiver shape before choosing between implementations on one type.
     pub(super) fn narrowed(&self, reference: &Ref, before: &Outcome) -> Option<Outcome> {
         let Outcome::Targets(known, confidence) = before else {
             return None;
         };
-        if known.len() < 2 {
+        if let &[(target, _)] = known.as_slice() {
+            return self.borrowed_method(reference, target);
+        }
+        if known.is_empty() {
             return None;
         }
         let found = self.outcome(reference)?;
@@ -370,6 +373,76 @@ impl<'x, 'a> RustFlow<'x, 'a> {
             .collect();
         (!part.is_empty() && part.len() == targets.len() && part.len() < known.len())
             .then_some(Outcome::Targets(part, *confidence))
+    }
+
+    /// In an impl for &T, calling a method on &Self tries &&T before &T.
+    /// The ordinary member lookup already preferred the inherent method on T.
+    fn borrowed_method(&self, reference: &Ref, target: u32) -> Option<Outcome> {
+        let receiver = reference.qualifier.as_deref()?;
+        if !is_word(receiver) || self.index.by_name.get(reference.name.as_str())?.len() < 2 {
+            return None;
+        }
+        let index = self.index;
+        let caller = index.base[self.file as usize] + reference.scope?;
+        let block = index.rust_trait_block(caller)?;
+        if block.borrows == 0
+            || block.parameter
+            || index.rust_owner(target)? != block.owner.as_str()
+            || index.rust_trait_of(target).is_some()
+        {
+            return None;
+        }
+        let depth = if receiver == "self" {
+            self.receiver_depth(caller)?
+        } else {
+            let written = self.parameter_type(reference, receiver)?;
+            if written.trim_start_matches('&') != "Self" {
+                return None;
+            }
+            block.borrows + written.len() - "Self".len()
+        };
+        if depth < 2 {
+            return None;
+        }
+        let owners = index.rust_owner_of(caller)?;
+        let &[owner] = owners.as_slice() else {
+            return None;
+        };
+        let methods = index.members_direct(owner, reference.name.as_str());
+        if !methods.contains(&target) {
+            return None;
+        }
+        let visible = |name: &str| {
+            let Some(traits) = index.by_name.get(name) else {
+                return false;
+            };
+            traits.iter().any(|&id| {
+                index.symbols[id as usize].kind == SymKind::Trait
+                    && index.rust_item_module(self.file, id)
+                        == index.rust_item_module(self.file, caller)
+                    && index.rust_trait_in_scope(self.file, self.imports, id)
+            })
+        };
+        let mut direct = methods.into_iter().filter(|&method| {
+            self.receiver_depth(method) == Some(depth)
+                && index.rust_parameter_count(method) == Some((usize::from(reference.arity), true))
+                && index.rust_trait_of(method).is_some_and(visible)
+        });
+        let only = direct.next()?;
+        direct
+            .next()
+            .is_none()
+            .then(|| super::pick(&[only], Confidence::Inferred))
+    }
+
+    fn parameter_type(&self, reference: &Ref, receiver: &str) -> Option<&str> {
+        if self.line_of(receiver, reference.byte).is_some() {
+            return None;
+        }
+        let caller = self.index.base[self.file as usize] + reference.scope?;
+        parameters(self.index.header(caller))
+            .into_iter()
+            .find_map(|(name, written)| (name == receiver).then_some(written))
     }
 
     /// The method that a call on a value runs, when the type of the value tells it.
@@ -999,6 +1072,29 @@ impl<'x, 'a> RustFlow<'x, 'a> {
         if found.len() > 1 && behind_self {
             found.retain(|&mut method| method != around);
         }
+        let stated = (list && found.len() > 1)
+            .then(|| self.list_receiver(reference))
+            .flatten();
+        if let Some(written) = stated {
+            let fixed = |list: &str| {
+                let inner = list.strip_prefix('[').unwrap_or(list);
+                let inner = inner.strip_suffix(']').unwrap_or(inner).trim();
+                inner.contains(';') && rust_text::element(inner) != inner
+            };
+            let array = fixed(rust_text::pointee(written));
+            let matching: Ids = found
+                .iter()
+                .copied()
+                .filter(|&method| {
+                    self.index
+                        .rust_list_owner(method)
+                        .is_some_and(|owner| fixed(owner) == array)
+                })
+                .collect();
+            if !matching.is_empty() || !array {
+                found = matching;
+            }
+        }
         if found.len() > 1 {
             self.fitting(&mut found, reference, value);
         }
@@ -1007,16 +1103,20 @@ impl<'x, 'a> RustFlow<'x, 'a> {
         if found.len() > 1
             && (list || value == "str")
             && let Some(name) = reference.qualifier.as_deref()
-            && let Some(number) = self.line_of(name, reference.byte)
-            && let line = self.lines[number as usize]
-            && line.pattern == name
-            && (line.value == "\"\""
-                || line
-                    .value
-                    .strip_prefix('&')
-                    .and_then(|v| v.strip_suffix(']'))
-                    .and_then(|v| v.rsplit_once('['))
-                    .is_some_and(|(_, index)| rust_text::is_range(index)))
+            && (stated.is_some_and(|text| {
+                text.split_once('[')
+                    .is_some_and(|(prefix, _)| prefix.matches('&').count() == 1)
+            }) || self.line_of(name, reference.byte).is_some_and(|number| {
+                let line = self.lines[number as usize];
+                line.pattern == name
+                    && (line.value == "\"\""
+                        || line
+                            .value
+                            .strip_prefix('&')
+                            .and_then(|v| v.strip_suffix(']'))
+                            .and_then(|v| v.rsplit_once('['))
+                            .is_some_and(|(_, index)| rust_text::is_range(index)))
+            }))
         {
             let direct: Ids = found
                 .iter()
@@ -1078,6 +1178,25 @@ impl<'x, 'a> RustFlow<'x, 'a> {
             [_] => Some(super::pick(&found, Confidence::Inferred)),
             _ => None,
         }
+    }
+
+    /// A declared list can tell a fixed array from a slice even after value flow erased its length.
+    fn list_receiver(&self, reference: &Ref) -> Option<&str> {
+        let receiver = reference.qualifier.as_deref()?;
+        let written = if let Some(field) = receiver.strip_prefix("self.") {
+            let owners = self.index.owner_type(self.file, reference.scope)?;
+            let &[owner] = owners.as_slice() else {
+                return None;
+            };
+            *self.index.field_types.get(&(owner, field))?
+        } else {
+            self.parameter_type(reference, receiver)?
+        };
+        let written = written
+            .strip_prefix(facts::FULL_TYPE_PREFIX)
+            .unwrap_or(written);
+        let list = rust_text::pointee(written);
+        (list.starts_with('[') && list.ends_with(']')).then_some(written)
     }
 
     /// The methods `name` of `impl Shape for [Row]` for a list.

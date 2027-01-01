@@ -4361,6 +4361,95 @@ impl Hidden for Row {
 }
 
 #[test]
+fn rust_list_methods_distinguish_slices_and_fixed_arrays() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("rust-array-receiver")?;
+    root.write(
+        "src/lib.rs",
+        r#"pub trait Width { fn width(&self) -> usize; }
+impl<T> Width for &[T] {
+    fn width(&self) -> usize { self.len() }
+}
+impl<T, const N: usize> Width for [T; N] {
+    fn width(&self) -> usize { N }
+}
+impl<T, const N: usize> Width for &[T; N] {
+    fn width(&self) -> usize { N }
+}
+pub struct View<'a, T> { items: &'a [T] }
+impl<T> View<'_, T> {
+    pub fn count(&self) -> usize { self.items.width() }
+}
+pub fn count_arg(items: &[u8]) -> usize { items.width() }
+pub fn count_array(items: &[u8; 3]) -> usize { items.width() }
+"#,
+    )?;
+    let graph = graph_of(root.path())?;
+    let mut calls: Vec<_> = graph
+        .edges
+        .iter()
+        .filter_map(|edge| {
+            let target = graph.symbols.get(edge.target as usize)?;
+            (edge.kind == EdgeKind::Calls && target.name == "width")
+                .then_some((edge.line, target.line))
+        })
+        .collect();
+    calls.sort_unstable();
+    assert_eq!(calls, [(13, 3), (15, 3), (16, 6)]);
+    Ok(())
+}
+
+#[test]
+fn rust_borrowed_self_precedes_an_inherent_method_after_deref() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("rust-borrowed-self")?;
+    root.write(
+        "src/lib.rs",
+        r#"pub struct Frame(pub u8);
+impl Frame {
+    pub fn score(&self) -> u8 { self.0 }
+}
+pub trait Rate { fn score(&self) -> u8; }
+impl Rate for &Frame {
+    fn score(&self) -> u8 { (*self).score() + 1 }
+}
+pub trait Rank {
+    fn rank(&self, other: &Self) -> (u8, u8, u8);
+    fn compare(&self, other: &Self) -> bool;
+}
+impl Rank for &Frame {
+    fn rank(&self, other: &Self) -> (u8, u8, u8) {
+        let own = self.score();
+        let next = other.score();
+        let direct = (*self).score();
+        (own, next, direct)
+    }
+    fn compare(&self, other: &Self) -> bool {
+        other.score() == (*self).score()
+    }
+}
+mod hidden {
+    pub trait Decoy { fn score(&self) -> u8; }
+    impl Decoy for &super::Frame {
+        fn score(&self) -> u8 { self.0 + 2 }
+    }
+}
+"#,
+    )?;
+    let graph = graph_of(root.path())?;
+    let mut calls: Vec<_> = graph
+        .edges
+        .iter()
+        .filter_map(|edge| {
+            let target = graph.symbols.get(edge.target as usize)?;
+            (edge.kind == EdgeKind::Calls && target.name == "score")
+                .then_some((edge.line, target.line))
+        })
+        .collect();
+    calls.sort_unstable();
+    assert_eq!(calls, [(7, 3), (15, 7), (17, 3), (21, 3), (21, 7)]);
+    Ok(())
+}
+
+#[test]
 fn rust_literal_dispatch_keeps_byte_prefixes_and_borrows() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("rust-literals")?;
     root.write(

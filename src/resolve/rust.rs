@@ -1150,7 +1150,7 @@ impl<'a> Index<'a> {
         Some(symbol.owner.as_str())
     }
 
-    fn rust_trait_in_scope(&self, file: u32, imports: &Imports, symbol: u32) -> bool {
+    pub(super) fn rust_trait_in_scope(&self, file: u32, imports: &Imports, symbol: u32) -> bool {
         let module = self.module_of(self.symbols[symbol as usize].file);
         let named = |target: &Target| matches!(target, Target::Symbols(s) if s.contains(&symbol));
         module == self.module_of(file)
