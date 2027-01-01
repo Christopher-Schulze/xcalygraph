@@ -86,6 +86,29 @@ with tempfile.TemporaryDirectory(prefix="verification-target.", dir=repo / ".cac
                                 capture_output=True, text=True, check=True)
         assert result.stdout.strip() == expected
 
+    # Force pressure with a real, unattainable reservation. Only the first target may lose state.
+    incremental = first_target / "debug/incremental"
+    other = second_target / "debug/incremental"
+    assert incremental.is_dir() and other.is_dir()
+    (first_target / "tuning").symlink_to(second_target / "debug", target_is_directory=True)
+    reserve = ["bash", "-euo", "pipefail", "-c", 'source "$1"; reserve_gate_space "$2" "${3-}"',
+               "gate", repo / "scripts/utils/gate-space.sh"]
+    if shutil.disk_usage(first_target).free >= 11 * 1024**3:
+        subprocess.run([*reserve, "0"], env=derived_environment, check=True)
+        assert incremental.is_dir()
+        # Fit the running phase above the stop threshold, but force debug reclamation.
+        growth = str(shutil.disk_usage(first_target).free // 1024 - 7 * 1024**2)
+        subprocess.run([*reserve, growth], env=derived_environment, check=True)
+        assert not incremental.exists() and other.is_dir()
+    impossible = str(shutil.disk_usage(first_target).total // 1024)
+    refused = subprocess.run([*reserve, impossible], env=derived_environment, capture_output=True, text=True)
+    assert refused.returncode != 0 and "insufficient space" in refused.stderr, refused.stderr
+    assert not incremental.exists() and other.is_dir()
+    finished = subprocess.run([*reserve, impossible, "finished"], env=derived_environment)
+    assert finished.returncode != 0 and other.is_dir()
+    assert (first_target / "debug/checkout-fixture").is_file()
+    assert (first_target / ".silphscope-verification-owner").is_file()
+
     # Without another target the checkout's own one serves, also when an ordinary build made it.
     own_environment = {key: value for key, value in environment.items()
                        if key not in ("CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR")}

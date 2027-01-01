@@ -70,7 +70,8 @@ if command -v go >/dev/null; then
   GOCACHE="$(go env GOCACHE)"
   export GOCACHE
 fi
-export HOME="${work}/home" TMPDIR="${work}/temporary" XDG_CONFIG_HOME="${work}/home/config"
+# A compiler cache daemon outlives this run. Only the tests get the disposable TMPDIR.
+export HOME="${work}/home" XDG_CONFIG_HOME="${work}/home/config"
 export RUSTUP_HOME="${TOOLCHAIN_HOME}" CARGO_HOME="${PACKAGE_HOME}"
 # Warnings fail the gate without changing the compiler flags: other flags would build every
 # dependency a second time.
@@ -99,14 +100,7 @@ bash "${REPO_ROOT}/scripts/utils/verification-source.sh" \
   bash "${REPO_ROOT}/scripts/tests/test-execution.sh" "${work}" "${mode}"
 # The guard above proved that no file changed meanwhile.
 printf '%s %s\n' "${mode}" "$(content_key)" > "${GREEN}"
-# The build stays for the next gate and for ordinary work. Below 10 GiB of free disk a green gate
-# first removes the incremental state, which costs seconds to rebuild, then what this package built,
-# then the whole build.
-short_of_disk() {
-  local free_kib
-  free_kib="$(df -Pk "${REPO_ROOT}" | awk 'NR == 2 { print $4 }')"
-  (( free_kib < 10 * 1024 * 1024 ))
-}
-if short_of_disk; then rm -rf -- "${CARGO_TARGET_DIR}"/*/incremental; fi
-if short_of_disk; then cargo clean --locked --package silphscope --target-dir "${CARGO_TARGET_DIR}"; fi
-if short_of_disk; then cargo clean --locked --target-dir "${CARGO_TARGET_DIR}"; fi
+# shellcheck source=/dev/null
+source "${REPO_ROOT}/scripts/utils/gate-space.sh"
+if ! reserve_gate_space 0 finished; then cargo clean --locked --package silphscope --target-dir "${CARGO_TARGET_DIR}"; fi
+if ! gate_has_space 0; then cargo clean --locked --target-dir "${CARGO_TARGET_DIR}"; fi

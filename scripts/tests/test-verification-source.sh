@@ -250,6 +250,48 @@ with tempfile.TemporaryDirectory(prefix="verification-source.", dir=repo / ".cac
             first_process.kill()
             first_process.wait()
 
+    # A compiler cache can outlive the command that started it, with its descriptors open.
+    descendant = """
+import os, sys, time
+from pathlib import Path
+state, ready, stop, done = map(Path, sys.argv[1:5])
+if "SILPHSCOPE_VERIFICATION_FD" in os.environ:
+    fd = int(os.environ["SILPHSCOPE_VERIFICATION_FD"])
+else:
+    for entry in os.listdir("/dev/fd"):
+        try:
+            if os.path.samestat(state.stat(), os.fstat(int(entry))):
+                fd = int(entry)
+                break
+        except OSError:
+            continue
+    else:
+        raise AssertionError("missing inherited verification descriptor")
+assert os.path.samestat(state.stat(), os.fstat(fd))
+if os.fork():
+    sys.exit(int(sys.argv[5]))
+ready.touch()
+deadline = time.monotonic() + 15
+while not stop.exists() and time.monotonic() < deadline:
+    time.sleep(0.01)
+os.close(fd)
+done.touch()
+"""
+    for mode, status in (([], 7), (["--export-lock"], 0)):
+        ready, stop, done = (work / f"{name}-{status}" for name in ("ready", "stop", "done"))
+        try:
+            result = subprocess.run(["bash", helper, *mode, "python3", "-c", descendant,
+                                     state, ready, stop, done, str(status)], cwd=root, env=environment)
+            assert result.returncode == status
+            wait_for(ready)
+            with state.open("rb") as stream:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                assert not done.exists(), "descendant already exited"
+        finally:
+            stop.touch()
+            if ready.exists():
+                wait_for(done)
+
     external = work / "external-dep"
     (external / "src").mkdir(parents=True)
     shutil.copyfile(root / "dep/Cargo.toml", external / "Cargo.toml")

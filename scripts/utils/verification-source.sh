@@ -183,6 +183,7 @@ with os.fdopen(descriptor, "r+b") as state:
     data = state.read()
     if not data.startswith(header):
         raise SystemExit("verification-source.sh: state ownership is unverified")
+    result = None
     try:
         current = snapshot()
         encoded = json.dumps(current, sort_keys=True, separators=(",", ":")).encode()
@@ -260,4 +261,9 @@ with os.fdopen(descriptor, "r+b") as state:
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print("verification-source.sh: " + str(error), file=sys.stderr)
         raise SystemExit(1) from error
+    finally:
+        # A compiler daemon may keep a duplicate open long after the writer exits.
+        # If interrupted while the writer is running, leave its inherited lock intact.
+        if result is not None and result.returncode >= 0:
+            fcntl.flock(state.fileno(), fcntl.LOCK_UN)
 PYTHON

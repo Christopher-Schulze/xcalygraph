@@ -11,15 +11,24 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && printf '%s.' "$PWD")"
 REPO_ROOT="${REPO_ROOT%.}"
 readonly REPO_ROOT
 cd "${REPO_ROOT}"
-# Compiling yields to other work on the machine: measured against eight busy threads, those keep
-# 95 % of their speed instead of 77 %. Tests run at normal priority because some have deadlines.
-yielding() {
-  if command -v taskpolicy >/dev/null; then
-    taskpolicy -c utility "$@"
-  else
-    nice -n 10 "$@"
+# shellcheck source=/dev/null
+source "${REPO_ROOT}/scripts/utils/gate-space.sh"
+# Under pressure compile the unit harness separately so its incremental state
+# can be freed before linking the application and the integration tests.
+tuning_gib=0
+if [[ -f "${REPO_ROOT}/.cache/instruction-baseline.tsv" ]] && /usr/bin/time -l true 2>&1 | grep 'instructions retired' >/dev/null; then
+  tuning_gib=3
+  if [[ -x "${CARGO_TARGET_DIR}/tuning/silphscope" && -d "${CARGO_TARGET_DIR}/tuning/incremental" ]]; then
+    tuning_gib=1
   fi
-}
+fi
+if [[ -z "${CI-}" ]] && ! gate_has_space 0 8; then
+  echo "gate: insufficient space to start, need 5 GiB plus 3 GiB for the first builds" >&2
+  exit 1
+fi
+# Keep the caller's normal priority. Never raise a stricter one-worker limit.
+if [[ "${CARGO_BUILD_JOBS:-}" != 1 ]]; then export CARGO_BUILD_JOBS=2; fi
+if [[ "${RUST_TEST_THREADS:-}" != 1 ]]; then export RUST_TEST_THREADS=2; fi
 # Every step reports its processor and wall seconds: load that creeps in shows in the next run.
 report="${work}/steps"
 readonly report
@@ -46,7 +55,7 @@ readonly complete
 step format cargo fmt --all --check
 check_feature_subset() {
   bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile debug
-  yielding cargo check --locked "$@" --bin silphscope
+  cargo check --locked "$@" --bin silphscope
 }
 # Without any language every missing switch shows. Each further subset is one more reading of the
 # whole crate; every push checks them in CI.
@@ -57,16 +66,23 @@ if (( complete )); then
   done
 fi
 bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile debug
-step clippy yielding cargo clippy --all-targets --locked --jobs 1 -- -D warnings
+step clippy cargo clippy --all-targets --locked --jobs 1 -- -D warnings
+if [[ -z "${CI-}" ]] && ! gate_has_space 0; then
+  reserve_gate_space "$((3 * 1024 * 1024))"
+  bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile debug
+  step "unit harness" cargo test --locked --bin silphscope --no-run --jobs 1
+  reserve_gate_space "$((2 * 1024 * 1024))"
+fi
 bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile debug
 # Two large test links at once can exceed the compiler job budget on macOS.
 # Serialize preparation only. The test harness keeps its own thread count.
-step "build tests" yielding cargo test --locked --no-run --jobs 1
+step "build tests" cargo test --locked --no-run --jobs 1
+if [[ -z "${CI-}" ]]; then reserve_gate_space 0; fi
 # Limit nested work only for correctness checks. Explicit worker-count tests
 # configure their own pools and the performance commands keep their own controls.
 export RAYON_NUM_THREADS=1
 # A walk that never ends in one test must not take the machine down.
-limited() { bash "${REPO_ROOT}/scripts/utils/run-limited.sh" 4096 2400 "$@"; }
+limited() { TMPDIR="${work}/temporary" bash "${REPO_ROOT}/scripts/utils/run-limited.sh" 4096 2400 "$@"; }
 step tests limited cargo test --locked --no-fail-fast
 if [[ -d "${REPO_ROOT}/.cache/corpus-snapshots" ]]; then
   step "corpus samples" limited cargo test --locked --bin silphscope corpus_sample_matches_engine -- --ignored
@@ -75,7 +91,7 @@ else
 fi
 unset RAYON_NUM_THREADS
 bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile debug
-yielding cargo build --locked --bin silphscope --message-format=json > "${work}/build.jsonl"
+cargo build --locked --bin silphscope --message-format=json > "${work}/build.jsonl"
 binary="$(python3 -I - "${work}/build.jsonl" <<'PYTHON'
 import json
 import sys
@@ -91,15 +107,18 @@ print(executables[0])
 PYTHON
 )"
 # Do not overlap the debug scaling check with the tuning build.
-step scaling bash "${REPO_ROOT}/scripts/benchmarks/check-scaling.sh" "${binary}"
+TMPDIR="${work}/temporary" step scaling bash "${REPO_ROOT}/scripts/benchmarks/check-scaling.sh" "${binary}"
 if [[ ! -f "${REPO_ROOT}/.cache/instruction-baseline.tsv" ]]; then
   echo "check-instructions.sh: no local baseline; instructions unchecked" >&2
-elif ! /usr/bin/time -l true 2>&1 | grep 'instructions retired' >/dev/null; then
+elif (( tuning_gib == 0 )); then
   echo "check-instructions.sh: no retired-instruction count; instructions unchecked" >&2
 else
+  if [[ -z "${CI-}" ]]; then
+    reserve_gate_space "$((tuning_gib * 1024 * 1024))"
+  fi
   bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile tuning
   tuning_build() {
-    yielding cargo build --profile tuning --locked --bin silphscope --message-format=json \
+    cargo build --profile tuning --locked --bin silphscope --message-format=json \
       > "${work}/tuning-build.jsonl"
   }
   step "tuning build" tuning_build
@@ -117,9 +136,10 @@ if len(executables) != 1:
 print(executables[0])
 PYTHON
 )"
-  step instructions bash "${REPO_ROOT}/scripts/benchmarks/check-instructions.sh" "${instruction_binary}"
+  TMPDIR="${work}/temporary" step instructions bash "${REPO_ROOT}/scripts/benchmarks/check-instructions.sh" "${instruction_binary}"
 fi
 [[ "${mode}" == all ]] || exit 0
+export TMPDIR="${work}/temporary"
 # One script at a time. Continue after a failure so every regression reports.
 regressions="$(cat <<'LIST'
 refresh-sequences binary
