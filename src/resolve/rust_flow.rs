@@ -612,6 +612,15 @@ impl<'x, 'a> RustFlow<'x, 'a> {
             return Some(found);
         }
         let line = line?;
+        if line.pattern == "::"
+            && let Some(scope) = site.scope
+            && let Some(method) = self.returned_factory(qualifier, name, base + scope, before)
+        {
+            return Some(super::pick(&[method], Confidence::Inferred));
+        }
+        if name == "new" || line.pattern == "::" && line.value.is_empty() {
+            return None;
+        }
         if qualifier == "Default" && name == "default" {
             let wanted = self.wanted(line, site)?;
             return self.of_trait(&wanted, "Default", name, Confidence::Inferred);
@@ -679,6 +688,50 @@ impl<'x, 'a> RustFlow<'x, 'a> {
         Some(Outcome::Targets(found, confidence))
     }
 
+    /// `Make::build(n)` returned by a sibling of `build` in the same impl.
+    /// The trait declaration and both methods must agree on a result carrying Self.
+    fn returned_factory(
+        &self,
+        qualifier: &str,
+        name: &str,
+        caller: u32,
+        before: &Outcome,
+    ) -> Option<u32> {
+        let block = self.index.rust_trait_block(caller)?;
+        if block.name != qualifier {
+            return None;
+        }
+        let Outcome::Targets(targets, _) = before else {
+            return None;
+        };
+        let &[(declared, _)] = targets.as_slice() else {
+            return None;
+        };
+        let symbols = &self.index.symbols;
+        let bound = symbols.get(symbols.get(declared as usize)?.parent as usize)?;
+        // A result of Self does not decide the trait's generic arguments.
+        if bound.kind != SymKind::Trait || bound.name != block.name || bound.signature.contains('<')
+        {
+            return None;
+        }
+        let result = *self.index.returns.get(&caller)?;
+        // An alias like Out<T> = <T as Project>::Value can erase T.
+        let (wrapper, arguments) = split(result);
+        if self.index.returns.get(&declared) != Some(&result)
+            || !(result == "Self"
+                || matches!(wrapper, "Result" | "Option")
+                    && arguments.first() == Some(&"Self")
+                    && !self.index.by_name.get(wrapper).is_some_and(|ids| {
+                        ids.iter()
+                            .any(|&id| symbols[id as usize].kind == SymKind::Alias)
+                    }))
+        {
+            return None;
+        }
+        let method = self.in_block(name, caller, block)?;
+        (self.index.returns.get(&method) == Some(&result)).then_some(method)
+    }
+
     /// `Self::limits()` in `impl Float for f32`: the function of the same block.
     fn beside(&self, name: &str, around: u32) -> Option<u32> {
         let symbols = &self.index.symbols;
@@ -690,6 +743,12 @@ impl<'x, 'a> RustFlow<'x, 'a> {
         {
             return None;
         }
+        self.in_block(name, around, block)
+    }
+
+    fn in_block(&self, name: &str, around: u32, block: &super::rust::ImplTrait) -> Option<u32> {
+        let symbols = &self.index.symbols;
+        let owner = self.index.rust_owner(around)?;
         let of_block = |method: &u32| {
             symbols[*method as usize].file == self.file
                 && symbols[*method as usize].kind.is_callable()
@@ -766,9 +825,14 @@ impl<'x, 'a> RustFlow<'x, 'a> {
             return known.clone();
         }
         let parameters = rust_text::parameters(self.index.header(method));
-        let taken = parameters
-            .first()
-            .map(|(_, written)| self.plain(written, self.written_in(method, None, &[]), 0));
+        let taken = parameters.first().map(|(_, written)| {
+            // This cache belongs to the method, not to one concrete slice.
+            if rust_text::pointee(written) == "Self" && self.index.rust_list_owner(method).is_some()
+            {
+                return "Self".to_owned();
+            }
+            self.plain(written, self.written_in(method, None, &[]), 0)
+        });
         self.taken.borrow_mut().insert(method, taken.clone());
         taken
     }
@@ -912,7 +976,7 @@ impl<'x, 'a> RustFlow<'x, 'a> {
             found.retain(|&mut method| method != around);
         }
         if found.len() > 1 {
-            self.fitting(&mut found, reference);
+            self.fitting(&mut found, reference, value);
         }
         if found.len() > 1 {
             // Two traits, or `&[u8]` and `[u8]`: the `impl` around the call has the nearest.
@@ -967,7 +1031,7 @@ impl<'x, 'a> RustFlow<'x, 'a> {
 
     /// Leaves the methods whose first parameter takes the first argument of the call:
     /// `find(text)` of `impl Find<&str>` and `impl Find<char>` for one type.
-    fn fitting(&self, methods: &mut Ids, reference: &Ref) {
+    fn fitting(&self, methods: &mut Ids, reference: &Ref, receiver: &str) {
         let Some(&line) = self.given.get(&reference.byte) else {
             return;
         };
@@ -981,17 +1045,64 @@ impl<'x, 'a> RustFlow<'x, 'a> {
         let Some(argument) = self.expression(&mut Text::new(value), site, true) else {
             return;
         };
-        let taking: Ids = methods
-            .iter()
-            .copied()
-            .filter(|&method| {
-                self.first_taken(method)
-                    .is_some_and(|taken| fits(&taken, &argument))
-            })
-            .collect();
+        let mut taking = Ids::new();
+        let mut exact = Ids::new();
+        for &method in methods.iter() {
+            let Some(taken) = self.first_taken(method) else {
+                continue;
+            };
+            let parameter = if taken == "Self" {
+                receiver
+            } else {
+                taken.as_str()
+            };
+            if fits(parameter, &argument) {
+                taking.push(method);
+                if parameter == argument && receiver == argument && !argument.contains('_') {
+                    exact.push(method);
+                }
+            }
+        }
+        // The value reader also treats arrays as lists. Require evidence of
+        // a slice before preferring Self to an unknown associated type.
+        if taking.len() > 1
+            && receiver.starts_with('[')
+            && let &[only] = exact.as_slice()
+            && let Some(bound) = self.index.rust_trait_of(only)
+            && taking
+                .iter()
+                .all(|&method| self.index.rust_trait_of(method) == Some(bound))
+            && self.borrowed_slice(value, site)
+        {
+            taking = exact;
+        }
         if !taking.is_empty() {
             *methods = taking;
         }
+    }
+
+    fn borrowed_slice(&self, value: &str, site: Site<'_>) -> bool {
+        let Some((base, member)) = value.strip_prefix('&').and_then(|v| v.rsplit_once('.')) else {
+            return false;
+        };
+        let Some(owner) = self.name(base, site) else {
+            return false;
+        };
+        let written = if let Some(method) = member.strip_suffix("()") {
+            if matches!(owner.as_str(), "str" | "String") && method == "as_bytes" {
+                return true;
+            }
+            self.method_named(&owner, method)
+                .and_then(|target| self.index.returns.get(&target).copied())
+        } else {
+            class_of(&owner).and_then(|class| self.index.field_types.get(&(class, member)).copied())
+        };
+        written.is_some_and(|text| {
+            let text = text.strip_prefix(facts::FULL_TYPE_PREFIX).unwrap_or(text);
+            text.starts_with('&')
+                && rust_text::pointee(text).starts_with('[')
+                && !text.contains(';')
+        })
     }
 
     /// The method that a trait of the project gives to all types with another one:
@@ -1063,7 +1174,7 @@ impl<'x, 'a> RustFlow<'x, 'a> {
             && let line = self.lines[line as usize]
             && let Some((path, _)) = line.value.split_once('(')
             && rust_text::is_path(path)
-            && let Outcome::Targets(targets, _) = self.resolve(path, site)
+            && let Outcome::Targets(targets, _) = self.resolve(path, site, RefKind::Call)
             && let Some(&(target, _)) = targets.first()
         {
             return stated(self.index.returns.get(&target)?);
@@ -2583,7 +2694,8 @@ impl<'x, 'a> RustFlow<'x, 'a> {
                 known(self.plain(written, self.written_in(class, Some(&this), &[]), 0))
             });
         }
-        if let Outcome::Targets(targets, _) = self.resolve(path, site)
+        // In Table::<()>::new() the receiver names Table without calling it.
+        if let Outcome::Targets(targets, _) = self.resolve(path, site, RefKind::Value)
             && let Some(&(target, _)) = targets.first()
         {
             let record = &self.index.symbols[target as usize];
@@ -2672,9 +2784,12 @@ impl<'x, 'a> RustFlow<'x, 'a> {
         known(self.plain(qualifier, self.here(site), 0))
     }
 
-    fn resolve(&self, path: &str, site: Site<'_>) -> Outcome {
-        let call = receiver_call(path, site.scope, site.line, site.byte);
-        self.index.resolve_ref(self.file, self.imports, &call)
+    fn resolve(&self, path: &str, site: Site<'_>, kind: RefKind) -> Outcome {
+        let reference = Ref {
+            kind,
+            ..receiver_call(path, site.scope, site.line, site.byte)
+        };
+        self.index.resolve_ref(self.file, self.imports, &reference)
     }
 
     /// A value of the other reader of Rust values.
@@ -2767,7 +2882,7 @@ impl<'x, 'a> RustFlow<'x, 'a> {
             }
             return Some(self.with_arguments(owner, &variables));
         }
-        if let Outcome::Targets(targets, _) = self.resolve(path, site)
+        if let Outcome::Targets(targets, _) = self.resolve(path, site, RefKind::Call)
             && let Some(&(target, _)) = targets.first()
         {
             let record = &self.index.symbols[target as usize];
@@ -3247,7 +3362,9 @@ impl<'x, 'a> RustFlow<'x, 'a> {
             .and_then(|rest| rest.strip_suffix(')'))
         {
             let parts = list(inner);
-            if let [one] = parts.as_slice() {
+            if let [one] = parts.as_slice()
+                && !inner.trim_end().ends_with(',')
+            {
                 return next(one);
             }
             let parts: Vec<String> = parts.into_iter().map(next).collect();

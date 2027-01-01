@@ -176,29 +176,32 @@ pub(super) fn impl_headers(references: &[Ref]) -> Vec<ImplHeader> {
     headers
 }
 
+pub(super) enum ImplOwner {
+    Direct,
+    Shared,
+}
+
 impl<'a> Index<'a> {
     /// Rust impls can live outside the declaring module. Resolve the declared owner there
     /// before associating it with a same-name type from the crate-wide method table.
-    pub(super) fn rust_impl_owner_matches(&self, owner: u32, method: u32) -> bool {
+    pub(super) fn rust_impl_owner(&self, owner: u32, method: u32) -> Option<ImplOwner> {
         let candidate = &self.symbols[method as usize];
         let target = &self.symbols[owner as usize];
         if candidate.parent != NONE && self.symbols[candidate.parent as usize].kind.is_type() {
-            return candidate.parent == owner;
+            return (candidate.parent == owner).then_some(ImplOwner::Direct);
         }
         let scope = method - self.base[candidate.file as usize];
-        let Some(facts) = self.facts(candidate.file) else {
-            return false;
-        };
+        let facts = self.facts(candidate.file)?;
         let name = facts.symbols[scope as usize].owner.as_str();
         // A blanket impl does not belong to an unrelated type named like its parameter.
         if self.rust_owner_is_parameter(method, name) {
-            return false;
+            return None;
         }
         if candidate.file == target.file
             && candidate.parent == target.parent
             && name == target.name.as_str()
         {
-            return true;
+            return Some(ImplOwner::Direct);
         }
         // Nothing outside a function names a type declared in its body.
         let body = target.parent;
@@ -213,15 +216,25 @@ impl<'a> Index<'a> {
             })
             .any(|parent| parent == body)
         {
-            return false;
+            return None;
         }
-        let Some(_guard) = DepthGuard::enter() else {
-            return false;
-        };
+        let _guard = DepthGuard::enter()?;
         let around = (candidate.parent != NONE)
             .then(|| candidate.parent - self.base[candidate.file as usize]);
-        self.resolve_type(candidate.file, None, around, name)
-            .is_some_and(|(types, _)| types.as_slice() == [owner])
+        let (types, _) = self.resolve_type(candidate.file, None, around, name)?;
+        if types.as_slice() == [owner] {
+            return Some(ImplOwner::Direct);
+        }
+        // Alternative declarations in one module share its out-of-line
+        // impls. Imports from distinct modules never establish that.
+        let same_module = |&id: &u32| {
+            let other = &self.symbols[id as usize];
+            other.file == target.file
+                && other.parent == target.parent
+                && other.kind == target.kind
+                && other.name == target.name
+        };
+        (types.contains(&owner) && types.iter().all(same_module)).then_some(ImplOwner::Shared)
     }
 
     pub(super) fn rust_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
@@ -953,11 +966,80 @@ impl<'a> Index<'a> {
         given == count || with_self && given == count + 1
     }
 
-    /// `Values { .. }`: a struct with named fields is never called.
+    /// A private trait declared beside its impl cannot add a method in a sibling module.
+    pub(super) fn rust_hidden_method(&self, file: u32, method: u32) -> bool {
+        let Some(symbol) = self.symbols.get(method as usize) else {
+            return false;
+        };
+        if symbol.file == file || symbol.kind != SymKind::Method {
+            return false;
+        }
+        let local = |id: u32| {
+            let bound = &self.symbols[id as usize];
+            bound.kind == SymKind::Trait
+                && bound.parent == NONE
+                && bound.signature.starts_with("trait ")
+                // A descendant can call through a trait object without importing its trait.
+                && !rust_encloses(
+                    &self.modules.modules[self.module_of(bound.file) as usize].key,
+                    &self.modules.modules[self.module_of(file) as usize].key,
+                )
+        };
+        if symbol.parent != NONE && self.symbols[symbol.parent as usize].kind == SymKind::Trait {
+            return local(symbol.parent);
+        }
+        let Some(name) = self.rust_trait_of(method) else {
+            return false;
+        };
+        self.by_module
+            .get(&(self.module_of(symbol.file), name))
+            .is_some_and(|ids| matches!(ids.as_slice(), &[id] if local(id)))
+    }
+
+    /// A derived trait can supply the method being delegated to a field. An
+    /// explicit impl of another trait with the same method name is no proof.
+    pub(super) fn rust_derived_instead(&self, method: u32, bound: &str) -> bool {
+        if self
+            .symbols
+            .get(method as usize)
+            .is_none_or(|symbol| symbol.kind != SymKind::Method)
+            || self
+                .rust_trait_of(method)
+                .is_none_or(|other| other == bound)
+            // A project trait and a derive macro can have the same name.
+            || self.by_name.get(bound).is_some_and(|ids| {
+                ids.iter().any(|&id| self.symbols[id as usize].kind == SymKind::Trait)
+            })
+            // A by-value method wins before auto-borrow for a derived method.
+            || !self.header(method).split_once('(').is_some_and(|(_, rest)| {
+                rest.split([',', ')']).next().is_some_and(|first| first.trim() == "&self")
+            })
+        {
+            return false;
+        }
+        self.rust_owner_of(method).is_some_and(|owners| {
+            !owners.is_empty()
+                && owners.iter().all(|&owner| {
+                    let file = self.symbols[owner as usize].file;
+                    let local = owner - self.base[file as usize];
+                    self.surface(file)
+                        .and_then(|surface| {
+                            surface.source_identity(SourceIdentityKind::RustDerives, local)
+                        })
+                        .is_some_and(|names| {
+                            names.split_ascii_whitespace().any(|name| name == bound)
+                        })
+                })
+        })
+    }
+
+    /// A bare call constructs a tuple struct or an enum variant, never the enum itself.
     pub(super) fn rust_has_no_constructor(&self, symbol: u32) -> bool {
         let record = &self.symbols[symbol as usize];
         let local = symbol - self.base[record.file as usize];
-        record.kind == SymKind::Struct && self.rust_named_fields.contains(&(record.file, local))
+        record.kind == SymKind::Enum
+            || record.kind == SymKind::Struct
+                && self.rust_named_fields.contains(&(record.file, local))
     }
 
     /// What a `use` line inside of a function around `reference` brings under its name: the

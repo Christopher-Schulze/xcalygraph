@@ -55,7 +55,12 @@ pub(super) fn add(text: &str, tokens: impl Iterator<Item = Token>, parsed: &mut 
     }
     let code = Paired::new(text, tokens);
     local_items(&code, spans, facts);
-    let fields = written_fields(&code, spans, facts);
+    let mut identities = facts
+        .source_identities
+        .take()
+        .unwrap_or_default()
+        .into_vec();
+    let fields = written_fields(&code, spans, facts, &mut identities);
     let mut locals = String::new();
     if !read.is_empty() {
         macro_bindings(&code, spans, facts);
@@ -68,11 +73,6 @@ pub(super) fn add(text: &str, tokens: impl Iterator<Item = Token>, parsed: &mut 
         reader.read();
         locals = reader.kept(read, facts);
     }
-    let mut identities = facts
-        .source_identities
-        .take()
-        .unwrap_or_default()
-        .into_vec();
     for (kind, identity) in [
         (SourceIdentityKind::WrittenLocals, locals),
         (SourceIdentityKind::WrittenFields, fields),
@@ -370,7 +370,7 @@ pub(super) fn add_headers(text: &str, spans: &Spans, facts: &mut Facts) {
         if header.contains("//") || header.contains("/*") || header.contains("#[") {
             continue;
         }
-        let header = super::engine::tidy_brackets(&header);
+        let header = super::engine::tidy_rust_brackets(&header);
         if header.trim_end() != symbol.signature.trim_end()
             && let Ok(index) = u32::try_from(index)
         {
@@ -423,9 +423,53 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
         .filter(|word| !word.is_empty())
 }
 
+/// Only direct derives on the type count. A cfg_attr may never apply.
+fn derives(code: &Paired<'_>, mut at: usize, start: usize) -> String {
+    if code.before(at, 1) == ")" {
+        let open = code.partner[at - 1] as usize;
+        if code.at(open) == "(" && code.before(open, 1) == "pub" {
+            at = open;
+        }
+    }
+    if code.before(at, 1) == "pub" {
+        at -= 1;
+    }
+    // A macro in the type's body can contain another declaration as tokens.
+    if code.start(at) != start {
+        return String::new();
+    }
+    let mut names = String::new();
+    while code.before(at, 1) == "]" {
+        let open = code.partner[at - 1] as usize;
+        if code.at(open) != "[" || code.before(open, 1) != "#" {
+            break;
+        }
+        if code.at(open + 1) == "derive"
+            && code.at(open + 2) == "("
+            && code.behind(open + 2) == at - 1
+        {
+            for path in code.arguments(open + 2) {
+                if path.len() == 1 && code.is_word(path.start) {
+                    if !names.is_empty() {
+                        names.push(' ');
+                    }
+                    names.push_str(code.at(path.start));
+                }
+            }
+        }
+        at = open - 1;
+    }
+    names
+}
+
 /// The fields of the variants of enums, `symbol\tname\ttype`, and the ones of structs whose type
 /// has brackets of its own: a tuple or a function.
-fn written_fields(code: &Paired<'_>, spans: &Spans, facts: &mut Facts) -> String {
+fn written_fields(
+    code: &Paired<'_>,
+    spans: &Spans,
+    facts: &mut Facts,
+    identities: &mut Vec<SourceIdentity>,
+) -> String {
     let mut lines = String::new();
     let scopes = Scopes::new(spans);
     let projects = facts.imports.iter().any(|import| {
@@ -437,13 +481,28 @@ fn written_fields(code: &Paired<'_>, spans: &Spans, facts: &mut Facts) -> String
         if !code.is_word(at) || !matches!(kind, "struct" | "enum") || !code.is_word(at + 1) {
             continue;
         }
+        let Some(owner) = scopes.at(code.start(at + 1)) else {
+            continue;
+        };
+        let symbol = &facts.symbols[owner as usize];
+        // A generic derive can require bounds the field's arguments do not meet.
+        if code.at(at + 2) != "<"
+            && matches!(symbol.kind(), SymKind::Struct | SymKind::Enum)
+            && symbol.name == code.at(at + 1)
+        {
+            let names = derives(code, at, spans[owner as usize].0);
+            if !names.is_empty() {
+                identities.push(SourceIdentity {
+                    kind: SourceIdentityKind::RustDerives,
+                    index: owner,
+                    identity: names,
+                });
+            }
+        }
         let Some(body) = (at + 2..code.count().min(at + PATTERN))
             .find(|&open| matches!(code.at(open), "{" | ";" | "("))
             .filter(|&open| code.at(open) != ";")
         else {
-            continue;
-        };
-        let Some(owner) = scopes.at(code.start(at + 1)) else {
             continue;
         };
         if kind == "struct" {
@@ -811,12 +870,21 @@ impl<'t> Reader<'t> {
         }
         let member = self.code.before(open, 2) == "." && self.repeated.contains(&Name::new(name));
         let path = self.code.before(open, 2) == ":" && self.code.before(open, 3) == ":";
-        if !member && !path || matches!(name, "new" | "clone" | "with_capacity" | "drop") {
+        if !member && !path || matches!(name, "clone" | "with_capacity" | "drop") {
             return;
         }
         let head = self.code.before(open, 4);
-        let first = self.code.arguments(open).into_iter().next();
-        let first = first.unwrap_or(open..open);
+        // A trait factory in the tail position of a function takes Self from
+        // the return type. No such conclusion inside an argument or assignment.
+        let returned = path
+            && matches!(self.code.before(open, 5), "{" | ";" | "}")
+            && self.code.at(self.code.behind(open)) == "}"
+            && self
+                .wanted(open - 1)
+                .is_some_and(|(pattern, _)| pattern.start == open - 1);
+        if name == "new" && !returned {
+            return;
+        }
         let at = open - 1;
         if name == "default" && head == "Default" {
             if let Some((pattern, value)) = self.wanted(at) {
@@ -830,20 +898,27 @@ impl<'t> Reader<'t> {
             }
             return;
         }
-        if first.is_empty()
-            || first.len() > LONGEST_ARGUMENT
-            || !(member
-                || head == ">"
-                || head.starts_with(|ch: char| ch.is_ascii_uppercase() || ch.is_ascii_lowercase()))
-        {
+        if !(member || head == ">" || head.starts_with(|ch: char| ch.is_ascii_alphabetic())) {
             return;
         }
+        let first = self.code.arguments(open).into_iter().next();
+        let first = match first {
+            Some(range) if !range.is_empty() && range.len() <= LONGEST_ARGUMENT => range,
+            _ if returned => open..open,
+            _ => return,
+        };
         self.lines.push(Line {
             at: self.code.start(at),
             holds: at..at,
             kind: RustValueKind::Given,
-            // The dot tells a call of a member from one through a path.
-            pattern: if member { at - 1..at } else { at..at },
+            // A dot marks a member, a double colon a directly returned call.
+            pattern: if member {
+                at - 1..at
+            } else if returned {
+                at - 2..at
+            } else {
+                at..at
+            },
             value: first,
         });
     }
@@ -877,12 +952,15 @@ impl<'t> Reader<'t> {
             }
             return (path < open).then_some((start - 2..start - 1, path..open));
         }
-        let last = self.code.behind(at + 1) + 1 == self.code.behind(open);
+        if self.code.behind(at + 1) + 1 != self.code.behind(open) {
+            return None;
+        }
+        // A closure parameter can itself have a function pointer type.
         let function = (open.saturating_sub(PATTERN)..open)
             .rev()
-            .map(|at| self.code.at(at))
-            .find(|word| matches!(*word, "fn" | ";" | "{" | "}"));
-        (last && function == Some("fn")).then_some((at..at + 1, at..at))
+            .find(|&at| matches!(self.code.at(at), "fn" | ";" | "{" | "}"))?;
+        (self.code.at(function) == "fn" && self.code.is_word(function + 1))
+            .then_some((at..at + 1, at..at))
     }
 
     fn looped(&mut self, at: usize) {
@@ -1409,12 +1487,21 @@ mod tests {
             read(&piece.repeat(5_000));
         }
         assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
-        let text = "enum E { A { b: (C, D) } } fn f(g: Fn(H)) { let I { j, k: l }: M<N = O> = match p { Q(r) if s => { t(|u, (v, w)| x) } }; }";
+        let text = "#[derive(Debug, Clone)] pub(crate) enum E { A { b: (C, D) } } fn f(g: Fn(H)) { let I { j, k: l }: M<N = O> = match p { Q(r) if s => { t(|u, (v, w)| x) } }; Make::build() }";
         for end in 0..text.len() {
             for part in [&text[..end], &text[end..]] {
                 read(part);
                 let code = Paired::new(part, Lexer::new_rs(part.as_bytes()));
-                written_fields(&code, &Vec::new(), &mut Facts::default());
+                for at in 0..code.count() {
+                    if code.at(at) == "enum" {
+                        let start = part.find("pub").unwrap_or_else(|| code.start(at));
+                        assert!(matches!(
+                            derives(&code, at, start).as_str(),
+                            "" | "Debug Clone"
+                        ));
+                    }
+                }
+                written_fields(&code, &Vec::new(), &mut Facts::default(), &mut Vec::new());
             }
         }
     }

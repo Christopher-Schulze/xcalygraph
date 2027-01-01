@@ -1054,6 +1054,8 @@ pub enum SourceIdentityKind {
     /// File-level lines of the parameters without a type (`<, function, key, name`) and of what
     /// calls hand over (`>, scope, receiver, name, key=value ..`), `src/extract/handed.rs`.
     HandedArguments,
+    /// Whitespace-separated trait names from direct Rust derive attributes, per type.
+    RustDerives,
 }
 
 impl SourceIdentityKind {
@@ -1144,6 +1146,7 @@ impl SourceIdentityKind {
             value if value == Self::Parameters as u8 => Some(Self::Parameters),
             value if value == Self::Conversions as u8 => Some(Self::Conversions),
             value if value == Self::HandedArguments as u8 => Some(Self::HandedArguments),
+            value if value == Self::RustDerives as u8 => Some(Self::RustDerives),
             value if value == Self::PowerShellDeclarations as u8 => {
                 Some(Self::PowerShellDeclarations)
             }

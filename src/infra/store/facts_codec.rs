@@ -605,6 +605,7 @@ pub fn decode(decoder: &mut Decoder) -> DecodeResult<Facts> {
             | SourceIdentityKind::PythonDirectDefinition
             | SourceIdentityKind::PythonContextManager
             | SourceIdentityKind::Parameters
+            | SourceIdentityKind::RustDerives
             | SourceIdentityKind::Conversions => facts.symbols.len(),
             SourceIdentityKind::PythonContextBindingCall => facts.bindings.len(),
             SourceIdentityKind::Reference

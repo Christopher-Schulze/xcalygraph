@@ -411,9 +411,8 @@ impl Parser<'_> {
             functions.push(GeneratedFunction {
                 start: self.byte_of(first),
                 end: self.end_of(first),
-                signature: crate::extract::engine::tidy_brackets(&normalize_space(&signature))
-                    .trim_end()
-                    .to_owned(),
+                // The same pass tidies generated and written signatures.
+                signature: normalize_space(&signature),
                 result: template
                     .result
                     .and_then(|span| self.expand(span, scopes, 0))

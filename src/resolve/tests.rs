@@ -3959,6 +3959,408 @@ fn python_not_implemented_bases_dispatch_to_local_overrides() -> std::io::Result
 }
 
 #[test]
+fn rust_private_trait_objects_reach_methods_in_descendants() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("rust-private-trait")?;
+    root.write("src/lib.rs", "mod actions;")?;
+    root.write(
+        "src/actions/mod.rs",
+        r#"mod child;
+trait Open { fn open(&self); }
+pub(super) static ROWS: &[&(dyn Open + Sync)] = &[];
+"#,
+    )?;
+    root.write(
+        "src/actions/child.rs",
+        r#"use super::ROWS;
+fn read() {
+    for row in ROWS.iter() {
+        row.open();
+    }
+}
+fn direct(row: &dyn super::Open) { row.open(); }
+"#,
+    )?;
+    let graph = graph_of(root.path())?;
+    for (caller, line, confidence) in [
+        ("read", 4, Confidence::Inferred),
+        ("direct", 7, Confidence::Exact),
+    ] {
+        let hits = targets_at(&graph, caller, line, EdgeKind::Calls);
+        assert!(
+            matches!(hits.as_slice(), [(found, signature)]
+            if *found == confidence && signature.contains("fn open(&self)")),
+            "{hits:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn rust_dispatch_distinguishes_variants_derives_and_implementations() -> io::Result<()> {
+    let cases = [
+        (
+            "variants",
+            r#"enum Packet {
+    Data(Data),
+}
+enum Data { Byte(u8) }
+struct Size(u8);
+fn read(value: u8) -> (Packet, Size) {
+    use Packet::*;
+    (Data(self::Data::Byte(value)), Size(value))
+}
+fn typed(value: u8) -> Data { Data::Byte(value) }
+"#,
+            &[
+                ("Data", 8, 2),
+                ("Byte", 8, 4),
+                ("Size", 8, 5),
+                ("Byte", 10, 4),
+            ][..],
+        ),
+        (
+            "derive",
+            r#"#[derive(Debug)]
+#[repr(transparent)]
+pub(crate) struct Inner(u8);
+impl std::fmt::Display for Inner {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(out, "{}", self.0) }
+}
+struct Wrap { inner: Inner }
+impl std::fmt::Display for Wrap {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.inner.fmt(out)
+    }
+}
+impl std::fmt::Debug for Wrap {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.inner.fmt(out)
+    }
+}
+"#,
+            &[("fmt", 10, 5)],
+        ),
+        (
+            "trait_and_derive",
+            r#"trait Debug { fn read(&self) -> u8; }
+trait Read { fn read(&self) -> u8; }
+#[derive(Debug)] struct Row;
+impl Read for Row { fn read(&self) -> u8 { 1 } }
+struct Wrap { row: Row }
+impl Debug for Wrap {
+    fn read(&self) -> u8 { self.row.read() }
+}
+"#,
+            &[("read", 7, 4)],
+        ),
+        (
+            "quoted_derive",
+            r#"use std::fmt::{Debug, Display, Formatter, Result};
+struct Row([u8; stringify!(#[derive(Debug)] struct Row;).len()]);
+impl Display for Row { fn fmt(&self, _: &mut Formatter) -> Result { Ok(()) } }
+struct Wrap { row: Row }
+impl Debug for Wrap {
+    fn fmt(&self, f: &mut Formatter) -> Result { self.row.fmt(f) }
+}
+"#,
+            &[("fmt", 6, 3)],
+        ),
+        (
+            "implementations",
+            r#"mod model;
+mod actions;
+use model::Row;
+use actions::Open;
+mod decoy {
+    pub struct Row;
+    impl Row { pub fn open(&self) {} }
+}
+pub fn run(row: &Row) { row.open(); }
+
+use actions::Take;
+pub fn take_row(row: Row) -> usize { row.take() }
+pub fn copy(row: Row) -> Row { row.clone() }
+"#,
+            &[("open", 9, 4), ("take", 12, 7)],
+        ),
+        (
+            "tuple",
+            r#"trait Check<T> { fn test(&self, t: T) -> bool; }
+impl Check<char> for &[u8] {
+    fn test(&self, t: char) -> bool { t.is_ascii() }
+}
+impl Check<(char,)> for &[u8] {
+    fn test(&self, t: (char,)) -> bool { t.0.is_ascii() }
+}
+impl Check<char> for &str {
+    fn test(&self, t: char) -> bool { self.as_bytes().test(t) }
+}
+impl Check<(char,)> for &str {
+    fn test(&self, t: (char,)) -> bool { self.as_bytes().test(t) }
+}
+"#,
+            &[("test", 9, 3), ("test", 12, 6)],
+        ),
+        (
+            "slice_argument",
+            r#"trait Mark { type Point; }
+struct Cursor;
+impl<T> Mark for &[T] { type Point = Cursor; }
+trait Gap<P = Self> { fn gap(&self, p: &P) -> usize; }
+impl<T> Gap for &[T] {
+    fn gap(&self, p: &Self) -> usize { self.len() - p.len() }
+}
+impl<'a, T> Gap<<&'a [T] as Mark>::Point> for &'a [T] {
+    fn gap(&self, _: &<&'a [T] as Mark>::Point) -> usize { self.len() }
+}
+fn range(a: &str, b: &str) -> usize {
+    a.as_bytes().gap(&b.as_bytes())
+}
+fn other(a: &str, c: Cursor) -> usize {
+    a.as_bytes().gap(&c)
+}
+"#,
+            &[("gap", 12, 6), ("gap", 15, 9)],
+        ),
+        (
+            "erased_result",
+            r#"trait P { type V; }
+impl<T> P for T { type V = u8; }
+type Out<T> = <T as P>::V;
+trait Make: Sized {
+    fn build(x: Self) -> Out<Self>;
+    fn next() -> Out<Self>;
+}
+struct A;
+struct B;
+impl Make for A {
+    fn build(_: Self) -> Out<Self> { 1 }
+    fn next() -> Out<Self> { Make::build(B) }
+}
+impl Make for B {
+    fn build(_: Self) -> Out<Self> { 2 }
+    fn next() -> Out<Self> { 0 }
+}
+"#,
+            &[("build", 12, 15)],
+        ),
+        (
+            "tail",
+            r#"trait Make: Sized {
+    fn build(n: u8) -> Result<Self, ()>;
+    fn next(n: u8) -> Result<Self, ()>;
+}
+struct Item;
+impl Make for Item {
+    fn build(n: u8) -> Result<Self, ()> { Ok(Item) }
+    fn next(n: u8) -> Result<Self, ()> {
+        Make::build(n)
+    }
+}
+struct Other;
+impl Make for Other {
+    fn build(n: u8) -> Result<Self, ()> { Ok(Other) }
+    fn next(n: u8) -> Result<Self, ()> {
+        let _first: Result<Item, ()> = Make::build(n);
+        Make::build(n)
+    }
+}
+"#,
+            &[("build", 9, 7), ("build", 16, 2), ("build", 17, 14)],
+        ),
+        (
+            "type_arguments",
+            r#"mod model {
+    pub struct Table<T> { value: Option<T> }
+    impl<T> Table<T> {
+        pub fn new() -> Self { Self { value: None } }
+    }
+}
+use crate::model::Table;
+fn open() { _ = Table::<()>::new(); }
+fn plain() { let _: Table<()> = Table::new(); }
+"#,
+            &[("new", 8, 4), ("new", 9, 4)],
+        ),
+        (
+            "imported",
+            r#"mod model {
+    pub enum Data { Byte(u8) }
+}
+enum Packet {
+    Data(model::Data),
+}
+use crate::model::Data;
+use crate::Packet::*;
+fn read() -> Packet { Data(Data::Byte(1)) }
+fn inner() -> Packet {
+    use crate::model::Data;
+    use crate::Packet::*;
+    Data(Data::Byte(2))
+}
+"#,
+            &[
+                ("Byte", 9, 2),
+                ("Data", 9, 5),
+                ("Byte", 13, 2),
+                ("Data", 13, 5),
+            ],
+        ),
+        (
+            "generic",
+            r#"trait Make<T>: Sized {
+    fn build(n: T) -> Self;
+    fn next(n: u8) -> Self;
+}
+struct Item;
+impl Make<u8> for Item {
+    fn build(_: u8) -> Self { Item }
+    fn next(n: u8) -> Self { Make::build(n) }
+}
+impl Make<u16> for Item {
+    fn build(_: u16) -> Self { Item }
+    fn next(n: u8) -> Self { Make::build(n) }
+}
+"#,
+            &[("build", 8, 2), ("build", 12, 2)],
+        ),
+        (
+            "nested",
+            r#"trait Make: Sized {
+    fn build() -> Self;
+    fn next() -> Self;
+}
+struct Item;
+impl Make for Item {
+    fn build() -> Self { Item }
+    fn next() -> Self { Make::build() }
+}
+struct Other;
+impl Make for Other {
+    fn build() -> Self { Other }
+    fn next() -> Self {
+        let _f = |_: fn()| -> Item { Make::build() };
+        Other
+    }
+}
+"#,
+            &[("build", 8, 7), ("build", 14, 2)],
+        ),
+        (
+            "byvalue",
+            r#"#[derive(Copy, Clone)]
+struct Inner;
+trait CopyOut { fn clone(self) -> Self; }
+impl CopyOut for Inner {
+    fn clone(self) -> Self { self }
+}
+struct Wrap { inner: Inner }
+impl Clone for Wrap {
+    fn clone(&self) -> Self {
+        Wrap { inner: self.inner.clone() }
+    }
+}
+"#,
+            &[("clone", 10, 5)],
+        ),
+        (
+            "conditional",
+            r#"use std::fmt::Display;
+struct Token;
+#[derive(Debug)]
+struct Inner<T>(T);
+impl<T> Display for Inner<T> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { out.write_str("ok") }
+}
+struct Wrap { inner: Inner<Token> }
+impl std::fmt::Debug for Wrap {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.inner.fmt(out)
+    }
+}
+"#,
+            &[("fmt", 11, 6)],
+        ),
+    ];
+    for (case, source, expected) in cases {
+        let root = crate::infra::testdir::TestDir::new("rust-dispatch")?;
+        root.write("src/lib.rs", source)?;
+        if case == "slice_argument" {
+            let array = crate::infra::testdir::TestDir::new("rust-array-argument")?;
+            fs::write(
+                array.path().join("lib.rs"),
+                source
+                    .replace("struct Cursor;", "type Cursor = [u8; 2];")
+                    .replace("c: Cursor", "c: [u8; 2]"),
+            )?;
+            let graph = graph_of(array.path())?;
+            assert!(!graph.edges.iter().any(|edge| {
+                edge.kind == EdgeKind::Calls
+                    && edge.line == 15
+                    && graph
+                        .symbols
+                        .get(edge.target as usize)
+                        .is_some_and(|target| target.line == 6)
+            }));
+        }
+        if case == "implementations" {
+            root.write(
+                "src/model.rs",
+                r#"#[cfg(feature = "native")]
+#[derive(Clone)]
+pub struct Row { text: String }
+#[cfg(not(feature = "native"))]
+#[derive(Clone)]
+pub struct Row { text: Vec<u8> }
+"#,
+            )?;
+            root.write(
+                "src/actions.rs",
+                r#"use crate::model::Row;
+pub trait Open { fn open(&self); }
+impl Open for Row {
+    fn open(&self) {}
+}
+
+pub trait Take { fn take(self) -> usize; }
+impl Take for Row {
+    fn take(self) -> usize { 1 }
+}
+impl Take for &Row {
+    fn take(self) -> usize { 2 }
+}
+trait Hidden { fn clone(&self) -> u8; }
+impl Hidden for Row {
+    fn clone(&self) -> u8 { 1 }
+}
+"#,
+            )?;
+        }
+        let graph = graph_of(root.path())?;
+        let mut calls: Vec<_> = graph
+            .edges
+            .iter()
+            .filter_map(|edge| {
+                let target = graph.symbols.get(edge.target as usize)?;
+                if edge.kind != EdgeKind::Calls {
+                    return None;
+                }
+                let file = if case == "implementations" {
+                    "src/actions.rs"
+                } else {
+                    "src/lib.rs"
+                };
+                assert_eq!(graph.files[target.file as usize].path, file, "{case}");
+                Some((target.name.as_str(), edge.line, target.line))
+            })
+            .collect();
+        calls.sort_unstable_by_key(|&(name, line, target)| (line, target, name));
+        assert_eq!(calls, expected, "{case}");
+    }
+    Ok(())
+}
+
+#[test]
 fn rust_delegation_distinguishes_borrowed_and_sliced_arguments() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("rust-delegation")?;
     root.write(

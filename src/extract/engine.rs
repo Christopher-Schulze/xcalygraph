@@ -6651,7 +6651,11 @@ fn signature(node: Node, source: &[u8], kind: SymKind, path: &str) -> String {
     let raw = bare.as_deref().unwrap_or(raw);
     let plain = path.ends_with(".cs").then(|| without_directives(raw));
     let raw = plain.as_deref().unwrap_or(raw);
-    let text = normalized_header(raw, path.ends_with(".py") || path.ends_with(".pyi"));
+    let text = if path.ends_with(".rs") {
+        tidy_rust_brackets(&facts::normalize_space(raw))
+    } else {
+        normalized_header(raw, path.ends_with(".py") || path.ends_with(".pyi"))
+    };
     text.trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())
         .trim_end_matches(" =")
         .to_owned()
@@ -7536,6 +7540,36 @@ fn top_level_byte(text: &str, wanted: u8) -> Option<usize> {
 
 /// Removes the spaces and trailing commas that line breaks leave inside brackets.
 pub(in crate::extract) fn tidy_brackets(text: &str) -> String {
+    tidy_spacing(text, false)
+}
+
+/// In Rust the comma in `(T,)` is part of the type. Only the closing
+/// parenthesis of the function's parameter list can lose that comma.
+pub(in crate::extract) fn tidy_rust_brackets(text: &str) -> String {
+    let mut out = tidy_spacing(text, true);
+    if out.contains(",)")
+        && let Some(start) = out.find("fn ")
+    {
+        let mut depth = 0_usize;
+        for (at, byte) in out.bytes().enumerate().skip(start) {
+            match byte {
+                b'(' | b'<' => depth += 1,
+                b'>' if !out[..at].ends_with('-') => depth = depth.saturating_sub(1),
+                b')' if depth == 1 => {
+                    if out[..at].ends_with(',') {
+                        out.remove(at - 1);
+                    }
+                    break;
+                }
+                b')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn tidy_spacing(text: &str, keep_commas: bool) -> String {
     let mut out = text.to_owned();
     for (from, to) in [
         ("( ", "("),
@@ -7546,6 +7580,9 @@ pub(in crate::extract) fn tidy_brackets(text: &str) -> String {
         (",]", "]"),
         (" ,", ","),
     ] {
+        if keep_commas && from == ",)" {
+            continue;
+        }
         while out.contains(from) {
             out = out.replace(from, to);
         }
@@ -7940,6 +7977,10 @@ mod tests {
         assert_eq!(
             tidy_brackets("fn f( a: u8, b: u8, ) -> u8"),
             "fn f(a: u8, b: u8) -> u8"
+        );
+        assert_eq!(
+            tidy_rust_brackets("pub(crate) fn f<T: Fn()>( a: (T, ), ) -> (T,)"),
+            "pub(crate) fn f<T: Fn()>(a: (T,)) -> (T,)"
         );
     }
 

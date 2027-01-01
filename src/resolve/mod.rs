@@ -164,7 +164,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 359;
+pub const RESOLVE_VERSION: u32 = 360;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -2379,7 +2379,7 @@ impl<'a> Index<'a> {
         self.methods
             .get(&(scope, owner.name.as_str(), name))
             .is_some_and(|methods| methods.contains(&method))
-            && self.rust_impl_owner_matches(type_symbol, method)
+            && self.rust_impl_owner(type_symbol, method).is_some()
     }
 
     fn members_direct(&self, type_symbol: u32, name: &str) -> Ids {
@@ -2455,10 +2455,21 @@ impl<'a> Index<'a> {
                 .collect();
         }
         if self.file_type(symbol.file) == Some(FileType::Rust) {
-            return methods
-                .into_iter()
-                .filter(|&method| self.rust_impl_owner_matches(type_symbol, method))
-                .collect();
+            let mut direct = Ids::new();
+            let mut shared = Ids::new();
+            for method in methods {
+                match self.rust_impl_owner(type_symbol, method) {
+                    Some(rust::ImplOwner::Direct) => direct.push(method),
+                    Some(rust::ImplOwner::Shared) => shared.push(method),
+                    None => {}
+                }
+            }
+            // Sharing a declaration does not choose between overloads
+            // such as IntoIterator for Row and for &Row.
+            if direct.is_empty() && shared.len() == 1 {
+                return shared;
+            }
+            return direct;
         }
         if cfamily::is_cfamily(self.file_type(symbol.file)) {
             // C++ nested and local classes can share a simple name (`Handler` inside a test
@@ -4787,7 +4798,19 @@ impl<'a> Index<'a> {
                     outcome = Outcome::External;
                 }
                 if let Outcome::Targets(targets, _) = &mut outcome {
-                    targets.retain(|(target, _)| self.rust_takes(*target, reference.arity));
+                    if let Some(caller) = reference.scope.map(|scope| base + scope)
+                        && self.symbols[caller as usize].name == reference.name
+                        && reference
+                            .qualifier
+                            .is_some_and(|path| path.starts_with("self."))
+                        && let Some(bound) = self.rust_trait_of(caller)
+                    {
+                        targets.retain(|(method, _)| !self.rust_derived_instead(*method, bound));
+                    }
+                    targets.retain(|(target, _)| {
+                        self.rust_takes(*target, reference.arity)
+                            && !self.rust_hidden_method(file, *target)
+                    });
                     if targets.is_empty() {
                         outcome = Outcome::Unresolved;
                     }
@@ -8065,8 +8088,13 @@ impl<'a> Index<'a> {
         // Lisp lists also spell lambda lists, bindings and slots: only functions are called.
         let lisp_call =
             reference.kind == RefKind::Call && self.file_type(file) == Some(FileType::Lisp);
+        let rust_call =
+            reference.kind == RefKind::Call && self.file_type(file) == Some(FileType::Rust);
         let kind_ok = |symbol: u32| {
             let candidate = &self.symbols[symbol as usize];
+            if rust_call && self.rust_has_no_constructor(symbol) {
+                return false;
+            }
             // Bare `Error` never means `Self::Error`, even inside a macro where
             // an identifier can stand for either a value or a type.
             if (wants_type || reference.kind == RefKind::Value)
@@ -8280,8 +8308,6 @@ impl<'a> Index<'a> {
             let chain: smallvec::SmallVec<[u32; 8]> = scope_chain(facts, reference.scope).collect();
             let mut best: Option<(usize, u32)> = None;
             let mut found: Vec<(usize, u32)> = Vec::new();
-            let rust_call =
-                reference.kind == RefKind::Call && self.file_type(file) == Some(FileType::Rust);
             let typescript = self.file_type(file) == Some(FileType::TypeScript);
             let in_ambient = typescript
                 && chain
@@ -8333,11 +8359,7 @@ impl<'a> Index<'a> {
                     },
                 };
                 // `drop(row)` is no `fn drop(&mut self)` of an `impl` around it.
-                if rust_call
-                    && (!symbol.owner.is_empty()
-                        || self.rust_has_no_constructor(id)
-                        || self.rust_associated_type(id))
-                {
+                if rust_call && (!symbol.owner.is_empty() || self.rust_associated_type(id)) {
                     continue;
                 }
                 let canonical = self.canonical_interface(id);
@@ -8469,8 +8491,11 @@ impl<'a> Index<'a> {
         }
         if !wants_macro
             && !imports.rust_variants.is_empty()
-            && (!imports.names.contains_key(name)
-                || self.rust_opened_inside(file, imports, reference))
+            && (imports.names.get(name).is_none_or(|target| {
+                rust_call
+                    && matches!(target, Target::Symbols(symbols)
+                    if symbols.iter().all(|&id| self.rust_has_no_constructor(id)))
+            }) || self.rust_opened_inside(file, imports, reference))
             && let Some(variant) = self.rust_glob_variant(file, imports, name, reference.line)
         {
             return exact(variant);
@@ -12220,7 +12245,7 @@ impl Index<'_> {
                 let rust = language == Some(FileType::Rust);
                 let scala = language == Some(FileType::Scala);
                 pairs.extend(methods.iter().filter_map(|&method| {
-                    if rust && !self.rust_impl_owner_matches(type_symbol, method) {
+                    if rust && self.rust_impl_owner(type_symbol, method).is_none() {
                         return None;
                     }
                     let parent = self.symbols[method as usize].parent;

@@ -7386,7 +7386,7 @@ impl<'a> Parser<'a> {
                     Some(function) => function.signature.clone(),
                     None => normalize_space(self.text_of(def.start, upto)),
                 };
-                let tidied = crate::extract::engine::tidy_brackets(&raw);
+                let tidied = crate::extract::engine::tidy_rust_brackets(&raw);
                 let mut signature = tidied
                     .trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())
                     .trim_end_matches(" =")
