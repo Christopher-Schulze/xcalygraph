@@ -20,7 +20,8 @@ suffixes = tuple(sys.argv[3:])
 
 def rows(kind):
     with open(f"{work}/{corpus}.{kind}.tsv", encoding="utf-8") as lines:
-        return [line.rstrip("\n").split("\t") for line in lines]
+        for line in lines:
+            yield line.rstrip("\n").split("\t")
 
 
 # (file, line, name) of a call -> targets (file, first line, last line).
@@ -28,7 +29,10 @@ calls = collections.defaultdict(set)
 skipped = set()
 outside = set()
 also = collections.defaultdict(set)
+source_files = set() if suffixes == ("*",) else None
 for form, source, line, target, first, last, name in rows("calls"):
+    if source_files is not None:
+        source_files.add(source)
     # `this(...)` and `super(...)` are the relation of a class to itself and its parent.
     if form == "chain":
         continue
@@ -40,13 +44,13 @@ for form, source, line, target, first, last, name in rows("calls"):
         continue
     named = also if form == "also" else calls
     named[(source, int(line), name)].add((target, int(first), int(last)))
-if suffixes == ("*",):
-    suffixes = tuple({row[1] for row in rows("calls")})
-overridden = collections.defaultdict(set)
+if source_files is not None:
+    suffixes = tuple(source_files)
+overridden = collections.defaultdict(list)
 for target, first, last, name, over in rows("methods"):
     for place in filter(None, over.split(";")):
         path, start, end = place.rsplit(":", 2)
-        overridden[(target, int(first), int(last), name)].add((path, int(start), int(end)))
+        overridden[target, name].append((int(first), int(last), (path, int(start), int(end))))
 
 
 def names(place, target, line):
@@ -67,11 +71,11 @@ for edge in rows("edges"):
         continue
     label = "exact" if confidence == "1" else "inferred"
     stated = calls.get((source, line, name))
-    built = compiled is None or any((target, target_line + step) in compiled for step in (-1, 0, 1))
     if not stated and (source, line, name) in outside:
         counts[label, "incorrect"] += 1
         incorrect.append(("wrong", label, source, line, name, f"{target}:{target_line}", "external"))
-    elif not stated or not built:
+    elif not stated or (compiled is not None and not any(
+            (target, target_line + step) in compiled for step in (-1, 0, 1))):
         counts[label, "unknown"] += 1
     elif any(names(place, target, target_line) for place in stated):
         counts[label, "correct"] += 1
@@ -84,8 +88,8 @@ for edge in rows("edges"):
     else:
         # A method that overrides the stated one may run.
         dispatch = any(
-            method == name and names((path, first, last), target, target_line) and stated & over
-            for (path, first, last, method), over in overridden.items())
+            first <= target_line <= last and base in stated
+            for first, last, base in overridden.get((target, name), ()))
         # Another method of that name in the same file: the overload was not told apart.
         overload = not dispatch and any(place[0] == target for place in stated)
         counts[label, "dispatch" if dispatch else "overload" if overload else "incorrect"] += 1
@@ -104,23 +108,23 @@ def recursive(source, line, places):
     return any(names(place, source, first) for place in places for first in own)
 
 
-for place, targets in list(calls.items()):
-    source, line, name = place
-    found = any(names(target, *it) for target in targets for it in reached[(source, name)])
-    if not found and recursive(source, line, targets):
-        del calls[place]
 # A partial class has several declarations: any of them counts.
-pairs = {(source, name, tuple(sorted(places))) for (source, _, name), places in calls.items()}
-missed = sorted((source, name, places) for source, name, places in pairs
-                if not any(names(place, *found) for found in reached[(source, name)] for place in places))
+# Reachability is shared by all sites of a pair. Only a miss needs a per-line recursion check.
+pairs = {}
+for (source, line, name), places in calls.items():
+    key = source, name, tuple(sorted(places))
+    if key not in pairs:
+        found = any(names(place, *it) for it in reached.get((source, name), ()) for place in places)
+        pairs[key] = None if found else []
+    sites = pairs[key]
+    if sites is not None and not (source in bodies and recursive(source, line, places)):
+        sites.append(line)
+missed = sorted(key for key, sites in pairs.items() if sites)
 with open(f"{work}/{corpus}.incorrect.tsv", "w", encoding="utf-8") as out:
     out.writelines("\t".join(map(str, row)) + "\n" for row in incorrect)
 with open(f"{work}/{corpus}.missed.tsv", "w", encoding="utf-8") as out:
-    sites = collections.defaultdict(list)
-    for (source, line, name), places in calls.items():
-        sites[(source, name, tuple(sorted(places)))].append(line)
-    out.writelines(f"{s}\t{n}\t{p[0][0]}:{p[0][1]}\t{','.join(map(str, sorted(sites[(s, n, p)])[:6]))}\n" for s, n, p in missed)
-total = len(pairs)
+    out.writelines(f"{s}\t{n}\t{p[0][0]}:{p[0][1]}\t{','.join(map(str, sorted(pairs[s, n, p])[:6]))}\n" for s, n, p in missed)
+total = sum(sites is None for sites in pairs.values()) + len(missed)
 print(f"{corpus}: pairs {total}, found {total - len(missed)} ({(total - len(missed)) * 100 / max(total, 1):.1f}%), missed {len(missed)}")
 for label in ("exact", "inferred"):
     values = {verdict: counts[label, verdict] for verdict in ("correct", "dispatch", "overload", "incorrect", "unknown")}

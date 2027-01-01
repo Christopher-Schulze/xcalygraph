@@ -209,6 +209,7 @@ def start_line(occurrence):
             return value.get("line", value.get("start_line", 0))
     return 0
 
+@functools.cache
 def descriptor_name(symbol):
     # Last descriptor of a SCIP symbol: `pkg`/Type#method(). -> method
     # rust-analyzer: crate/impl#[`Index<'a>`]method(). ; scip-go: `pkg`/Type#Method().
@@ -218,29 +219,29 @@ def descriptor_name(symbol):
 
 # Generated files outside the corpus (Go build cache test mains) are not corpus source.
 index["documents"] = [d for d in index["documents"] if not d["relative_path"].startswith("..")]
-@functools.cache
-def python_tree(path):
+def python_declarations(path):
     root = os.path.realpath(edges_path.replace(".edges.tsv", ""))
     try:
         with open(os.path.join(root, path), "rb") as source:
-            return ast.parse(source.read())
+            tree = ast.parse(source.read())
     except (OSError, SyntaxError, ValueError):
-        return ast.Module([], [])
-
-@functools.cache
-def python_imports(path):
-    # Lines of `import a.b` and `from a import (b, c)`.
-    return {line for node in ast.walk(python_tree(path)) if isinstance(node, (ast.Import, ast.ImportFrom))
-            for line in range(node.lineno, node.end_lineno + 1)}
+        return {}, set(), set()
+    functions, aliases, imports = {}, set(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            functions[node.lineno - 1, node.name] = node
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            imports.update(range(node.lineno, node.end_lineno + 1))
+            aliases.update(name.asname for name in node.names)
+    return functions, aliases, imports
 
 # scip-python defines a function at its first `def` only. The name of every further `def` (the
 # implementation behind `@overload`, a property setter) stands as a reference to it.
 if language == "python":
+    python_aliases, python_imports = {}, {}
     for document in index["documents"]:
-        functions = {}
-        for node in ast.walk(python_tree(document["relative_path"])):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                functions[(node.lineno - 1, node.name)] = node
+        path = document["relative_path"]
+        functions, python_aliases[path], python_imports[path] = python_declarations(path)
         for occurrence in document["occurrences"] or []:
             symbol, position = occurrence["symbol"], occurrence.get("range")
             if occurrence.get("symbol_roles", 0) & DEFINITION or not position or not symbol.endswith("()."):
@@ -275,8 +276,7 @@ if language == "python":
             by_name[descriptor_name(symbol)].add(symbol)
     for document in index["documents"]:
         path = document["relative_path"]
-        aliases = {name.asname for node in ast.walk(python_tree(path)) if isinstance(node, (ast.Import, ast.ImportFrom))
-                   for name in node.names}
+        aliases = python_aliases[path]
         with open(os.path.join(edges_path.replace(".edges.tsv", ""), path), encoding="utf-8") as source:
             written_lines = source.read().split("\n")
         for occurrence in document["occurrences"] or []:
@@ -313,18 +313,16 @@ for document in index["documents"]:
             continue
         references[(document["relative_path"], start_line(occurrence) + 1)].update({symbol, owner(symbol)})
 
-by_location = collections.defaultdict(set)
+by_location = {}
 for symbol, locations in definitions.items():
+    # Overloads may share a symbol within one file. Two symbols at one location are ambiguous.
+    single = len(locations) == 1 or symbol.endswith("().") and len({file for file, _ in locations}) == 1
     for path, line in locations:
-        by_location[(path, descriptor_name(symbol))].add((symbol, line))
+        key = path, descriptor_name(symbol), line
+        by_location[key] = {symbol} if single and key not in by_location else set()
 
 def targets_of(path, name, line):
-    candidates = {symbol for symbol, defined in by_location.get((path, name), ()) if defined == line}
-    # The overloads of a function are several definitions of one symbol in one file.
-    single = all(len(definitions[symbol]) == 1
-                 or symbol.endswith("().") and len({file for file, _ in definitions[symbol]}) == 1
-                 for symbol in candidates)
-    return candidates if len(candidates) == 1 and single else set()
+    return by_location.get((path, name, line), set())
 
 def points(raw, typed=None):
     # SCIP's Go JSON encoding uses typed ranges and omits zero-valued coordinates.
@@ -380,14 +378,14 @@ for document in index["documents"]:
         source_scopes[(path, descriptor_name(symbol), declaration[0][0] + 1)].add(identity)
     scopes.sort(key=lambda item: item[0])
     active, position = [], 0
-    occurrences = sorted((o for o in document["occurrences"] or []
-                          if points(o.get("range"), o.get("TypedRange"))),
-                         key=lambda o: points(o.get("range"), o.get("TypedRange"))[0])
-    for occurrence in occurrences:
+    occurrences = [(span[0], span[1], o) for o in document["occurrences"] or []
+                   if (span := points(o.get("range"), o.get("TypedRange")))]
+    occurrences.sort(key=lambda item: item[0])
+    for point, behind, occurrence in occurrences:
         symbol = occurrence["symbol"]
-        point, behind = points(occurrence.get("range"), occurrence.get("TypedRange"))
         named_columns[(path, point[0] + 1)].append((point[1], behind[1] if behind[0] == point[0] else sys.maxsize))
-        symbol_columns[(path, point[0] + 1, occurrence["symbol"])].add((point[1], behind[1]))
+        if language in ("typescript", "javascript"):
+            symbol_columns[(path, point[0] + 1, symbol)].add((point[1], behind[1]))
         active = [scope for scope in active if point < scope[1]]
         while position < len(scopes) and scopes[position][0] <= point:
             scope = scopes[position]
@@ -460,9 +458,11 @@ def is_silent(path, line, name):
 def is_object_key(path, line, symbol):
     # `{ send: (text) => .. }` and `{ close(code) {` name the member they give a value to and call
     # nothing. SCIP counts characters, so the columns fit the text.
+    if language not in ("typescript", "javascript"):
+        return False
     lines = source_lines(path)
     places = symbol_columns.get((path, line, symbol))
-    if language not in ("typescript", "javascript") or line > len(lines) or not places:
+    if line > len(lines) or not places:
         return False
     text = lines[line - 1]
     defines = r"\s*:|\s*\([^()]*\)\s*(?::[^{]*)?\{\s*$"
@@ -738,7 +738,7 @@ if os.path.exists(resolved_path):
                         population = "variant"
                 elif language in ("typescript", "javascript") and line in script_imports(path):
                     population = "import"
-                elif language == "python" and line in python_imports(path):
+                elif language == "python" and line in python_imports[path]:
                     population = "import"
                 site = (population, path, line, symbol, merged | {symbol})
                 sites[site] += 1

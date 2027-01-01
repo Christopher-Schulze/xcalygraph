@@ -4,7 +4,7 @@
 # Usage: scripts/benchmarks/compare-edge-dumps.sh ROOTS_TSV BASELINE_DIR OUTPUT_DIR
 #   ROOTS_TSV: corpus, revision, source digest, root per line. OUTPUT_DIR must not exist; it receives
 #   CORPUS.edges.tsv per corpus, delta.tsv (corpus, change, edge columns) and a summary on stdout.
-#   An empty delta proves byte-identical edges. The exit code is 0 for any delta: the caller reviews.
+#   An empty delta proves equal edge multisets. The exit code is 0 for any delta: the caller reviews.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && /bin/pwd -P)"
@@ -47,13 +47,15 @@ identical = 0
 corpora = [line.split("\t")[0] for line in open(roots, encoding="utf-8").read().splitlines()]
 
 
-def edges(path):
-    return collections.Counter(path.read_text(encoding="utf-8").splitlines())
-
-
 for corpus in corpora:
-    before = edges(baseline / f"{corpus}.edges.tsv")
-    after = edges(output / f"{corpus}.edges.tsv")
+    filename = f"{corpus}.edges.tsv"
+    original = (baseline / filename).read_text(encoding="utf-8")
+    current = (output / filename).read_text(encoding="utf-8")
+    if original == current:
+        identical += 1
+        continue
+    before = collections.Counter(original.splitlines())
+    after = collections.Counter(current.splitlines())
     removed, added = before - after, after - before
     if not removed and not added:
         identical += 1
