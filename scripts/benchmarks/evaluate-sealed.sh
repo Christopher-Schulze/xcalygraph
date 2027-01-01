@@ -89,14 +89,15 @@ def validate_corpus(repo, work, directory, corpus, environment):
     if (metadata["source_sha256"], metadata["upstream"]) != (corpus["source_sha256"], corpus["upstream"]):
         raise ValueError("frozen source/tool identity mismatch")
     source_paths = {f["path"] for f in metadata["source"]["files"]}
+    locators = collections.defaultdict(list)
+    absent = []
     for case in cases:
         if case["family"] not in ("symbol", "behavior", "relationship", "multi", "negative"):
             raise ValueError("unknown question family")
         if case["family"] == "negative":
-            needle = case["absence"]["identifier"].encode()
-            if case["absence"]["source_sha256"] != corpus["source_sha256"] or case["requires"] or any(needle in (source / f["path"]).read_bytes()
-                                       for f in metadata["source"]["files"]):
+            if case["absence"]["source_sha256"] != corpus["source_sha256"] or case["requires"]:
                 raise ValueError("negative identifier is present")
+            absent.append(case["absence"]["identifier"].encode())
         elif not case["requires"] or case["family"] == "multi" and len(case["requires"]) < 2:
             raise ValueError("missing positive requirements")
         for group in case["requires"]:
@@ -105,13 +106,25 @@ def validate_corpus(repo, work, directory, corpus, environment):
             for locator in group["alternatives"]:
                 if locator["path"] not in source_paths:
                     raise ValueError("locator is not part of the frozen source")
-                content = (source / locator["path"]).read_bytes()
-                lines = content.decode().splitlines(keepends=True)
-                start, end = locator["line"] - 1, locator["evidence_end"]
-                if not 0 <= start < end <= len(lines) or locator["name"] not in lines[start]:
-                    raise ValueError("invalid source declaration")
-                if (sha(content), sha("".join(lines[start:end]).encode())) != (locator["file_sha256"], locator["evidence_sha256"]):
-                    raise ValueError("source evidence mismatch")
+                locators[locator["path"]].append(locator)
+    # Read each file once for all questions. Unreferenced files may be binary.
+    for item in metadata["source"]["files"]:
+        path = item["path"]
+        if not absent and path not in locators:
+            continue
+        content = (source / path).read_bytes()
+        if any(needle in content for needle in absent):
+            raise ValueError("negative identifier is present")
+        if path not in locators:
+            continue
+        lines = content.decode().splitlines(keepends=True)
+        digest = sha(content)
+        for locator in locators[path]:
+            start, end = locator["line"] - 1, locator["evidence_end"]
+            if not 0 <= start < end <= len(lines) or locator["name"] not in lines[start]:
+                raise ValueError("invalid source declaration")
+            if (digest, sha("".join(lines[start:end]).encode())) != (locator["file_sha256"], locator["evidence_sha256"]):
+                raise ValueError("source evidence mismatch")
     return source, cases
 
 
