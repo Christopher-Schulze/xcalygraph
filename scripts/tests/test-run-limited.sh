@@ -14,6 +14,11 @@ status=0; limited 100 20 bash -c 'read -r word; echo "${word}"; exit 7' <<< row 
 (( status == 7 )) || fail "the status of the command is lost: ${status}"
 [[ "$(cat "${work}/out")" == row ]] || fail "input or output is lost"
 
+# Return 127 from a running command after a full sample. It is also wait's no-child status.
+status=0
+limited 100 5 bash -c 'sleep 0.3; echo finished; exit 127' > "${work}/delayed" || status=$?
+(( status == 127 )) && [[ "$(cat "${work}/delayed")" == finished ]] || fail "lost a delayed exit"
+
 # The memory is held by a child of a child.
 grow='import os, sys, time
 open(sys.argv[1], "w").write(str(os.getpid()))

@@ -26,9 +26,14 @@ family() {
 }
 
 child=""
+timer=""
 # shellcheck disable=SC2329  # the trap calls it
 end_family() {
   local kib pids
+  if [[ -n "${timer}" ]]; then
+    kill "${timer}" 2>/dev/null || true
+    wait "${timer}" 2>/dev/null || true
+  fi
   [[ -n "${child}" ]] || return 0
   # Again until nothing is left: a child can start another one meanwhile.
   for _ in 1 2 3 4 5; do
@@ -55,7 +60,22 @@ while kill -0 "${child}" 2>/dev/null; do
     echo "run-limited.sh: ended after ${max_seconds} s: $1" >&2
     exit 99
   fi
-  sleep 0.2
+  # A short command can finish during the process snapshot. Do not charge it a full tick.
+  kill -0 "${child}" 2>/dev/null || break
+  if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+    # Bash 5.1 can tell us which of the two exited, even for a command returning 127.
+    sleep 0.2 &
+    timer=$!
+    status=0
+    wait -n -p finished || status=$?
+    if [[ "${finished:-}" == "${child}" ]]; then
+      child=""
+      exit "${status}"
+    fi
+    timer=""
+  else
+    sleep 0.2
+  fi
 done
 status=0
 wait "${child}" || status=$?

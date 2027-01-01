@@ -22,7 +22,7 @@ const SOURCES: &[&str] = &[
 /// A path in the repository and what the file holds.
 type Source = (String, Vec<u8>);
 
-/// The proof of the running test: a file in `target/proven/`, or nothing where none can be given.
+/// A successful test leaves an empty file named by its input hash.
 pub(crate) struct Proof(Option<PathBuf>);
 
 impl Proof {
@@ -32,7 +32,10 @@ impl Proof {
 
     /// The test passed before on the same sources.
     pub(crate) fn holds(&self) -> bool {
-        self.0.as_deref().is_some_and(Path::is_file)
+        self.0.as_deref().is_some_and(|path| {
+            path.symlink_metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == 0)
+        })
     }
 
     /// Notes that the test passed, in place of the proof for older sources.
@@ -45,11 +48,19 @@ impl Proof {
             let test = &name[..name.len() - HASH_DIGITS];
             for entry in std::fs::read_dir(folder)? {
                 let entry = entry?;
-                if entry.file_name().to_string_lossy().starts_with(test) {
+                let entry_name = entry.file_name();
+                if entry_name
+                    .to_string_lossy()
+                    .strip_prefix(test)
+                    .is_some_and(|suffix| {
+                        suffix.len() == HASH_DIGITS && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+                    && entry.file_type()?.is_file()
+                {
                     std::fs::remove_file(entry.path())?;
                 }
             }
-            std::fs::write(&proof, "")
+            std::fs::File::create_new(&proof).map(drop)
         };
         if let Err(error) = stored() {
             eprintln!("no proof kept: {error}");
@@ -67,7 +78,20 @@ fn place() -> Option<PathBuf> {
     let program = std::env::current_exe().ok()?;
     let sources = sources()?;
     let hash = hash(sources, reader_of(&test))?;
-    let folder = program.ancestors().nth(3)?.join("proven");
+    proof_path(Path::new(env!("CARGO_MANIFEST_DIR")), &program, &test, hash)
+}
+
+fn proof_path(root: &Path, program: &Path, test: &str, hash: u64) -> Option<PathBuf> {
+    // Keep only local debug proofs across cargo clean. Other targets stay isolated.
+    let base = if program.parent()? == root.join("target/debug/deps") {
+        root.join(".cache")
+    } else {
+        program.ancestors().nth(3)?.to_owned()
+    };
+    let folder = base.join("proven");
+    if base.is_symlink() || folder.is_symlink() {
+        return None;
+    }
     let name = test.replace("::", ".");
     Some(folder.join(format!("{name}-{hash:0width$x}", width = HASH_DIGITS)))
 }
@@ -156,7 +180,30 @@ fn hash(sources: &[Source], reader: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Source, hash, language_of, reader_of};
+    use super::{Proof, Source, hash, language_of, proof_path, reader_of};
+    use crate::infra::testdir::TestDir;
+    use std::path::Path;
+
+    #[test]
+    fn clean_keeps_only_matching_local_proofs() -> std::io::Result<()> {
+        let fixture = TestDir::new("proof")?;
+        let root = fixture.path();
+        let local = fixture.write("target/debug/deps/reader", "")?;
+        let other = fixture.write("other/debug/deps/reader", "")?;
+        let proof = |program: &Path, hash| Proof(proof_path(root, program, "reader", hash));
+        proof(&local, 1).keep();
+        proof(&other, 1).keep();
+        assert!(proof(&other, 1).holds());
+        std::fs::remove_dir_all(root.join("target"))?;
+        std::fs::remove_dir_all(root.join("other"))?;
+        assert!(proof(&local, 1).holds());
+        assert!(!proof(&other, 1).holds());
+        assert!(!proof(&local, 2).holds());
+        proof(&local, 2).keep();
+        assert!(proof(&local, 2).holds());
+        assert!(!proof(&local, 1).holds());
+        Ok(())
+    }
 
     fn files(changed: &str) -> Vec<Source> {
         [
