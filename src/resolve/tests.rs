@@ -4361,6 +4361,124 @@ impl Hidden for Row {
 }
 
 #[test]
+fn rust_literal_dispatch_keeps_byte_prefixes_and_borrows() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("rust-literals")?;
+    root.write(
+        "src/lib.rs",
+        r##"pub trait Class { fn probe(self) -> bool; }
+impl Class for char {
+    fn probe(self) -> bool { self.is_ascii() }
+}
+impl Class for u8 {
+    fn probe(self) -> bool { self.is_ascii() }
+}
+impl<'a> Class for &'a u8 {
+    fn probe(self) -> bool { *self == 0 }
+}
+impl Class for &char {
+    fn probe(self) -> bool { *self == 'x' }
+}
+pub fn value() -> bool { Class::probe(b'\x60') }
+pub fn borrowed() -> bool { Class::probe(&b'x') }
+pub fn scalar() -> bool { Class::probe('x') }
+pub fn reference() -> bool { Class::probe(&'x') }
+pub trait Width { fn width(&self) -> usize; }
+impl Width for [u8] {
+    fn width(&self) -> usize { self.len() }
+}
+impl Width for str {
+    fn width(&self) -> usize { self.len() }
+}
+pub fn bytes() -> usize { b"abc".width() }
+pub fn raw() -> usize { br#"xyz"#.width() }
+pub fn plain() -> usize { "abc".width() }
+pub trait Distance { fn distance(&self, end: &Self) -> usize; }
+impl Distance for [u8] {
+    fn distance(&self, end: &Self) -> usize { self.len() - end.len() }
+}
+impl<'a> Distance for &'a [u8] {
+    fn distance(&self, end: &Self) -> usize { end.len() - self.len() }
+}
+impl Distance for str {
+    fn distance(&self, end: &Self) -> usize { self.len() - end.len() }
+}
+impl Distance for &str {
+    fn distance(&self, end: &Self) -> usize { end.len() - self.len() }
+}
+pub fn span() -> usize {
+    let a = &b"abc"[..];
+    let b = &a[1..];
+    a.distance(b)
+}
+pub fn length() -> usize {
+    let a = "abc";
+    a.distance(&a[1..])
+}
+"##,
+    )?;
+    let graph = graph_of(root.path())?;
+    let mut calls: Vec<_> = graph
+        .edges
+        .iter()
+        .filter_map(|edge| {
+            let target = graph.symbols.get(edge.target as usize)?;
+            (edge.kind == EdgeKind::Calls
+                && matches!(target.name.as_str(), "probe" | "width" | "distance"))
+            .then_some((edge.line, target.line))
+        })
+        .collect();
+    calls.sort_unstable();
+    assert_eq!(
+        calls,
+        [
+            (14, 6),
+            (15, 9),
+            (16, 3),
+            (17, 12),
+            (25, 20),
+            (26, 20),
+            (27, 23),
+            (44, 30),
+            (48, 36)
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn rust_slice_overloads_keep_the_shared_trait_when_the_argument_is_unknown() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("rust-slice-trait")?;
+    root.write(
+        "src/lib.rs",
+        r#"pub trait Inspect<T = Self> { fn inspect_item(&self, item: &T) -> bool; }
+impl<T> Inspect for &[T] {
+    fn inspect_item(&self, item: &Self) -> bool { self.len() == item.len() }
+}
+impl<T> Inspect<usize> for &[T] {
+    fn inspect_item(&self, item: &usize) -> bool { self.len() == *item }
+}
+pub mod client;
+"#,
+    )?;
+    root.write(
+        "src/client.rs",
+        r#"use super::Inspect;
+pub fn check() -> bool {
+    let a = &b"abc"[..];
+    let b = &a[1..];
+    b.inspect_item(&a)
+}
+"#,
+    )?;
+    let graph = graph_of(root.path())?;
+    let hits = targets_at(&graph, "check", 5, EdgeKind::Calls);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].0, Confidence::Inferred);
+    assert!(hits[0].1.contains("item: &T"), "{hits:?}");
+    Ok(())
+}
+
+#[test]
 fn rust_delegation_distinguishes_borrowed_and_sliced_arguments() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("rust-delegation")?;
     root.write(

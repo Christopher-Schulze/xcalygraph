@@ -164,7 +164,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 360;
+pub const RESOLVE_VERSION: u32 = 361;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -4354,7 +4354,12 @@ impl<'a> Index<'a> {
                             && reference.qualifier.as_deref().is_some_and(|target| {
                                 reference.scope.is_some()
                                     || self
-                                        .resolve_type(file, Some(imports), None, target)
+                                        .resolve_type(
+                                            file,
+                                            Some(imports),
+                                            None,
+                                            target.trim_start_matches('&'),
+                                        )
                                         .is_none()
                                     || self.rust_blanket_impl(file, reference)
                             }) =>
@@ -11807,6 +11812,11 @@ impl<'a> Index<'a> {
                 };
                 let Some((traits, confidence)) = resolve(&reference.name) else {
                     continue;
+                };
+                let qualifier = if rust {
+                    qualifier.trim_start_matches('&')
+                } else {
+                    qualifier.as_str()
                 };
                 let types = resolve(qualifier)
                     .filter(|_| !rust || !self.rust_blanket_impl(file, reference));

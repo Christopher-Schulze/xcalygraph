@@ -617,8 +617,12 @@ fn push_text(code: &Paired<'_>, range: Range<usize>, short: bool, text: &mut Str
             text.push(' ');
         }
         match code.tokens[at].kind {
+            Tok::Str | Tok::RawStr if code.at(at).starts_with('b') => text.push_str("b\"\""),
             Tok::Str | Tok::RawStr => text.push_str("\"\""),
             Tok::Rune if code.at(at).ends_with('\'') && code.at(at).len() > 1 => {
+                if code.at(at).starts_with('b') {
+                    text.push('b');
+                }
                 text.push_str("' '");
             }
             _ => text.push_str(code.at(at)),

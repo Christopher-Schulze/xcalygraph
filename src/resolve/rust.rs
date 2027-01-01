@@ -113,6 +113,7 @@ pub(super) struct ImplTrait {
     pub line: u32,
     pub name: Name,
     pub owner: Name,
+    pub borrows: usize,
     pub parameter: bool,
 }
 
@@ -145,11 +146,13 @@ pub(super) fn impl_traits(references: &[Ref]) -> Vec<ImplTrait> {
             let path = path.split('<').next().unwrap_or(path);
             let name = path_name(path);
             // The type of `impl Shape for [u8]` has no name.
-            let owner = known.qualifier.unwrap_or_else(|| "".into());
+            let written = known.qualifier.as_deref().unwrap_or_default();
+            let owner = written.trim_start_matches('&');
             ImplTrait {
                 line: known.line,
                 name: name.into(),
-                owner,
+                owner: owner.into(),
+                borrows: written.len() - owner.len(),
                 parameter: false,
             }
         })
@@ -774,7 +777,12 @@ impl<'a> Index<'a> {
         };
         let at = blocks.partition_point(|block| block.line < header.line);
         blocks.get(at).is_some_and(|block| {
-            block.line == header.line && block.parameter && Some(block.owner) == header.qualifier
+            block.line == header.line
+                && block.parameter
+                && header
+                    .qualifier
+                    .as_deref()
+                    .is_some_and(|name| name.trim_start_matches('&') == block.owner.as_str())
         })
     }
 

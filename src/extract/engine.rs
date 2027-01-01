@@ -4302,7 +4302,10 @@ fn assemble(assembly: Assembly) -> Parsed {
                     kind: RefKind::Implement,
                     name: Name::new(trait_name),
                     qualifier: Some(match impl_node.child_by_field_name("type") {
-                        Some(written) if path.ends_with(".rs") && target.is_empty() => {
+                        Some(written)
+                            if path.ends_with(".rs")
+                                && (target.is_empty() || written.kind() == "reference_type") =>
+                        {
                             Name::from(impl_target(written.utf8_text(source).unwrap_or_default()))
                         }
                         _ => Name::new(target),
@@ -6127,14 +6130,16 @@ pub fn impl_owner(text: &str) -> String {
         .map_or_else(|| type_name(text), str::to_owned)
 }
 
-/// The type a Rust `impl` block of a trait is for: its owner, `[u8]` for the list that has none.
+/// Keep outer borrows on a trait implementation, separate from the method owner.
 pub fn impl_target(text: &str) -> String {
     let owner = impl_owner(text);
-    if !owner.is_empty() {
+    if !owner.is_empty() && !text.trim_start().starts_with('&') {
         return owner;
     }
     let mut list = text.trim();
+    let mut borrows = 0;
     loop {
+        borrows += usize::from(list.starts_with('&'));
         let tail = list.strip_prefix('&').unwrap_or(list).trim_start();
         let tail = tail.strip_prefix("mut ").unwrap_or(tail).trim_start();
         let tail = match tail.strip_prefix('\'') {
@@ -6146,10 +6151,15 @@ pub fn impl_target(text: &str) -> String {
         }
         list = tail;
     }
-    if list.starts_with('[') {
-        facts::normalize_space(list).to_string()
+    let target = if owner.is_empty() && list.starts_with('[') {
+        facts::normalize_space(list)
     } else {
         owner
+    };
+    if borrows == 0 || target.is_empty() {
+        target
+    } else {
+        "&".repeat(borrows) + &target
     }
 }
 

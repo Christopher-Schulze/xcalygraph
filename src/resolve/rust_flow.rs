@@ -559,7 +559,7 @@ impl<'x, 'a> RustFlow<'x, 'a> {
         let last = |path: &'_ str| -> String { crate::extract::engine::type_name(path) };
         if let Some((written, bound)) = cast {
             let value = self.plain(written, self.here(site), 0);
-            let found = self.of_trait(&value, &last(bound), name, Confidence::Exact);
+            let found = self.of_trait(&value, &last(bound), name, Confidence::Exact, None);
             // `<T as Shape>::area(..)`: what `T` is stays open.
             return found.or_else(|| {
                 let traits = self.index.resolve_type(
@@ -623,7 +623,7 @@ impl<'x, 'a> RustFlow<'x, 'a> {
         }
         if qualifier == "Default" && name == "default" {
             let wanted = self.wanted(line, site)?;
-            return self.of_trait(&wanted, "Default", name, Confidence::Inferred);
+            return self.of_trait(&wanted, "Default", name, Confidence::Inferred, None);
         }
         let own = matches!(
             line.value,
@@ -652,7 +652,7 @@ impl<'x, 'a> RustFlow<'x, 'a> {
             let found = self
                 .behind(argument.clone())
                 .into_iter()
-                .find_map(|value| self.of_trait(&value, head, name, confidence));
+                .find_map(|value| self.of_trait(&value, head, name, confidence, Some(line.value)));
             if found.is_some() {
                 return found;
             }
@@ -927,9 +927,10 @@ impl<'x, 'a> RustFlow<'x, 'a> {
         name_of_trait: &str,
         name: &str,
         confidence: Confidence,
+        argument: Option<&str>,
     ) -> Option<Outcome> {
         let of_trait = |method: &u32| self.index.rust_trait_of(*method) == Some(name_of_trait);
-        let found: Ids = match class_of(value) {
+        let mut found: Ids = match class_of(value) {
             Some(class) => {
                 let all = self.index.members_direct(class, name);
                 all.into_iter().filter(of_trait).collect()
@@ -939,6 +940,18 @@ impl<'x, 'a> RustFlow<'x, 'a> {
                 .filter(of_trait)
                 .collect(),
         };
+        // A direct scalar literal fixes the reference depth that ordinary value flow erases.
+        if found.len() > 1
+            && let Some(argument) = argument
+        {
+            let scalar = argument.trim_start_matches('&');
+            let mut text = Text::new(scalar);
+            if text.literal() == Some(value) && text.is_empty() && !matches!(value, "str" | "[u8]")
+            {
+                let depth = argument.len() - scalar.len();
+                found.retain(|&mut method| self.receiver_depth(method).is_none_or(|n| n == depth));
+            }
+        }
         match found.as_slice() {
             [] => None,
             [_] => Some(super::pick(&found, confidence)),
@@ -950,6 +963,17 @@ impl<'x, 'a> RustFlow<'x, 'a> {
                     .collect(),
                 Confidence::Inferred,
             )),
+        }
+    }
+
+    /// An implementation for &T taking &self needs &&T.
+    fn receiver_depth(&self, method: u32) -> Option<usize> {
+        let block = self.index.rust_trait_block(method)?;
+        let receiver = rust_text::parameter_list(self.index.header(method));
+        match *receiver.first()? {
+            "self" | "mut self" => Some(block.borrows),
+            "&self" | "&mut self" => Some(block.borrows + 1),
+            _ => None,
         }
     }
 
@@ -978,6 +1002,44 @@ impl<'x, 'a> RustFlow<'x, 'a> {
         if found.len() > 1 {
             self.fitting(&mut found, reference, value);
         }
+        // A string literal and a borrowed range have one borrow. Try that
+        // receiver before Rust adds a second borrow for a method call.
+        if found.len() > 1
+            && (list || value == "str")
+            && let Some(name) = reference.qualifier.as_deref()
+            && let Some(number) = self.line_of(name, reference.byte)
+            && let line = self.lines[number as usize]
+            && line.pattern == name
+            && (line.value == "\"\""
+                || line
+                    .value
+                    .strip_prefix('&')
+                    .and_then(|v| v.strip_suffix(']'))
+                    .and_then(|v| v.rsplit_once('['))
+                    .is_some_and(|(_, index)| rust_text::is_range(index)))
+        {
+            let direct: Ids = found
+                .iter()
+                .copied()
+                .filter(|&method| self.receiver_depth(method).is_none_or(|depth| depth == 1))
+                .collect();
+            if direct
+                .iter()
+                .any(|&method| self.receiver_depth(method) == Some(1))
+            {
+                found = direct;
+            }
+        }
+        // Several applicable slice impls can still agree on a single trait.
+        let common = found
+            .first()
+            .filter(|_| list && found.len() > 1)
+            .and_then(|&method| self.index.rust_trait_of(method))
+            .filter(|&bound| {
+                found
+                    .iter()
+                    .all(|&method| self.index.rust_trait_of(method) == Some(bound))
+            });
         if found.len() > 1 {
             // Two traits, or `&[u8]` and `[u8]`: the `impl` around the call has the nearest.
             let around = reference.scope? + self.index.base[self.file as usize];
@@ -1001,11 +1063,14 @@ impl<'x, 'a> RustFlow<'x, 'a> {
                     let parent = self.index.symbols[method as usize].parent;
                     parent != NONE
                         && self.index.symbols[parent as usize].kind == SymKind::Trait
-                        && !list
-                        && self.index.rust_implements(
-                            self.index.symbols[parent as usize].name.as_str(),
-                            owner,
-                        )
+                        && if list {
+                            common == Some(self.index.symbols[parent as usize].name.as_str())
+                        } else {
+                            self.index.rust_implements(
+                                self.index.symbols[parent as usize].name.as_str(),
+                                owner,
+                            )
+                        }
                 })
                 .collect();
         }

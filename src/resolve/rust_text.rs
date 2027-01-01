@@ -280,6 +280,11 @@ impl<'t> Text<'t> {
                 None => "i32",
             });
         }
+        if self.rest.starts_with("b'") {
+            let length = quoted(&self.rest[1..])?;
+            self.pass(1 + length);
+            return Some("u8");
+        }
         if matches!(first, '"' | '\'') {
             let Some(length) = quoted(self.rest) else {
                 // The label of a loop.
@@ -290,6 +295,20 @@ impl<'t> Text<'t> {
             };
             self.pass(length);
             return Some(if first == '"' { "str" } else { "char" });
+        }
+        if let Some(raw) = self
+            .rest
+            .strip_prefix("br")
+            .or_else(|| self.rest.strip_prefix('r'))
+        {
+            let body = raw.trim_start_matches('#');
+            let hashes = &raw[..raw.len() - body.len()];
+            let inner = body.strip_prefix('"')?;
+            let (end, _) = inner
+                .match_indices('"')
+                .find(|(at, _)| inner[at + 1..].starts_with(hashes))?;
+            self.pass(self.rest.len() - inner.len() + end + 1 + hashes.len());
+            return Some(if first == 'b' { "[u8]" } else { "str" });
         }
         if matches!(self.peek_word(), "b" | "c") && self.rest[1..].starts_with('"') {
             self.skip_one();
@@ -593,7 +612,7 @@ pub(super) fn bound_of<'h>(header: &'h str, name: &str) -> Option<&'h str> {
     })
 }
 
-fn parameter_list(header: &str) -> Vec<&str> {
+pub(super) fn parameter_list(header: &str) -> Vec<&str> {
     let rest = header[head_of(header).len()..].trim_start();
     let close = rest.starts_with('(').then(|| closed(rest)).flatten();
     let mut parts = close.map_or_else(Vec::new, |close| list(&rest[1..close - 1]));
@@ -888,6 +907,12 @@ mod tests {
         assert_eq!(Text::new("Stack::<Row>::new()").path(), "Stack<Row>::new");
         assert_eq!(Text::new("rows::<Row>()").path(), "rows");
         assert_eq!(Text::new("1..3").literal(), Some("i32"));
+        let mut bytes = Text::new(r###"br##"a"#b"##.len()"###);
+        assert_eq!(bytes.literal(), Some("[u8]"));
+        assert_eq!(bytes.rest, ".len()");
+        for cut in ["b'", "b'\\", "br#", "br##\"a\"#", "r#name"] {
+            assert_eq!(Text::new(cut).literal(), None, "{cut}");
+        }
         assert_eq!(Text::new("(a, \"(\").b").group(), "a, \"(\"");
         assert_eq!(Text::new("(a, b").group(), "a, b");
         assert_eq!(

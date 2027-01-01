@@ -636,6 +636,8 @@ Rust receivers that the receiver chains leave open are read as expressions with 
 
 A Rust call through a path reaches the `impl` that its first argument or its type tells: `Shape::area(&row)`, `<Row as Shape>::area(row)`, `u16::from(port)` among several `impl From<..>`, `R::rows(self)` with `R: Shape`, `Default::default()` by the field, the declared type or the result it stands for. Which method of a name counts:
 
+- Byte characters keep their type even in a shortened argument. For a direct scalar literal, the borrows of the argument, the implementation and its receiver distinguish `Trait::read(b'x')` from `Trait::read(&b'x')` and `Trait::read('x')`.
+- A borrowed range or string literal bound to a local can select a method before an extra borrow. When competing slice implementations agree only on the trait, its unique declaration remains an inferred target.
 - One of the type itself comes before one that a trait gives, if both take as many arguments. A function that cannot take the number of arguments is never a target; Rust leaves none out.
 - `impl Call<Head>` and `impl Call<Body>` have methods of their own; the type argument of the receiver chooses, also when a macro makes `Head` and no symbol exists. A receiver with an open argument keeps all of them, inferred.
 - A method of a trait reaches the declaration and its implementations, those for types of the language included (`impl Shape for u8`); a method of the same name in an `impl` without a trait is none of them.
