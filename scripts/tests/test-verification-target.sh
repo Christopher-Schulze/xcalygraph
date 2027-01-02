@@ -8,6 +8,7 @@ REPO_ROOT="${REPO_ROOT%.}"
 [[ ! -L "${REPO_ROOT}/.cache" ]] || { echo "test cache must not be a symlink" >&2; exit 1; }
 mkdir -p "${REPO_ROOT}/.cache"
 python3 -I - "${REPO_ROOT}" <<'PYTHON'
+import fcntl
 import hashlib
 import os
 from pathlib import Path
@@ -91,16 +92,30 @@ with tempfile.TemporaryDirectory(prefix="verification-target.", dir=repo / ".cac
     other = second_target / "debug/incremental"
     assert incremental.is_dir() and other.is_dir()
     built_units = set(incremental.iterdir())
+    previous, = incremental.glob("*/*/dep-graph.bin")
+    reserve = ["bash", "-euo", "pipefail", "-c", 'source "$1"; reserve_gate_space "$2" "${3-}"',
+               "gate", repo / "scripts/utils/gate-space.sh"]
+    impossible = str(shutil.disk_usage(first_target).total // 1024)
+    lock, = incremental.glob("*/*.lock")
+    with lock.open("r+b") as handle:
+        fcntl.lockf(handle, fcntl.LOCK_SH)
+        busy = subprocess.run([*reserve, impossible], env=derived_environment, capture_output=True, text=True)
+        assert busy.returncode != 0 and "insufficient space" in busy.stderr, busy.stderr
+        assert previous.is_file() and lock.is_file()
+    (first / "src/main.rs").write_text('fn main() { println!("rebuilt"); }\n')
+    checked_environment = dict(derived_environment, CARGO_BUILD_BUILD_DIR=str(first_target))
     subprocess.run(["df", "-h", "/"], check=True, stdout=subprocess.DEVNULL)
     assert shutil.disk_usage(first_target).free > 2 * 1024**3 + 128 * 1024**2
-    checked_environment = dict(derived_environment, CARGO_BUILD_BUILD_DIR=str(first_target))
+    subprocess.run(["cargo", "build", "--locked", "--jobs", "1"], cwd=first, env=checked_environment,
+                   capture_output=True, text=True, check=True)
+    assert previous.is_file() and len(list(incremental.glob("*/*/dep-graph.bin"))) == 2
+    subprocess.run(["df", "-h", "/"], check=True, stdout=subprocess.DEVNULL)
+    assert shutil.disk_usage(first_target).free > 2 * 1024**3 + 128 * 1024**2
     subprocess.run(["cargo", "check", "--locked", "--jobs", "1"], cwd=first, env=checked_environment,
                    capture_output=True, text=True, check=True)
     checked_units = set(incremental.iterdir()) - built_units
     assert built_units and checked_units
     (first_target / "tuning").symlink_to(second_target / "debug", target_is_directory=True)
-    reserve = ["bash", "-euo", "pipefail", "-c", 'source "$1"; reserve_gate_space "$2" "${3-}"',
-               "gate", repo / "scripts/utils/gate-space.sh"]
     reclaimed = None
     if shutil.disk_usage(first_target).free >= 11 * 1024**3:
         subprocess.run([*reserve, "0"], env=derived_environment, check=True)
@@ -111,13 +126,13 @@ with tempfile.TemporaryDirectory(prefix="verification-target.", dir=repo / ".cac
         reclaimed = subprocess.run([*reserve, growth], env=derived_environment, check=True,
                                    capture_output=True, text=True)
         assert not incremental.exists() and other.is_dir()
-    impossible = str(shutil.disk_usage(first_target).total // 1024)
     refused = subprocess.run([*reserve, impossible], env=derived_environment, capture_output=True, text=True)
     assert refused.returncode != 0 and "insufficient space" in refused.stderr, refused.stderr
     log = (reclaimed or refused).stderr
     # Checkout names can contain newlines. Match each complete path.
     positions = {unit: log.find(f"gate: reclaiming {unit}\n") for unit in checked_units | built_units}
     assert min(positions.values()) >= 0 and log.count("gate: reclaiming ") == len(positions), log
+    assert 0 <= log.find(f"gate: removed previous session {previous.parent}\n") < min(positions.values()), log
     assert max(map(positions.get, checked_units)) < min(map(positions.get, built_units)), log
     assert not incremental.exists() and other.is_dir()
     finished = subprocess.run([*reserve, impossible, "finished"], env=derived_environment)

@@ -9,40 +9,77 @@ gate_has_space() {
 }
 
 reserve_gate_space() {
-  local extra_kib="$1" profile
-  local profiles=(debug)
-  if [[ "${2-}" == finished ]]; then profiles+=(tuning); fi
+  local extra_kib="$1"
   gate_has_space "${extra_kib}" && return 0
   [[ ! -L "${CARGO_TARGET_DIR}" && -f "${CARGO_TARGET_DIR}/.silphscope-verification-owner" ]] || exit 1
-  for profile in "${profiles[@]}"; do
-    profile="${CARGO_TARGET_DIR}/${profile}"
-    [[ -d "${profile}/incremental" && ! -L "${profile}" && ! -L "${profile}/incremental" ]] || continue
-    # Keep compiled objects as long as possible. An object can also be linked
-    # from deps/, so only actual free space tells us when to stop.
-    python3 -I - "${profile}/incremental" "$((GATE_RESERVE_GIB * 1024 * 1024 + extra_kib))" <<'PYTHON' || exit 1
+  # rustc keeps the previous session alongside the current one. Reclaim it
+  # before losing any current cache, including a cheap metadata-only check.
+  python3 -I - "${CARGO_TARGET_DIR}" "$((GATE_RESERVE_GIB * 1024 * 1024 + extra_kib))" "${2-}" <<'PYTHON' || exit 1
+import fcntl
+import os
 from pathlib import Path
 import shutil
 import sys
 
-cache = Path(sys.argv[1])
+target = Path(sys.argv[1])
 needed = int(sys.argv[2]) * 1024
-units = []
-for unit in cache.iterdir():
-    if unit.is_symlink() or not unit.is_dir():
+finished = sys.argv[3] == "finished"
+candidates = []
+for profile in ("debug", "tuning"):
+    cache = target / profile / "incremental"
+    if cache.parent.is_symlink() or cache.is_symlink() or not cache.is_dir():
         continue
-    sessions = (path for path in unit.iterdir() if not path.is_symlink() and path.is_dir())
-    compiled = any(item.suffix in (".o", ".obj") for session in sessions for item in session.iterdir())
-    units.append((compiled, unit.stat().st_mtime_ns, unit))
-for _, _, unit in sorted(units):
-    if shutil.disk_usage(cache).free >= needed:
+    for unit in cache.iterdir():
+        if unit.is_symlink() or not unit.is_dir():
+            continue
+        sessions = []
+        for session in unit.glob("s-*-*-*"):
+            if session.is_symlink() or not session.is_dir() or session.name.endswith("-working"):
+                continue
+            graph = session / "dep-graph.bin"
+            if not graph.is_symlink() and graph.is_file():
+                sessions.append((graph.stat().st_mtime_ns, session))
+        for index, (stamp, session) in enumerate(sorted(sessions, reverse=True)):
+            if index:
+                rank = 0
+            elif profile == "tuning" and not finished:
+                continue
+            else:
+                compiled = any(item.suffix in (".o", ".obj") for item in session.iterdir())
+                rank = 1 + compiled + 2 * (profile == "tuning")
+            candidates.append((rank, stamp, session))
+
+for rank, _, session in sorted(candidates):
+    # Object files can be hard-linked. Only actual free space counts.
+    if shutil.disk_usage(target).free >= needed:
         break
-    print(f"gate: reclaiming {unit}", file=sys.stderr)
-    shutil.rmtree(unit)
-if not any(cache.iterdir()):
-    cache.rmdir()
+    unit = session.parent
+    lock = unit / (session.name.rsplit("-", 1)[0] + ".lock")
+    if lock.is_symlink() or not lock.is_file():
+        continue
+    try:
+        descriptor = os.open(lock, os.O_RDWR | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        continue
+    with os.fdopen(descriptor, "r+b") as handle:
+        try:
+            fcntl.lockf(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError):
+            continue
+        if session.is_symlink() or not session.is_dir():
+            continue
+        shutil.rmtree(session)
+        lock.unlink()
+        if rank == 0:
+            print(f"gate: removed previous session {session}", file=sys.stderr)
+        else:
+            print(f"gate: reclaiming {unit}", file=sys.stderr)
+        if not any(unit.iterdir()):
+            unit.rmdir()
+            if not any(unit.parent.iterdir()):
+                unit.parent.rmdir()
 PYTHON
-    gate_has_space "${extra_kib}" && return 0
-  done
+  gate_has_space "${extra_kib}" && return 0
   # Never discard the tuning inputs used by the estimate. The live gate can
   # spend the cleanup margin, but never the 5 GiB stop reserve.
   if [[ "${2-}" == finished ]]; then return 1; fi
