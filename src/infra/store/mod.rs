@@ -222,9 +222,11 @@ impl Store {
 
     /// Writes every shard, in order, as one file and drops the single ones. A stop in between
     /// leaves shards whose paths and hashes do not fit the file table: they are built again.
-    pub fn write_all_shards(&self, packed: &[PackedShard]) -> io::Result<u64> {
+    pub fn write_all_shards(&self, packed: &[Option<PackedShard>; SHARDS]) -> io::Result<u64> {
+        let empty = PackedShard::new(&[])?;
         let sections: Vec<&[u8]> = packed
             .iter()
+            .map(|slot| slot.as_ref().unwrap_or(&empty))
             .flat_map(|shard| [shard.table.as_slice(), shard.bytes.as_slice()])
             .collect();
         let written = container::write_sections(&self.base_path(), Kind::Facts, &sections)?;

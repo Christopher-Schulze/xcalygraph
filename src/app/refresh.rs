@@ -1,7 +1,8 @@
 //! Index refresh: lock, scan, extract changed files, rewrite changed shards, file table and meta
 //! (`docs/documentation.md`, Architecture).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
@@ -10,16 +11,14 @@ use super::error::AppError;
 use super::workspace::Workspace;
 use crate::domain::corpus::{ChangeSet, DirFingerprint, FileRecord, RuleInput};
 use crate::domain::facts::{Coverage, Facts};
-use crate::domain::graph::{
-    Edge, STABLE_PATH_BITS, STABLE_SEGMENTS, STABLE_SYMBOL_BITS, SiteKind, stable_segment,
-};
+use crate::domain::graph::{Edge, STABLE_SEGMENTS, SiteKind};
 use crate::domain::name::Name;
 use crate::domain::role::Role;
 use crate::extract;
 use crate::infra::alloc_stats::{self, stage};
 use crate::infra::lock::{self, WriterLock};
 use crate::infra::scan;
-use crate::infra::store::container::{Kind, OpenError};
+use crate::infra::store::container::Kind;
 use crate::infra::store::derived;
 use crate::infra::store::{self, Meta, PackedShard, SHARDS};
 use crate::resolve;
@@ -82,9 +81,6 @@ pub fn refresh(workspace: &Workspace, mode: Mode) -> Result<Report, AppError> {
         WriterLock::acquire(&store.dir, lock::WAIT).map_err(AppError::index_io("lock index"))?;
     let previous = stored_state(workspace);
     let rebuilt = previous.is_none();
-    let (stored, write_time_ns) = previous.map_or((Vec::new(), 0), |(stored, meta)| {
-        (stored, meta.write_time_ns)
-    });
     let scan_start = now_ns();
     let meta = Meta {
         extraction_version: extract::extraction_version(),
@@ -97,8 +93,15 @@ pub fn refresh(workspace: &Workspace, mode: Mode) -> Result<Report, AppError> {
     if rebuilt {
         begun = invalidate_meta(workspace, &meta)?;
     }
-    let derived_valid = derived_is_valid(workspace);
-    let derived_for_scan = if !rebuilt && derived_valid {
+    // Only the image for this resolver can supply fingerprints or unchanged outcomes.
+    let derived_valid = previous
+        .as_ref()
+        .is_some_and(|(_, stored_meta)| stored_meta.binary_version == meta.binary_version)
+        && store.has_valid_header("derived", Kind::Image);
+    let (stored, write_time_ns) = previous.map_or((Vec::new(), 0), |(stored, meta)| {
+        (stored, meta.write_time_ns)
+    });
+    let derived_for_scan = if derived_valid {
         load_fingerprints(workspace)
     } else {
         None
@@ -138,52 +141,8 @@ pub fn refresh(workspace: &Workspace, mode: Mode) -> Result<Report, AppError> {
     if !rebuilt && (changes.has_content_changes() || !derived_valid) {
         report.bytes_written += invalidate_meta(workspace, &meta)?;
     }
+    let delta = derived_for_scan.and_then(|derived| delta_plan(derived, &changes));
     let extracted = std::mem::take(&mut changes.facts);
-    let changed_hashes: Vec<(usize, u64)> = changes
-        .changed
-        .iter()
-        .copied()
-        .zip(&extracted)
-        .map(|(index, facts)| {
-            let file_type = changes.records[index].file_type;
-            (
-                index,
-                facts.as_ref().map_or_else(
-                    || resolve::surface_hash(&Facts::default(), file_type),
-                    |facts| resolve::surface_hash(facts, file_type),
-                ),
-            )
-        })
-        .collect();
-    // A manifest-bearing file can lose its manifest facts by becoming unparseable
-    // (an invalid deno.json parses to nothing), so the gate keys on the file kind
-    // that can carry manifest facts, exactly as extraction does — never on the
-    // parsed result alone.
-    let manifest_changed = changes
-        .changed
-        .iter()
-        .copied()
-        .zip(&extracted)
-        .any(|(index, facts)| {
-            let record = &changes.records[index];
-            let name = crate::domain::role::file_name(&record.path);
-            record.role == Role::Manifest
-                || (record.role == Role::Config
-                    && (extract::manifest::is_project_config(name)
-                        || extract::manifest::is_deno_config(name)))
-                || facts.as_ref().is_some_and(|facts| facts.manifest.is_some())
-        });
-    let delta = if (changes.has_content_changes() || rebuilt || !derived_valid) && !rebuilt {
-        delta_plan(
-            workspace,
-            &changes.records,
-            &changed_hashes,
-            manifest_changed,
-            changes.deleted.is_empty(),
-        )
-    } else {
-        None
-    };
     let (written, known) = write_shards(workspace, &changes, extracted, rebuilt)?;
     report.bytes_written += written;
     stage("shards");
@@ -217,19 +176,8 @@ fn derive_version() -> String {
     )
 }
 
-/// Cheap validity for the refresh decision: written by this build and present with a valid
-/// header. The full checksum is verified when a query opens the file; a corrupt file is then
-/// re-derived by [`rederive`].
-fn derived_is_valid(workspace: &Workspace) -> bool {
-    workspace
-        .store
-        .read_meta()
-        .is_ok_and(|meta| meta.binary_version == derive_version())
-        && workspace.store.has_valid_header("derived", Kind::Image)
-}
-
-/// The previous image for the quiet fingerprint check (TASK 232), when it opens
-/// cleanly; any failure leaves the entry-level walk in charge.
+/// Open once for the quiet check and delta planning. A failed open requires a walk
+/// and prevents reconstruction from this image.
 fn load_fingerprints(workspace: &Workspace) -> Option<derived::Derived> {
     let container = workspace
         .store
@@ -286,10 +234,22 @@ fn invalidate_meta(workspace: &Workspace, meta: &Meta) -> Result<u64, AppError> 
 
 /// Facts per shard in the order of its files; `None` where the stored shard must be read.
 type KnownFacts = Vec<Option<Vec<Facts>>>;
-type ShardMember<'a> = (&'a FileRecord, Option<Box<Facts>>);
+
+struct ShardMember<'a> {
+    record: &'a FileRecord,
+    changed: bool,
+    facts: Option<Box<Facts>>,
+}
 
 fn no_known_facts() -> KnownFacts {
     (0..SHARDS).map(|_| None).collect()
+}
+
+fn surface_hash(record: &FileRecord, facts: Option<&Facts>) -> u64 {
+    match facts {
+        Some(facts) => resolve::surface_hash(facts, record.file_type),
+        None => resolve::surface_hash(&Facts::default(), record.file_type),
+    }
 }
 
 /// Resolves the facts of every file and writes the `derived` file. With a delta
@@ -373,31 +333,19 @@ fn write_derived(
         .collect::<Result<_, _>>()?;
     drop(per_shard);
     stage("facts");
-    let all_hashes: Vec<u64> = match delta {
-        Some(plan) => plan.hashes.clone(),
-        None => facts
-            .iter()
-            .zip(records)
-            .map(|(facts, record)| {
-                facts.as_ref().map_or_else(
-                    || resolve::surface_hash(&Facts::default(), record.file_type),
-                    |facts| resolve::surface_hash(facts, record.file_type),
-                )
-            })
-            .collect(),
+    let all_hashes = match delta {
+        Some(plan) => Cow::Borrowed(plan.hashes.as_slice()),
+        None => Cow::Owned(
+            facts
+                .iter()
+                .zip(records)
+                .map(|(facts, record)| surface_hash(record, facts.as_deref()))
+                .collect::<Vec<_>>(),
+        ),
     };
     // Behind the hashes: these methods follow from the constants of other files.
     resolve::declare_made(records, &mut facts);
-    let counts: Vec<usize> = facts
-        .iter()
-        .map(|facts| facts.as_ref().map_or(0, |facts| facts.symbols.len()))
-        .collect();
-    let clean = delta.and_then(|plan| {
-        Some((
-            &plan.changed,
-            OldImage::new(&plan.derived, records, &counts)?,
-        ))
-    });
+    let clean = delta.and_then(|plan| Some((&plan.changed, OldImage::new(plan, &facts)?)));
     // Equal surfaces and counts keep every node number, so most search postings stay as they are.
     let reuse = clean
         .as_ref()
@@ -439,23 +387,31 @@ struct Delta {
     derived: derived::Derived,
     changed: BTreeSet<u32>,
     hashes: Vec<u64>,
+    file_forward: Vec<u32>,
+    file_inverse: Vec<u32>,
 }
 
-fn delta_plan(
-    workspace: &Workspace,
-    records: &[FileRecord],
-    changed_hashes: &[(usize, u64)],
-    manifest_changed: bool,
-    no_deletions: bool,
-) -> Option<Delta> {
-    if manifest_changed || !no_deletions || changed_hashes.is_empty() {
+fn delta_plan(derived: derived::Derived, changes: &ChangeSet) -> Option<Delta> {
+    let records = &changes.records;
+    if changes.changed.is_empty()
+        || !changes.deleted.is_empty()
+        || changes.changed.len() != changes.facts.len()
+    {
         return None;
     }
-    let container = workspace
-        .store
-        .read_container("derived", Kind::Image)
-        .ok()?;
-    let derived = derived::Derived::open(container)?;
+    // A manifest can lose all parsed facts. Gate on the file kind too.
+    for (&index, facts) in changes.changed.iter().zip(&changes.facts) {
+        let record = &records[index];
+        let name = crate::domain::role::file_name(&record.path);
+        if record.role == Role::Manifest
+            || (record.role == Role::Config
+                && (extract::manifest::is_project_config(name)
+                    || extract::manifest::is_deno_config(name)))
+            || facts.as_ref().is_some_and(|facts| facts.manifest.is_some())
+        {
+            return None;
+        }
+    }
     let hashes = derived.surface_hashes();
     let files = derived.files();
     if hashes.len() != records.len() || files.len() != records.len() {
@@ -468,22 +424,27 @@ fn delta_plan(
     if by_path.len() != records.len() {
         return None;
     }
-    let mut hashes_records_order = vec![0u64; records.len()];
+    // Record the verified permutation here. Reconstructing it later would hash and
+    // sort the same paths again.
+    let mut file_forward = Vec::with_capacity(records.len());
+    let mut file_inverse = vec![0u32; records.len()];
+    let mut hashes_records_order = Vec::with_capacity(records.len());
     for (index, record) in records.iter().enumerate() {
-        let &permuted = by_path.get(record.path.as_str())?;
+        let permuted = by_path.remove(record.path.as_str())?;
         let old = &files[permuted];
         if old.role != record.role as u8
             || old.file_type != record.file_type.map_or(0, |file_type| file_type as u8)
         {
             return None;
         }
-        hashes_records_order[index] = hashes[permuted];
+        file_forward.push(permuted as u32);
+        file_inverse[permuted] = index as u32;
+        hashes_records_order.push(hashes[permuted]);
     }
-    if changed_hashes
-        .iter()
-        .any(|&(index, hash)| hashes_records_order[index] != hash)
-    {
-        return None;
+    for (&index, facts) in changes.changed.iter().zip(&changes.facts) {
+        if hashes_records_order[index] != surface_hash(&records[index], facts.as_deref()) {
+            return None;
+        }
     }
     let segments: Vec<usize> = (0..STABLE_SEGMENTS).collect();
     if !derived.verify_reconstruction_sections(&segments) {
@@ -491,10 +452,9 @@ fn delta_plan(
     }
     Some(Delta {
         derived,
-        changed: changed_hashes
-            .iter()
-            .map(|&(index, _)| index as u32)
-            .collect(),
+        changed: changes.changed.iter().map(|&index| index as u32).collect(),
+        file_forward,
+        file_inverse,
         hashes: hashes_records_order,
     })
 }
@@ -508,8 +468,8 @@ struct OldImage<'a> {
     counts: Vec<usize>,
     symbol_forward: Vec<u32>,
     symbol_inverse: Vec<u32>,
-    file_forward: Vec<u32>,
-    file_inverse: Vec<u32>,
+    file_forward: &'a [u32],
+    file_inverse: &'a [u32],
     symbol_count: usize,
     evidence: Vec<Vec<(u32, u32, Name, SiteKind)>>,
     stale: Vec<Vec<(u32, u32, Name)>>,
@@ -518,42 +478,22 @@ struct OldImage<'a> {
 }
 
 impl<'a> OldImage<'a> {
-    fn new(
-        derived: &'a derived::Derived,
-        records: &[FileRecord],
-        counts: &[usize],
-    ) -> Option<Self> {
+    fn new(plan: &'a Delta, facts: &[Option<Box<Facts>>]) -> Option<Self> {
+        let derived = &plan.derived;
         let files = derived.files();
-        if files.len() != records.len() {
-            return None;
-        }
-        let path_mask: u64 = (1u64 << STABLE_PATH_BITS) - 1;
-        let mut file_order: Vec<usize> = (0..records.len()).collect();
-        file_order.sort_by(|&left, &right| {
-            let segment = |index: usize| {
-                stable_segment(
-                    (xxhash_rust::xxh3::xxh3_64(records[index].path.as_bytes()) & path_mask)
-                        << STABLE_SYMBOL_BITS,
-                )
-            };
-            segment(left)
-                .cmp(&segment(right))
-                .then_with(|| records[left].path.cmp(&records[right].path))
-        });
-        let mut file_forward = vec![0u32; records.len()];
-        let mut file_inverse = vec![0u32; records.len()];
-        for (position, &old) in file_order.iter().enumerate() {
-            file_forward[old] = position as u32;
-            file_inverse[position] = old as u32;
-        }
+        let file_inverse = &plan.file_inverse;
+        let counts: Vec<usize> = facts
+            .iter()
+            .map(|facts| facts.as_ref().map_or(0, |facts| facts.symbols.len()))
+            .collect();
         if files.iter().enumerate().any(|(permuted, file)| {
             counts[file_inverse[permuted] as usize] != file.symbol_count as usize
         }) {
             return None;
         }
-        let mut base = Vec::with_capacity(records.len());
+        let mut base = Vec::with_capacity(files.len());
         let mut running = 0u32;
-        for &count in counts {
+        for &count in &counts {
             base.push(running);
             running += count as u32;
         }
@@ -564,7 +504,8 @@ impl<'a> OldImage<'a> {
         let mut symbol_forward = vec![0u32; symbol_count];
         let mut symbol_inverse = vec![0u32; symbol_count];
         let mut position = 0usize;
-        for &file in &file_order {
+        for &index in file_inverse {
+            let file = index as usize;
             for local in 0..counts[file] {
                 symbol_forward[base[file] as usize + local] = position as u32;
                 symbol_inverse[position] = base[file] + local as u32;
@@ -585,7 +526,7 @@ impl<'a> OldImage<'a> {
                 node as usize - symbol_count
             }
         };
-        let mut evidence: Vec<Vec<(u32, u32, Name, SiteKind)>> = vec![Vec::new(); records.len()];
+        let mut evidence: Vec<Vec<(u32, u32, Name, SiteKind)>> = vec![Vec::new(); files.len()];
         for site in derived.sites() {
             let Some(kind) = site.kind() else { continue };
             let node = inverse_node(site.node);
@@ -596,27 +537,27 @@ impl<'a> OldImage<'a> {
                 kind,
             ));
         }
-        let mut stale: Vec<Vec<(u32, u32, Name)>> = vec![Vec::new(); records.len()];
+        let mut stale: Vec<Vec<(u32, u32, Name)>> = vec![Vec::new(); files.len()];
         for entry in derived.stale() {
             let node = inverse_node(entry[0]);
             stale[file_of(node, &base)].push((node, entry[1], Name::new(derived.string(entry[2]))));
         }
-        let mut ambiguous_names: Vec<Vec<Name>> = vec![Vec::new(); records.len()];
+        let mut ambiguous_names: Vec<Vec<Name>> = vec![Vec::new(); files.len()];
         for &[file, name] in derived.ambiguous_by_file() {
             ambiguous_names[file_inverse[file as usize] as usize]
                 .push(Name::new(derived.string(name)));
         }
-        let mut ambiguous_counts = vec![0u32; records.len()];
+        let mut ambiguous_counts = vec![0u32; files.len()];
         for (permuted, file) in files.iter().enumerate() {
             ambiguous_counts[file_inverse[permuted] as usize] = file.ambiguous;
         }
         Some(Self {
             derived,
             base,
-            counts: counts.to_vec(),
+            counts,
             symbol_forward,
             symbol_inverse,
-            file_forward,
+            file_forward: &plan.file_forward,
             file_inverse,
             symbol_count,
             evidence,
@@ -703,97 +644,75 @@ fn write_shards(
     rebuilt: bool,
 ) -> Result<(u64, KnownFacts), AppError> {
     let store = &workspace.store;
-    let mut affected: BTreeSet<usize> = changes
-        .changed
-        .iter()
-        .map(|&index| store::shard_of(&changes.records[index].path))
-        .chain(changes.deleted.iter().map(|path| store::shard_of(path)))
-        .collect();
-    if rebuilt {
-        affected = (0..SHARDS).collect();
+    let mut affected = [rebuilt; SHARDS];
+    if !rebuilt {
+        for &index in &changes.changed {
+            affected[store::shard_of(&changes.records[index].path)] = true;
+        }
+        for path in &changes.deleted {
+            affected[store::shard_of(path)] = true;
+        }
     }
-    let changed: BTreeSet<&str> = changes
-        .changed
-        .iter()
-        .map(|&index| changes.records[index].path.as_str())
-        .collect();
-    let mut extracted = changes.changed.iter().copied().zip(extracted).peekable();
-    let mut members: BTreeMap<usize, Vec<ShardMember<'_>>> = BTreeMap::new();
+    let whole = affected.iter().all(|&changed| changed);
+    let mut changed = changes.changed.iter().copied().peekable();
+    let mut extracted = extracted.into_iter();
+    let mut members: Vec<Vec<ShardMember<'_>>> = (0..SHARDS).map(|_| Vec::new()).collect();
     for (index, record) in changes.records.iter().enumerate() {
-        let given = extracted.next_if(|(changed, _)| *changed == index);
+        let edited = changed.next_if_eq(&index).is_some();
+        let facts = if edited {
+            extracted.next().flatten()
+        } else {
+            None
+        };
         if !record.role.is_extracted() {
             continue;
         }
         let shard = store::shard_of(&record.path);
-        if affected.contains(&shard) {
-            members
-                .entry(shard)
-                .or_default()
-                .push((record, given.and_then(|(_, facts)| facts)));
+        if affected[shard] {
+            members[shard].push(ShardMember {
+                record,
+                changed: edited,
+                facts,
+            });
         }
     }
-    // Shards are independent: packing and writing them in parallel keeps every core busy across
-    // shard boundaries. When all change, they become one file.
-    let whole = affected.len() == SHARDS;
-    let work: Vec<_> = affected
+    // A complete base image shares one encoding for empty shards. An incremental
+    // deletion still has to write an empty override to hide the old base entry.
+    let work: Vec<_> = members
         .into_iter()
-        .map(|shard| (shard, members.remove(&shard).unwrap_or_default()))
+        .enumerate()
+        .filter(|(shard, files)| affected[*shard] && (!whole || !files.is_empty()))
         .collect();
     let written: Vec<Result<_, AppError>> = work
         .into_par_iter()
-        .map(|(shard, files)| {
-            let needs_stored = files.iter().any(|(_, given)| given.is_none());
-            let mut old: HashMap<String, (u128, Facts)> = if rebuilt || !needs_stored {
-                HashMap::new()
-            } else {
-                match store.read_shard(shard) {
-                    Ok(entries)
-                        if entries.len() == files.len()
-                            && entries
-                                .iter()
-                                .zip(&files)
-                                .all(|((path, _, _), (file, _))| path == &file.path) =>
-                    {
-                        entries
-                            .into_iter()
-                            .map(|(path, content_hash, facts)| (path, (content_hash, facts)))
-                            .collect()
+        .map(|(shard, mut files)| {
+            // Validate the entire ordered membership before borrowing any old facts.
+            if !rebuilt
+                && files.iter().any(|file| !file.changed)
+                && let Ok(entries) = store.read_shard(shard)
+                && entries.len() == files.len()
+                && entries
+                    .iter()
+                    .zip(&files)
+                    .all(|((path, _, _), file)| path == &file.record.path)
+            {
+                for ((_, hash, facts), file) in entries.into_iter().zip(&mut files) {
+                    if !file.changed && hash == file.record.hash {
+                        file.facts = Some(Box::new(facts));
                     }
-                    Err(OpenError::Missing | OpenError::Invalid(_) | OpenError::Io(_)) => {
-                        HashMap::new()
-                    }
-                    Ok(_) => HashMap::new(),
                 }
-            };
-            let (records, given): (Vec<&FileRecord>, Vec<Option<Box<Facts>>>) =
-                files.into_iter().unzip();
-            let reusable: Vec<Option<Box<Facts>>> = records
-                .iter()
-                .zip(given)
-                .map(|(record, given)| {
-                    given.or_else(|| match old.remove(&record.path) {
-                        Some((content_hash, facts))
-                            if content_hash == record.hash
-                                && !changed.contains(record.path.as_str()) =>
-                        {
-                            Some(Box::new(facts))
-                        }
-                        _ => None,
-                    })
-                })
-                .collect();
-            let facts: Vec<Facts> = records
-                .par_iter()
-                .zip(reusable.into_par_iter())
-                .map(|(record, cached)| match cached {
+            }
+            let facts: Vec<Facts> = files
+                .par_iter_mut()
+                .map(|file| match file.facts.take() {
                     Some(facts) => Ok(*facts),
-                    None => extract_file(workspace, record),
+                    None => extract_file(workspace, file.record),
                 })
                 .collect::<Result<_, AppError>>()?;
-            let entries: Vec<(&str, u128, &Facts)> = records
+            let entries: Vec<(&str, u128, &Facts)> = files
                 .iter()
-                .zip(facts.iter())
-                .map(|(record, facts)| (record.path.as_str(), record.hash, facts))
+                .zip(&facts)
+                .map(|(file, facts)| (file.record.path.as_str(), file.record.hash, facts))
                 .collect();
             let packed = PackedShard::new(&entries).map_err(AppError::index_io("pack facts"))?;
             if whole {
@@ -807,12 +726,12 @@ fn write_shards(
         .collect();
     let mut total = 0;
     let mut known = no_known_facts();
-    let mut all: Vec<PackedShard> = Vec::new();
+    let mut all = [const { None }; SHARDS];
     for result in written {
         let (shard, bytes, facts, packed) = result?;
         total += bytes;
         known[shard] = Some(facts);
-        all.extend(packed);
+        all[shard] = packed;
     }
     if whole {
         total += store
@@ -966,6 +885,57 @@ mod tests {
             refresh(&workspace, Mode::ReadOnly),
             Err(AppError::Stale("index stale"))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_body_edit_cannot_reuse_calls_from_an_older_resolver() -> std::io::Result<()> {
+        let dir = TestDir::new("refresh-version-edit")?;
+        let workspace = workspace(&dir);
+        let write = || refresh(&workspace, Mode::Write).map_err(std::io::Error::other);
+        let calls = || -> std::io::Result<Vec<String>> {
+            let image = load_fingerprints(&workspace)
+                .ok_or_else(|| std::io::Error::other("missing image"))?;
+            let caller = image
+                .symbols_iter()
+                .position(|symbol| image.string(symbol.name) == "Caller")
+                .ok_or_else(|| std::io::Error::other("missing caller"))?;
+            Ok(image
+                .outgoing(caller as u32)
+                .iter()
+                .filter(|edge| edge.kind() == crate::domain::graph::EdgeKind::Calls)
+                .filter_map(|edge| image.symbol_at(edge.node as usize))
+                .map(|symbol| image.string(symbol.name).to_owned())
+                .collect())
+        };
+        let source = |target: &str| {
+            format!(
+                "package p\nfunc Old() {{}}\nfunc Current() {{}}\nfunc Caller() {{ {target}() }}\n"
+            )
+        };
+        dir.write("root/a.go", &source("Old"))?;
+        dir.write("root/b.go", "package p\nfunc Value() int { return 1 }\n")?;
+        write()?;
+        assert_eq!(calls()?, ["Old"]);
+        let image = workspace.store.dir.join("derived");
+        let previous = dir.path().join("previous");
+        std::fs::rename(&image, &previous)?;
+        dir.write("root/a.go", &source("Current"))?;
+        write()?;
+        assert_eq!(calls()?, ["Current"]);
+
+        // An older resolver can disagree about a call even with the same symbol layout.
+        std::fs::rename(&image, dir.path().join("current"))?;
+        std::fs::rename(previous, image)?;
+        let mut meta = workspace
+            .store
+            .read_meta()
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        meta.binary_version.push_str("-older");
+        workspace.store.write_meta(&meta)?;
+        dir.write("root/b.go", "package p\nfunc Value() int { return 123 }\n")?;
+        assert_eq!(write()?.changed, 1);
+        assert_eq!(calls()?, ["Current"]);
         Ok(())
     }
 
