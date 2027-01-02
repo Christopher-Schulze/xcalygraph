@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Measure found and right relations per language and compare them with the recorded values.
-# Usage: scripts/benchmarks/measure-accuracy.sh [--record] [LANGUAGE...]   (default: all languages)
+# Usage: scripts/benchmarks/measure-accuracy.sh [--record] [--compare-edges BASELINE_DIR NEW_OUTPUT_DIR] [LANGUAGE...]
+#   With --compare-edges, compare all frozen roots first. Omit languages to score them all.
 #   What a compiler or interpreter binds depends on the corpus and the reference scripts alone. It
 #   is taken once by measure-*-oracle.sh and kept in .cache/references/ under a hash of both; every
 #   later run reads the edges of the current source and scores them. The main languages compare
@@ -15,7 +16,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && /bin/pwd -P)"
 readonly REPO_ROOT
 cd "${REPO_ROOT}"
-readonly ROOTS=".cache/edge-baseline/roots.tsv"
+ROOTS=".cache/edge-baseline/roots.tsv"
 # Additional projects: name, address and commit.
 readonly UNSEEN="scripts/benchmarks/accuracy-corpora.tsv"
 readonly KEPT=".cache/references"
@@ -69,6 +70,16 @@ if [[ "${1:-}" == --record ]]; then
   record=1
   shift
 fi
+edges=""
+if [[ "${1:-}" == --compare-edges ]]; then
+  if ! (( $# >= 3 )) || [[ ! -d "$2" || -z "$3" || -e "$3" || -L "$3" ]]; then
+    echo "measure-accuracy.sh: --compare-edges needs BASELINE_DIR NEW_OUTPUT_DIR" >&2
+    exit 2
+  fi
+  baseline="$2"
+  edges="$3"
+  shift 3
+fi
 known=" $(awk -F'|' 'NF { printf "%s ", $1 }' <<<"${REFERENCES}")"
 for language in "$@"; do
   [[ "${known}" == *" ${language} "* ]] || { echo "measure-accuracy.sh: unknown language ${language}; known:${known}" >&2; exit 2; }
@@ -78,6 +89,20 @@ wanted=" ${*:-${known}} "
 dumper="$(bash scripts/utils/build-edge-dumper.sh)"
 work="$(mktemp -d "${TMPDIR:-/tmp}/silphscope-accuracy.XXXXXXXX")"
 trap 'rm -rf -- "${work}"' EXIT
+
+if [[ -n "${edges}" ]]; then
+  # Freeze the mapping for both passes. Only direct compiler comparisons read the
+  # same tree with the same dump options. SCIP archives and text readers run separately.
+  cp "${ROOTS}" "${work}/roots.tsv"
+  ROOTS="${work}/roots.tsv"
+  selected=" $(awk -F'|' -v wanted="${wanted}" '
+    NF && $2 != "edge" && $2 != "text" && index(wanted, " " $1 " ") { printf "%s ", $5 }
+  ' <<<"${REFERENCES}")"
+  bash -c 'producer=$1; tables=$2; selected=$3; shift 3; source "$@"' measure-accuracy \
+    "${dumper}" "${work}" "${selected}" scripts/benchmarks/compare-edge-dumps.sh "${ROOTS}" "${baseline}" "${edges}"
+  edges="$(cd "${edges}" && /bin/pwd -P)"
+fi
+readonly ROOTS
 
 # Names the directory of a corpus in `root` and its revision in `revision`; fetches an unseen one.
 find_corpus() {
@@ -241,9 +266,16 @@ while IFS='|' read -r language measurement helper suffixes corpora; do
     fi
     find_corpus "${corpus}"
     take_reference "${language}" "${measurement}" "${helper}" "${corpus}"
-    SILPHSCOPE_DUMP_INVENTORY="${inventory}" SILPHSCOPE_DUMP_ROOT="${root}" SILPHSCOPE_DUMP_FILE="${work}/${corpus}.edges.tsv" \
-      SILPHSCOPE_DUMP_BODIES="${work}/${corpus}.bodies.tsv" \
-      "${dumper}" resolve::tests::precision_tools::dump_edges --ignored --exact >/dev/null
+    if [[ -n "${edges}" && -f "${work}/${corpus}.files.tsv" ]]; then
+      # Use only this invocation's dump. The scorer needs all three tables together.
+      [[ -f "${work}/${corpus}.bodies.tsv" ]] || { echo "measure-accuracy.sh: missing bodies for ${corpus}" >&2; exit 1; }
+      mv "${work}/${corpus}.files.tsv" "${inventory}"
+      ln -s "${edges}/${corpus}.edges.tsv" "${work}/${corpus}.edges.tsv"
+    else
+      SILPHSCOPE_DUMP_INVENTORY="${inventory}" SILPHSCOPE_DUMP_ROOT="${root}" SILPHSCOPE_DUMP_FILE="${work}/${corpus}.edges.tsv" \
+        SILPHSCOPE_DUMP_BODIES="${work}/${corpus}.bodies.tsv" \
+        "${dumper}" resolve::tests::precision_tools::dump_edges --ignored --exact >/dev/null
+    fi
     python3 -I scripts/benchmarks/score-call-oracle.py "${work}" "${corpus}" \
       --accuracy "${language}" "${KEPT}" "${suffix_list[@]}" >> "${work}/measured.tsv"
     cp "${work}/${corpus}.incorrect.tsv" "${work}/${corpus}.missed.tsv" "${KEPT}/${language}/"

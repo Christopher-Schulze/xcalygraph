@@ -16,22 +16,29 @@ fi
 readonly ROOTS="$1" BASELINE="$2" OUTPUT="$3"
 
 cd "${REPO_ROOT}"
-bash scripts/utils/check-build-space.sh
-# Facts do not depend on the profile, so the test build of everyday work serves.
-producer="$(cargo test --locked --no-run --bin silphscope --message-format=json 2>/dev/null |
-  jq -r 'select(.reason == "compiler-artifact" and .target.name == "silphscope" and .executable != null
-    and (.target.kind | index("bin")) and .profile.test) | .executable' | tail -n 1)"
+# Only measure-accuracy sources this script, with its own Cargo selection and fresh scratch.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  producer="$(bash scripts/utils/build-edge-dumper.sh)"
+  selected=""
+  tables=""
+fi
 [[ -x "${producer}" ]] || { echo "compare-edge-dumps.sh: no test binary" >&2; exit 1; }
 
-mkdir -p "${OUTPUT}"
-export producer OUTPUT
+mkdir -p "$(dirname -- "${OUTPUT}")"
+mkdir -- "${OUTPUT}"
+export producer OUTPUT selected tables
 # A dump that never ends is stopped and fails the comparison.
 # Two independent one-worker dumps share the local development budget.
 workers=2
 if [[ "${CARGO_BUILD_JOBS:-}" == 1 || "${RUST_TEST_THREADS:-}" == 1 ]]; then workers=1; fi
 export RAYON_NUM_THREADS=1
 # shellcheck disable=SC2016  # the inner shell expands its own arguments
-cut -f1,4 "${ROOTS}" | xargs -P "${workers}" -L 1 bash -c '
+while IFS=$'\t' read -r corpus _ _ root || [[ -n "${root}" ]]; do
+  printf '%s\0%s\0' "${corpus}" "${root}"
+done < "${ROOTS}" | xargs -0 -P "${workers}" -n 2 bash -c '
+  if [[ "${selected}" == *" $0 "* ]]; then
+    export SILPHSCOPE_DUMP_INVENTORY="${tables}/$0.files.tsv" SILPHSCOPE_DUMP_BODIES="${tables}/$0.bodies.tsv"
+  fi
   SILPHSCOPE_DUMP_ROOT="$1" SILPHSCOPE_DUMP_FILE="${OUTPUT}/$0.edges.tsv" \
     bash scripts/utils/run-limited.sh 4096 900 "${producer}" --ignored --exact resolve::tests::precision_tools::dump_edges >/dev/null 2>&1 ||
     { echo "compare-edge-dumps.sh: dump failed for $0" >&2; exit 255; }'
