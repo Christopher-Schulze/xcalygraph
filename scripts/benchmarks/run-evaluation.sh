@@ -198,13 +198,26 @@ stopword() {
 
 # The two longest non-stopword words of a question.
 rg_terms() {
-  local word
+  local word first="" second=""
+  # Called in a process substitution. Case folding stays local to the word filter.
+  shopt -s nocasematch
   for word in $1; do
-    word="$(tr -cd '[:alnum:]_' <<<"${word}")"
+    word="${word//[![:alnum:]_]/}"
     (( ${#word} >= 3 )) || continue
-    stopword "$(tr '[:upper:]' '[:lower:]' <<<"${word}")" && continue
-    printf '%d %s\n' "${#word}" "${word}"
-  done | sort -rn -k1,1 -s | awk 'NR <= 2 { print $2 }'
+    stopword "${word}" && continue
+    if (( ${#word} > ${#first} )); then
+      second="${first}"
+      first="${word}"
+    elif (( ${#word} > ${#second} )); then
+      second="${word}"
+    fi
+  done
+  if [[ -n "${first}" ]]; then printf '%s\n' "${first}"; fi
+  if [[ -n "${second}" ]]; then printf '%s\n' "${second}"; fi
+}
+
+remove_index() {
+  rm -r -- "${index:?}"
 }
 
 printf '%-12s %4s %7s %6s %8s %8s %6s %8s %6s %8s\n' \
@@ -218,7 +231,8 @@ for corpus in "${corpora[@]}"; do
   (( upstream )) && snapshot_args+=(--graphify)
   root="$(env HOME="${BENCHMARK_HOME}" bash "${REPO_ROOT}/scripts/utils/prepare-corpus.sh" "${root}" "${SNAPSHOTS}" ${snapshot_args[@]+"${snapshot_args[@]}"})"
   printf '%s\t%s\t%s\n' "${corpus}" "${root}" "$(sha256_file "${questions}")" >> "${WORK}/identity.tsv"
-  index="${WORK}/index-${corpus//\//-}"
+  index="$(mktemp -d "${WORK}/index-XXXXXXXX")"
+  trap remove_index EXIT
   misses="${WORK}/misses-${corpus//\//-}.txt"
   : > "${misses}"
   # A question without any match (exit 4) scores zero instead of aborting the run.
@@ -254,17 +268,22 @@ for corpus in "${corpora[@]}"; do
     fi
     terms=()
     while IFS= read -r term; do terms+=(-e "${term}"); done < <(rg_terms "${question}")
-    rg_out=""
+    rg_hit=0 spent=0
     if (( ${#terms[@]} > 0 )); then
-      rg_out="$(
-        if cd "${root}"; then
-          rg -n -i --no-heading --max-columns 200 "${terms[@]}" . 2>/dev/null || true
-        fi
+      # Tab is the same width as colon and cannot occur in a TSV path. Match only
+      # the filename field. Count bytes without the final newline, as for Graphify.
+      rg_stats="$(
+        cd "${root}" || exit 1
+        { rg --threads 1 -n -i --no-heading --field-match-separator '\t' --max-columns 200 "${terms[@]}" . || (( $? == 1 )); } \
+          | LC_ALL=C EXPECTED="./${path}" awk -F'\t' '
+              $1 == ENVIRON["EXPECTED"] { hit = 1 }
+              { bytes += length($0) + (NR > 1) }
+              END { print hit + 0, int((bytes + 2) / 3) }'
       )"
+      read -r rg_hit spent <<<"${rg_stats}"
     fi
-    spent="$(printf '%s' "${rg_out}" | tokens)"
     # A stale expectation names a file that is gone; the question then counts as a miss.
-    if [[ -f "${root}/${path}" ]] && grep -q -F "${path}:" <<<"${rg_out}"; then
+    if (( rg_hit )) && [[ -f "${root}/${path}" ]]; then
       rg_hits=$(( rg_hits + 1 ))
       spent=$(( spent + $(tokens < "${root}/${path}") ))
     fi
@@ -299,6 +318,8 @@ for corpus in "${corpora[@]}"; do
       (( found == 1 )) || printf 'impact miss: %s -> expected dependent %s\n' "${target}" "${dependent}" >> "${misses}"
     done < "${impact_set}"
   fi
+  remove_index
+  trap - EXIT
   (( n > 0 )) || { echo "run-evaluation.sh: ${corpus}: no questions" >&2; exit 1; }
   if [[ -n "${graph}" ]]; then
     gfy_rate="$(( 100 * gfy_hits / n ))%"

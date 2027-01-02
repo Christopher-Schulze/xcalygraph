@@ -179,6 +179,10 @@ with tempfile.TemporaryDirectory(prefix="evaluation-labels.", dir=repo / ".cache
     run = subprocess.run(arguments, env=environment, capture_output=True, text=True)
     assert run.returncode == 0, run.stderr + run.stdout
     final_evidence = evidence(run)
+    assert not list(final_evidence.glob("index-*"))
+    assert json.loads((final_evidence / "silphscope/index.json").read_text())["exit"] == 0
+    assert (final_evidence / "silphscope/index.stdout").is_file()
+    assert (final_evidence / "silphscope/index.stderr").is_file()
     assert (final_evidence / ".silphscope-disposable").read_bytes() == b"silphscope-cache-v1\n"
     report = json.loads((final_evidence / "report.json").read_text())
     public = json.loads((final_evidence / "public-report.json").read_text())
@@ -250,10 +254,14 @@ with tempfile.TemporaryDirectory(prefix="evaluation-labels.", dir=repo / ".cache
     original_output = reused.read_bytes()
     assert original_output
     reused.write_bytes(bytes([original_output[0] ^ 1]) + original_output[1:])
+    existing = set((root / ".cache/evaluation").glob("sealed.*"))
     corrupted = subprocess.run(arguments[:3] + ["development", arguments[4], "--budget", "600",
                                                 "--reuse-graphify", str(focused_evidence)],
                                env=environment, capture_output=True, text=True)
     assert corrupted.returncode != 0 and "checksum mismatch" in corrupted.stderr
+    failed, = set((root / ".cache/evaluation").glob("sealed.*")) - existing
+    assert (failed / "silphscope/index.json").is_file()
+    assert not list(failed.glob("index-*"))
     baseline_output = final_evidence / "silphscope/correct/graphify-legacy.stdout"
     baseline_bytes = baseline_output.read_bytes()
     baseline_output.unlink()

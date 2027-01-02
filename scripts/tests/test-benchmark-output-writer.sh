@@ -220,6 +220,16 @@ with tempfile.TemporaryDirectory(prefix="benchmark-output-writer.", dir=repo / "
         (project / ".gitignore").write_text(".cache/\n")
         (project / "src/main.rs").write_text('pub fn answer() -> &\'static str { "ok" }\n')
         (questions / "silphscope.tsv").write_text("question\texpected\nfind answer\tsrc/main.rs::answer\n")
+        # Keep the labels outside the search root. Stopwords do not displace terms and ties keep input order.
+        fixture = project / "research/corpora/terms/src"
+        fixture.mkdir(parents=True)
+        shutil.copyfile(project / "src/main.rs", fixture / "main.rs")
+        # A match mentioning the expected path in its text is not a match in that file.
+        (fixture / "other.txt").write_text("foobar see src/main.rs::answeré界\n")
+        (questions / "terms.tsv").write_text(
+            "question\texpected\nfind answer\tsrc/main.rs::answer\n"
+            "WITHOUT absent ans.wer\tsrc/main.rs::answer\n"
+            "WHICH foo.bar second answer\tsrc/main.rs::answer\n")
         (project / "scripts/benchmarks/run-evaluation.sh").write_text(evaluation_source)
         shutil.copyfile(writer_source, project / "scripts/benchmarks/output-writer.sh")
         utilities = project / "scripts/utils"
@@ -229,10 +239,17 @@ with tempfile.TemporaryDirectory(prefix="benchmark-output-writer.", dir=repo / "
         environment = tools_for_entrypoint(shell, f"evaluation-{number}")
         environment["EVALUATION_TEST_BINARY"] = str(binary)
         run = subprocess.run([shell, str(project / "scripts/benchmarks/run-evaluation.sh"),
-                              "--no-upstream", "--set", "writer-set", "silphscope"],
+                              "--no-upstream", "--set", "writer-set", "silphscope", "terms"],
                              cwd=project, env=environment, capture_output=True, timeout=120)
-        verify_evidence(run, rb"evidence: ([^\s]+) \(identity\.tsv, misses-<corpus>\.txt, upstream-errors\.log\)",
-                        f"run-evaluation Bash {version}")
+        evidence = verify_evidence(
+            run, rb"evidence: ([^\s]+) \(identity\.tsv, misses-<corpus>\.txt, upstream-errors\.log\)",
+            f"run-evaluation Bash {version}")
+        row, = [line.split() for line in run.stdout.splitlines() if line.startswith(b"terms ")]
+        assert row[1] == b"3" and row[6] == b"66%", row
+        # Two 110-byte outputs plus a 41-byte file read each, then a 53-byte miss.
+        assert row[7] == b"40", row
+        assert (evidence / "silphscope/q-1/find.txt").read_bytes()
+        assert not list(evidence.glob("index-*"))
 
     original_depth = (repo / "scripts/benchmarks/compare-depth.sh").read_text()
     cargo_command = (

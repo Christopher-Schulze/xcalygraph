@@ -260,10 +260,9 @@ def score_graphify(command, root, environment, destination, baseline, case, budg
     return result
 
 
-def evaluate(repo, work, corpus, cases, source, binary, environment, budgets, baseline):
+def evaluate(index, work, corpus, cases, source, binary, environment, budgets, baseline):
     slug = corpus["name"].replace("/", "-")
-    index = work / ("index-" + slug)
-    common = ["-C", str(source), "--index-dir", str(index)]
+    common = ["-C", str(source), "--index-dir", index]
     observe([str(binary), "index"] + common, source, environment, work / slug / "index", (0,))
     outcomes = collections.defaultdict(list)
     previous = {}
@@ -389,7 +388,8 @@ def main():
             write_new(previous, json_bytes({"run": str(work), "phase": phase}))
     report = {"phase": phase, "limitations": manifest.get("exposure"), "exposure": exposure, "corpora": {}}
     for corpus, source, cases in validated:
-        outcomes = evaluate(repo, work, corpus, cases, source, binary, environment, budgets, baseline)
+        with tempfile.TemporaryDirectory(prefix="index-", dir=work) as index:
+            outcomes = evaluate(index, work, corpus, cases, source, binary, environment, budgets, baseline)
         aggregates = {arm + "-" + str(budget): aggregate(rows) for (arm, budget), rows in outcomes.items()}
         paired = {}
         for budget in budgets:
