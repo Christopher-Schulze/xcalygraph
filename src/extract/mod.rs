@@ -161,6 +161,7 @@ mod messages;
 mod narrowing;
 #[cfg(feature = "lang-ocaml")]
 mod ocaml_scopes;
+mod operators;
 mod order;
 mod outside_names;
 mod paired;
@@ -303,7 +304,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 424;
+const EXTRACTION_VERSION: u32 = 425;
 
 /// Keeps the whole parameter lists of functions whose signature is cut. A build with none of the
 /// languages that read arguments leaves them out.

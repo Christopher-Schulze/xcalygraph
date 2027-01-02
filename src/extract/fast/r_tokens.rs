@@ -2,12 +2,13 @@
 //! knows, so every token says whether one stands in front of it.
 
 use super::lexer::{Tok, Token};
+use crate::extract::operators::Operators;
 
 /// Signs of several bytes, longest first.
-const SIGNS: [&str; 16] = [
+static SIGNS: Operators = Operators::new(&[
     "<<-", "->>", ":::", "<-", "->", "<=", ">=", "==", "!=", "&&", "||", "|>", "::", ":=", "**",
     "[[",
-];
+]);
 
 struct Reader<'a> {
     src: &'a [u8],
@@ -123,8 +124,8 @@ impl Reader<'_> {
             byte if byte.is_ascii_alphabetic() || byte == b'.' || byte >= 0x80 => self.word(),
             byte => {
                 let rest = &self.src[start..];
-                let sign = SIGNS.iter().find(|sign| rest.starts_with(sign.as_bytes()));
-                self.pos += sign.map_or(1, |sign| sign.len());
+                let sign = SIGNS.first(rest);
+                self.pos += sign.map_or(1, str::len);
                 let known = matches!(
                     byte,
                     b'(' | b')'

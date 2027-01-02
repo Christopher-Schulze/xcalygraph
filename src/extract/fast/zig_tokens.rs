@@ -3,13 +3,14 @@
 //! `\\text` is a text of its own.
 
 use super::lexer::{Tok, Token};
+use crate::extract::operators::Operators;
 
 /// Signs of several bytes, longest first.
-const SIGNS: [&str; 35] = [
+static SIGNS: Operators = Operators::new(&[
     "<<|=", "<<=", ">>=", "<<|", "+%=", "+|=", "-%=", "-|=", "*%=", "*|=", "...", "<<", ">>", "<=",
     ">=", "==", "!=", "=>", "->", "||", "++", "+%", "+|", "+=", "-%", "-|", "-=", "*%", "*|", "*=",
     "/=", "%=", "&=", "^=", "|=",
-];
+]);
 
 struct Reader<'a> {
     src: &'a [u8],
@@ -138,7 +139,7 @@ impl Reader<'_> {
             }
             byte => {
                 let rest = &self.src[start..];
-                let sign = SIGNS.iter().find(|sign| rest.starts_with(sign.as_bytes()));
+                let sign = SIGNS.first(rest);
                 self.pos += match sign {
                     Some(sign) => sign.len(),
                     None if rest.starts_with(b"..") => 2,

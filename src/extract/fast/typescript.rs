@@ -19,6 +19,7 @@ use crate::domain::typescript_text;
 use crate::extract::engine::{self, Hooks, Parsed};
 use crate::extract::js_parts::{self, Owner, Part};
 use crate::extract::lang::typescript::{self, DynamicName};
+use crate::extract::operators::Operators;
 use crate::extract::require::{self, Modules};
 
 use super::lexer::{Lexer, Tok, Token};
@@ -7157,11 +7158,11 @@ impl<'a> Skim<'a> {
     ) -> String {
         // No operator starts with `>`: nested type arguments close one leaf at a time, and
         // shift operators are opaque.
-        const OPERATORS: &[&str] = &[
+        static OPERATORS: Operators = Operators::new(&[
             "...", "===", "!==", "**=", "<<=", "&&=", "||=", "??=", "=>", "?.", "++", "--", "&&",
             "||", "??", "==", "!=", "<=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "**",
             "<<",
-        ];
+        ]);
         let opaque = self.opaque.partition_point(|&byte| byte < start);
         if self.opaque.get(opaque).is_some_and(|&byte| byte < end) {
             super::beyond_grammar();
@@ -7183,9 +7184,8 @@ impl<'a> Skim<'a> {
             let mut to = token.end as usize;
             if token.kind == Tok::Punct {
                 let length = OPERATORS
-                    .iter()
-                    .find(|operator| self.src[from..end].starts_with(**operator))
-                    .map_or(1, |operator| operator.len());
+                    .first(&self.src.as_bytes()[from..end])
+                    .map_or(1, str::len);
                 index += length - 1;
                 to = from + length;
             }

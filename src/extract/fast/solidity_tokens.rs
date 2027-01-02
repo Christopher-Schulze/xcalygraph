@@ -2,12 +2,13 @@
 
 use super::lexer::{Tok, Token};
 use super::tree::{Extra, Tokens};
+use crate::extract::operators::Operators;
 
 /// Signs of several bytes, longest first.
-const SIGNS: [&str; 26] = [
+static SIGNS: Operators = Operators::new(&[
     ">>>=", "<<=", ">>=", ">>>", "=>", "==", "!=", "<=", ">=", "&&", "||", "++", "--", "+=", "-=",
     "*=", "/=", "%=", "^=", "&=", "|=", "<<", ">>", "**", "->", ":=",
-];
+]);
 
 struct Reader<'a> {
     src: &'a [u8],
@@ -100,8 +101,8 @@ impl Reader<'_> {
                     self.pos += blank.len();
                     return;
                 }
-                let sign = SIGNS.iter().find(|sign| rest.starts_with(sign.as_bytes()));
-                self.pos += sign.map_or(1, |sign| sign.len());
+                let sign = SIGNS.first(rest);
+                self.pos += sign.map_or(1, str::len);
                 let known = b"(){}[];,.:?=<>+-*/%&|^!~".contains(&byte);
                 self.push(Tok::Punct, start, self.line, !known);
             }

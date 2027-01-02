@@ -3,9 +3,11 @@
 
 use super::lexer::{Tok, Token};
 use super::tree::{Condition, Extra, Tokens};
+use crate::extract::operators::Operators;
 
 /// Signs of several bytes.
-const SIGNS: [&str; 10] = [":=", "<>", "<=", ">=", "..", "+=", "-=", "*=", "/=", "**"];
+static SIGNS: Operators =
+    Operators::new(&[":=", "<>", "<=", ">=", "..", "+=", "-=", "*=", "/=", "**"]);
 
 struct Reader<'a> {
     src: &'a [u8],
@@ -119,8 +121,8 @@ impl Reader<'_> {
             }
             byte => {
                 let rest = &self.src[start..];
-                let sign = SIGNS.iter().find(|sign| rest.starts_with(sign.as_bytes()));
-                self.pos += sign.map_or(1, |sign| sign.len());
+                let sign = SIGNS.first(rest);
+                self.pos += sign.map_or(1, str::len);
                 let known = b"()[];,.:=<>+-*/@^".contains(&byte);
                 self.push(Tok::Punct, start, self.line, !known);
             }

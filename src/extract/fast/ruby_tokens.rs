@@ -7,6 +7,7 @@
 //! directly behind their opener, so they stand in front of the rest of its line.
 
 use super::lexer::{Tok, Token};
+use crate::extract::operators::Operators;
 
 /// What the next token can be.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,10 +51,10 @@ struct Lines {
 }
 
 /// Names of methods that are signs, longest first.
-pub const OPERATORS: [&str; 28] = [
+static OPERATORS: Operators = Operators::new(&[
     "[]=", "<=>", "===", "[]", "==", "=~", "!~", "!=", "**", "+@", "-@", "~@", "!@", "<<", ">>",
-    "<=", ">=", "|", "^", "&", "<", ">", "+", "-", "*", "/", "%", "!",
-];
+    "<=", ">=", "|", "^", "&", "<", ">", "+", "-", "*", "/", "%", "!", "~", "`",
+]);
 
 struct Reader<'a> {
     src: &'a [u8],
@@ -169,10 +170,7 @@ impl Reader<'_> {
             && !matches!(byte, b'(' | b';' | b'#' | b'.' | b':' | b'\\')
             && !byte.is_ascii_whitespace()
             && !is_start(byte)
-            && let Some(name) = OPERATORS
-                .iter()
-                .chain(&["~", "`"])
-                .find(|name| self.src[self.pos..].starts_with(name.as_bytes()))
+            && let Some(name) = OPERATORS.first(&self.src[self.pos..])
         {
             // `def ==(row)`, `row.<=>(other)`
             self.pos += name.len();
@@ -564,10 +562,7 @@ impl Reader<'_> {
             self.sign(1, State::Begin);
             return self.variable(start + 1);
         }
-        let name = OPERATORS
-            .iter()
-            .chain(&["~", "`"])
-            .find(|name| self.src[start + 1..].starts_with(name.as_bytes()));
+        let name = OPERATORS.first(&self.src[start + 1..]);
         match name {
             Some(name) => {
                 self.pos += 1 + name.len();

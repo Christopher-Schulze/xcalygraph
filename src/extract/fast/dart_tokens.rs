@@ -4,13 +4,13 @@
 //! `List<List<int>>` closes two lists; the parser puts `>>` and `>=` together.
 
 use super::lexer::{Tok, Token};
+use crate::extract::operators::Operators;
 
 /// Signs of more than one byte, longest first.
-const SIGNS: [&[u8]; 27] = [
-    b"...?", b"...", b"?..", b"??=", b"~/=", b"<<=", b"~/", b"..", b"?.", b"??", b"=>", b"==",
-    b"!=", b"<=", b"<<", b"&&", b"||", b"++", b"--", b"+=", b"-=", b"*=", b"/=", b"%=", b"&=",
-    b"|=", b"^=",
-];
+static SIGNS: Operators = Operators::new(&[
+    "...?", "...", "?..", "??=", "~/=", "<<=", "~/", "..", "?.", "??", "=>", "==", "!=", "<=",
+    "<<", "&&", "||", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
+]);
 
 /// A text that is open.
 #[derive(Clone, Copy)]
@@ -127,13 +127,8 @@ impl Reader<'_> {
                 _ => {}
             }
         }
-        let long = b".?=<>&|+-/".contains(&self.at(1)).then(|| {
-            SIGNS
-                .iter()
-                .find(|sign| self.src[start..].starts_with(sign))
-        });
-        let long = long.flatten();
-        self.pos += long.map_or(1, |sign| sign.len());
+        let long = SIGNS.first(&self.src[start..]);
+        self.pos += long.map_or(1, str::len);
         let good = long.is_some() || b"(){}[];,.:?=<>!+-*/%&|^~@#".contains(&byte);
         self.push(Tok::Punct, start, self.line, good);
     }

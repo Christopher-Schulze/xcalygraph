@@ -7,6 +7,7 @@ use crate::domain::facts::{
     self, FLAG_DECLARATION, FLAG_ENTRY, FLAG_TEST, Facts, FieldName, Fields, NO_ARITY, Ref,
     RefKind, SourceIdentity, SourceIdentityKind, SymKind, Symbol,
 };
+use crate::extract::operators::Operators;
 
 /// Longer expressions hold data; their type stays open.
 const EXPRESSION_BYTES: usize = 600;
@@ -31,10 +32,10 @@ struct Token<'t> {
 }
 
 /// Signs of more than one letter, longer ones first.
-const SIGNS: [&str; 25] = [
+static SIGNS: Operators = Operators::new(&[
     ">>>=", "===", "!==", ">>>", "<<=", ">>=", "?.", "??", "==", "!=", "<=", ">=", "&&", "||",
     "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "=>",
-];
+]);
 
 /// A comment and the number of the token behind it.
 type Comment<'t> = (usize, &'t str);
@@ -99,8 +100,8 @@ fn tokens(text: &str) -> (Vec<Token<'_>>, Vec<Comment<'_>>) {
             }
             (Kind::Number, end)
         } else {
-            let sign = SIGNS.iter().find(|sign| rest.starts_with(sign.as_bytes()));
-            (Kind::Sign, sign.map_or(1, |sign| sign.len()))
+            let sign = SIGNS.first(rest);
+            (Kind::Sign, sign.map_or(1, str::len))
         };
         // The end of a text can lie inside a letter of several bytes.
         let mut end = (at + length).min(text.len());

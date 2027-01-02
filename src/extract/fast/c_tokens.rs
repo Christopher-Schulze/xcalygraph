@@ -8,6 +8,7 @@
 //! `@interface`, `@"row"`; any other `@` is a sign.
 
 use super::lexer::{Tok, Token};
+use crate::extract::operators::Operators;
 use std::ops::Range;
 
 pub struct Source {
@@ -30,10 +31,10 @@ struct Reader<'a> {
 }
 
 /// Operators of more than one sign, longest first. `>` is missing on purpose.
-const OPERATORS: [&[u8]; 25] = [
-    b"<=>", b"<<=", b"...", b"->*", b"->", b"++", b"--", b"<<", b"<=", b"==", b"!=", b"&&", b"||",
-    b"+=", b"-=", b"*=", b"/=", b"%=", b"&=", b"|=", b"^=", b".*", b"::", b"##", b"<:",
-];
+static OPERATORS: Operators = Operators::new(&[
+    "<=>", "<<=", "...", "->*", "->", "++", "--", "<<", "<=", "==", "!=", "&&", "||", "+=", "-=",
+    "*=", "/=", "%=", "&=", "|=", "^=", ".*", "::", "##", "<:",
+]);
 
 /// Words that are keywords behind `@`.
 const OBJECT_WORDS: [&[u8]; 26] = [
@@ -394,15 +395,12 @@ impl Reader<'_> {
     fn operator(&mut self) {
         let start = self.pos;
         let rest = &self.src[start..];
-        let found = OPERATORS
-            .iter()
-            .find(|operator| rest.starts_with(operator))
-            .filter(|operator| match **operator {
-                b"::" | b"->*" | b"<=>" | b".*" => self.cpp,
-                // `<:` is a bracket, but not in `<::`.
-                b"<:" => rest.get(2) != Some(&b':'),
-                _ => true,
-            });
+        let found = OPERATORS.first(rest).filter(|operator| match *operator {
+            "::" | "->*" | "<=>" | ".*" => self.cpp,
+            // `<:` is a bracket, but not in `<::`.
+            "<:" => rest.get(2) != Some(&b':'),
+            _ => true,
+        });
         self.pos += match found {
             Some(operator) => operator.len(),
             None if rest.starts_with(b"->") => 2,
@@ -434,7 +432,7 @@ impl Reader<'_> {
                 | b'!'
                 | b'~'
         );
-        let known = known && !matches!(found, Some(&b"<:"));
+        let known = known && !matches!(found, Some("<:"));
         self.push(Tok::Punct, start, self.line, !known);
     }
 

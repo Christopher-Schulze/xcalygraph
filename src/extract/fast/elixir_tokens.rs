@@ -2,6 +2,7 @@
 //! opening token knows its partner. A line break in front of an operator that goes on with the
 //! expression, or behind a comma or dot, is none.
 
+use crate::extract::operators::Operators;
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,12 +76,12 @@ struct Reader<'a> {
 }
 
 /// Operators, longest first. `~` alone opens a sigil.
-const SIGNS: [&str; 55] = [
+static SIGNS: Operators = Operators::new(&[
     "===", "!==", "|||", "&&&", "<<<", ">>>", "<<~", "~>>", "<~>", "<|>", "~~~", "^^^", "+++",
     "---", "==", "!=", "=~", "<=", ">=", "&&", "||", "<>", "++", "--", "..", "//", "**", "::",
     "=>", "->", "<-", "\\\\", "|>", "<~", "~>", "<<", ">>", "+", "-", "*", "/", "<", ">", "=", "|",
     "&", "^", "!", "@", ".", ",", "%", "(", "[", "{",
-];
+]);
 
 /// Names that are no operator, but keys and atoms.
 const SPECIAL: [&str; 5] = ["<<>>", "..//", "%{}", "{}", "..."];
@@ -502,10 +503,11 @@ impl Reader<'_> {
         } else {
             let sign = SPECIAL
                 .iter()
-                .chain(SIGNS.iter())
                 .find(|sign| self.ahead(sign))
+                .copied()
+                .or_else(|| SIGNS.first(self.src.get(self.pos..)?))
                 .ok_or(())?;
-            if matches!(*sign, "(" | "[" | "{" | "," | "<<" | ">>") {
+            if matches!(sign, "(" | "[" | "{" | "," | "<<" | ">>") {
                 return Err(());
             }
             self.pos += sign.len();
@@ -659,7 +661,7 @@ impl Reader<'_> {
                 return Ok(());
             }
         }
-        let sign = *SIGNS.iter().find(|sign| self.ahead(sign)).ok_or(())?;
+        let sign = SIGNS.first(self.src.get(self.pos..).ok_or(())?).ok_or(())?;
         // `&//2` names the division.
         let captured = sign == "//" && self.last_is("&") && self.at(2) != b'/';
         let sign = if captured { "/" } else { sign };

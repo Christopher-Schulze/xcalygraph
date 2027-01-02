@@ -3,6 +3,7 @@
 //! commands in `bash` asks for one token at a time, and a substitution asks it for commands.
 
 use super::bash::{Case, Getopts, OptionLoop, RawCall, RawDef, Setting, Trap};
+use crate::extract::operators::Operators;
 
 pub(super) type Bail<T> = Result<T, ()>;
 
@@ -1157,9 +1158,9 @@ impl<'a> Shell<'a> {
 
     /// Reads one redirection when it stands here. `Some(true)` is a here document.
     pub(super) fn redirection(&mut self) -> Bail<Option<bool>> {
-        const SIGNS: [&str; 12] = [
+        static SIGNS: Operators = Operators::new(&[
             "&>>", "&>", "<<<", "<<-", "<<", "<>", "<&", ">>", ">|", ">&", "<", ">",
-        ];
+        ]);
         if !matches!(self.at(0), Some(b'<' | b'>' | b'&' | b'{' | b'0'..=b'9')) {
             return Ok(None);
         }
@@ -1169,13 +1170,16 @@ impl<'a> Shell<'a> {
         let start = self.pos;
         let length = self.descriptor();
         self.pos += length;
-        let from = if length > 0 { 2 } else { 0 };
-        let Some(sign) = SIGNS[from..].iter().find(|sign| self.is(sign)) else {
+        let rest = &self.src[self.pos.min(self.place.limit)..self.place.limit];
+        let Some(sign) = SIGNS
+            .first(rest)
+            .filter(|sign| length == 0 || !sign.starts_with('&'))
+        else {
             self.pos = start;
             return Ok(None);
         };
         // `<(a)` is a word.
-        if length == 0 && matches!(*sign, "<" | ">") && self.at(1) == Some(b'(') {
+        if length == 0 && matches!(sign, "<" | ">") && self.at(1) == Some(b'(') {
             return Ok(None);
         }
         self.pos += sign.len();
@@ -1186,11 +1190,11 @@ impl<'a> Shell<'a> {
         if self.descriptor() > 0 {
             return Err(());
         }
-        if matches!(*sign, "<<" | "<<-") {
-            self.opens_heredoc(*sign == "<<-")?;
+        if matches!(sign, "<<" | "<<-") {
+            self.opens_heredoc(sign == "<<-")?;
             return Ok(Some(true));
         }
-        if *sign == "<<<" && self.place.in_substitution {
+        if sign == "<<<" && self.place.in_substitution {
             // `[ "$(wc <<<"$a")" -eq 1 ]`: the grammar can lose commands further down.
             super::beyond_grammar();
         }

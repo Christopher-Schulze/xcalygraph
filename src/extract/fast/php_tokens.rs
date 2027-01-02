@@ -3,14 +3,15 @@
 //! there: the first part ends with `{`, the tokens of the expression follow, and the next part
 //! starts with `}`. `$name`, `$name[0]` and `$name->field` stay inside their part.
 
+use crate::extract::operators::Operators;
 use std::ops::Range;
 
 /// Signs of more than one byte, longest first.
-const SIGNS: [&str; 36] = [
+static SIGNS: Operators = Operators::new(&[
     "**=", "...", "<=>", "===", "!==", "<<=", ">>=", "??=", "?->", "**", "->", "=>", "::", "==",
     "!=", "<>", "<=", ">=", "&&", "||", "??", "<<", ">>", "++", "--", "+=", "-=", "*=", "/=", ".=",
     "%=", "&=", "|=", "^=", "|>", "#[",
-];
+]);
 
 type Bail<T> = Result<T, ()>;
 
@@ -575,13 +576,7 @@ impl<'a> Reader<'a> {
             }
         }
         let rest = self.rest();
-        let long = b"*.=<>&|?-+:[".contains(&self.at(1)).then(|| {
-            SIGNS
-                .iter()
-                .find(|sign| rest.starts_with(sign.as_bytes()))
-                .map(|sign| sign.len())
-        });
-        let long = long.flatten();
+        let long = SIGNS.first(rest).map(str::len);
         if long.is_none() && !b"()[]{};,.:?=<>!+-*/%&|^~@$\\".contains(&byte) {
             return Err(());
         }

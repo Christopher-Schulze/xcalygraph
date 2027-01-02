@@ -6,11 +6,12 @@
 //! expression follow, and the next part starts with `}`.
 
 use super::lexer::{Tok, Token};
+use crate::extract::operators::Operators;
 
 /// Signs of several bytes, longest first.
-const SIGNS: [&str; 15] = [
+static SIGNS: Operators = Operators::new(&[
     "...", "..=", "//=", "..", "==", "~=", "::", "//", "+=", "-=", "*=", "/=", "%=", "^=", "->",
-];
+]);
 
 struct Reader<'a> {
     src: &'a [u8],
@@ -176,8 +177,8 @@ impl Reader<'_> {
                 }
                 let rest = &self.src[start..];
                 let length = if matches!(self.at(1), b'.' | b'=' | b':' | b'/' | b'>') {
-                    let sign = SIGNS.iter().find(|sign| rest.starts_with(sign.as_bytes()));
-                    sign.map_or(1, |sign| sign.len())
+                    let sign = SIGNS.first(rest);
+                    sign.map_or(1, str::len)
                 } else {
                     1
                 };

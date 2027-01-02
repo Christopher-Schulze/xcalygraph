@@ -4,6 +4,7 @@
 
 use super::lexer::{Tok, Token};
 use super::tree::{Condition, Extra, Tokens};
+use crate::extract::operators::Operators;
 
 /// How the lines of a file are laid out.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -16,7 +17,8 @@ pub enum Form {
 }
 
 /// Signs of several bytes, longest first.
-const SIGNS: [&str; 10] = ["**", "//", "==", "/=", "<=", ">=", "=>", "::", "..", "(/"];
+static SIGNS: Operators =
+    Operators::new(&["**", "//", "==", "/=", "<=", ">=", "=>", "::", "..", "(/"]);
 
 struct Reader<'a> {
     src: &'a [u8],
@@ -362,8 +364,8 @@ impl Reader<'_> {
             }
             byte => {
                 let rest = &self.src[start..self.limit];
-                let sign = SIGNS.iter().find(|sign| rest.starts_with(sign.as_bytes()));
-                self.pos += sign.map_or(1, |sign| sign.len());
+                let sign = SIGNS.first(rest);
+                self.pos += sign.map_or(1, str::len);
                 let known = b"()[],:=<>+-*/%?.@".contains(&byte);
                 self.push(Tok::Punct, start, !known);
             }
@@ -598,16 +600,16 @@ fn is_condition(text: &str) -> bool {
             }
             b'!' | b'~' | b'-' | b'+' if !value => {}
             _ if value => {
-                let known = [
+                static KNOWN: Operators = Operators::new(&[
                     "&&", "||", "==", "!=", ">=", "<=", "<<", ">>", "+", "-", "*", "/", "%", "|",
                     "^", "&", ">", "<", ",",
-                ];
-                let sign = known.iter().find(|sign| rest.starts_with(sign.as_bytes()));
+                ]);
+                let sign = KNOWN.first(rest);
                 let Some(sign) = sign else {
                     return false;
                 };
                 // A comma stands between the arguments of a macro.
-                if *sign == "," && depth == 0 {
+                if sign == "," && depth == 0 {
                     return false;
                 }
                 length = sign.len();
