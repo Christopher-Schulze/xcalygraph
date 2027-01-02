@@ -522,11 +522,7 @@ impl Index<'_> {
         if !value.layers.is_empty() {
             return None;
         }
-        let methods: Ids = value
-            .types
-            .iter()
-            .flat_map(|&owner| self.members(owner, name))
-            .collect();
+        let methods = self.members_of(&value.types, name);
         match methods.as_slice() {
             &[method] => Some(method),
             _ => None,

@@ -565,10 +565,7 @@ impl<'a> Index<'a> {
         if !call.receiver.is_empty()
             && let Some(types) = self.handed_value(file, call.scope, call.receiver)
         {
-            return types
-                .iter()
-                .flat_map(|&class| self.members(class, call.name))
-                .collect();
+            return self.members_of(&types, call.name);
         }
         let whole = match call.receiver {
             "" => call.name.to_owned(),

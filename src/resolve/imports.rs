@@ -742,7 +742,7 @@ impl<'a> Index<'a> {
                 None => self.zig_alias(file, NONE, path, 0)?,
             };
             return match target {
-                Target::Module(module) => self.zig_file_type(module),
+                Target::Module(module) => self.zig_file_type(module).cloned(),
                 // A `Config` inside of another type does not hide the one of the file.
                 Target::Symbols(found) => {
                     let local = self
@@ -755,15 +755,15 @@ impl<'a> Index<'a> {
             };
         }
         match self.zig_path(file, scope, path)? {
-            Target::Module(module) => self.zig_file_type(module),
+            Target::Module(module) => self.zig_file_type(module).cloned(),
             Target::Symbols(found) => Some(found),
             Target::External(_) => None,
         }
     }
 
     /// `const Server = @This();` of a file with fields.
-    fn zig_file_type(&self, module: u32) -> Option<Ids> {
-        self.by_module.get(&(module, facts::ZIG_FILE_TYPE)).cloned()
+    fn zig_file_type(&self, module: u32) -> Option<&Ids> {
+        self.by_module.get(&(module, facts::ZIG_FILE_TYPE))
     }
 
     fn zig_module_member(&self, module: u32, name: &str, depth: usize) -> Option<Target> {
@@ -771,12 +771,10 @@ impl<'a> Index<'a> {
         if !found.is_empty() {
             return Some(Target::Symbols(found));
         }
-        let members: Ids = self
+        let members = self
             .zig_file_type(module)
-            .into_iter()
-            .flatten()
-            .flat_map(|class| self.members(class, name))
-            .collect();
+            .map(|types| self.members_of(types, name))
+            .unwrap_or_default();
         if !members.is_empty() {
             return Some(Target::Symbols(members));
         }
@@ -802,10 +800,7 @@ impl<'a> Index<'a> {
                 Target::Symbols(found) => found,
                 _ => return None,
             },
-            Target::Symbols(types) => types
-                .iter()
-                .flat_map(|&class| self.members(class, name))
-                .collect(),
+            Target::Symbols(types) => self.members_of(&types, name),
             Target::External(_) => return None,
         };
         (!found.is_empty()).then_some(found)
@@ -909,13 +904,10 @@ impl<'a> Index<'a> {
             let target = match (&target, import.names.first()) {
                 (Target::Module(module), Some(member)) => {
                     let mut found = self.module_symbol(*module, member, None);
-                    if found.is_empty() {
-                        found = self
-                            .zig_file_type(*module)
-                            .into_iter()
-                            .flatten()
-                            .flat_map(|class| self.members(class, member))
-                            .collect();
+                    if found.is_empty()
+                        && let Some(owners) = self.zig_file_type(*module)
+                    {
+                        found = self.members_of(owners, member);
                     }
                     if found.is_empty() {
                         continue;
@@ -923,10 +915,7 @@ impl<'a> Index<'a> {
                     Target::Symbols(found)
                 }
                 (Target::Symbols(types), Some(member)) => {
-                    let found: Ids = types
-                        .iter()
-                        .flat_map(|&t| self.members(t, member))
-                        .collect();
+                    let found = self.members_of(types, member);
                     if found.is_empty() {
                         continue;
                     }

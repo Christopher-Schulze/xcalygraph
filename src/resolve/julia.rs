@@ -245,7 +245,7 @@ impl<'a> Index<'a> {
                 formal_types.len() == arguments.len()
                     && formal_types.iter().all(|type_symbol| type_symbol.is_some())
             });
-        let targets: Vec<_> = if complete_dispatch {
+        let targets: Targets = if complete_dispatch {
             targets
                 .iter()
                 .enumerate()
@@ -269,7 +269,7 @@ impl<'a> Index<'a> {
         if targets.is_empty() {
             Outcome::External
         } else {
-            Outcome::Targets(smallvec::SmallVec::from_vec(targets), Confidence::Inferred)
+            Outcome::Targets(targets, Confidence::Inferred)
         }
     }
 

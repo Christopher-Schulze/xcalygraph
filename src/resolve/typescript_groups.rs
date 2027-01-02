@@ -554,10 +554,7 @@ impl<'a> Index<'a> {
         }
         types.sort_unstable();
         types.dedup();
-        let mut members: Ids = types
-            .iter()
-            .flat_map(|&part| self.members(part, name))
-            .collect();
+        let mut members = self.members_of(&types, name);
         members.sort_unstable();
         members.dedup();
         if members.len() <= super::MAX_DISPATCH {

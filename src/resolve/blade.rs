@@ -579,12 +579,10 @@ impl<'a> Index<'a> {
         // `[OrderController::class, 'show']`, a class alone is called itself.
         if let Some(class) = form.strip_prefix("action:") {
             let name = if name.is_empty() { "__invoke" } else { name };
-            let types = self.resolve_type(file, None, None, class);
-            let methods: Ids = types
-                .into_iter()
-                .flat_map(|(types, _)| types)
-                .flat_map(|class| self.members(class, name))
-                .collect();
+            let Some((types, _)) = self.resolve_type(file, None, None, class) else {
+                return Outcome::External;
+            };
+            let methods = self.members_of(&types, name);
             return match methods.as_slice() {
                 &[only] => exact(only),
                 _ => Outcome::External,

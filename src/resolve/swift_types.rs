@@ -1080,10 +1080,7 @@ impl Index<'_> {
         }
         let (text, _) = plain_type(&value.text);
         let mut found: Ids = match self.swift_written_types(value) {
-            Some(types) => types
-                .iter()
-                .flat_map(|&class| self.members(class, name))
-                .collect(),
+            Some(types) => self.members_of(&types, name),
             None => {
                 let own = base(text);
                 let protocols = protocols(text);

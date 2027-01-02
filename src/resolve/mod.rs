@@ -164,7 +164,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 362;
+pub const RESOLVE_VERSION: u32 = 363;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -1956,10 +1956,7 @@ impl<'a> Index<'a> {
                 if modules.is_empty() {
                     return Some(Outcome::External);
                 }
-                let mut members: Ids = modules
-                    .iter()
-                    .flat_map(|&m| self.members(m, &reference.name))
-                    .collect();
+                let mut members = self.members_of(&modules, &reference.name);
                 let mut confidence = Confidence::Exact;
                 if members.is_empty()
                     && let &[module] = modules.as_slice()
@@ -2124,6 +2121,18 @@ impl<'a> Index<'a> {
         places.sort_unstable();
         places.dedup();
         places.into_iter().map(|at| globs[at]).collect()
+    }
+
+    /// Keep owner order and duplicates. A single owner already returns the finished list.
+    fn members_of(&self, owners: &[u32], name: &str) -> Ids {
+        let Some((&first, rest)) = owners.split_first() else {
+            return Ids::new();
+        };
+        let mut found = self.members(first, name);
+        for &owner in rest {
+            found.extend_from_slice(&self.members(owner, name));
+        }
+        found
     }
 
     /// Methods and associated items `name` of a type, including those of its supertypes.
@@ -3661,10 +3670,7 @@ impl<'a> Index<'a> {
                 })
             })
         {
-            let found: Ids = types
-                .iter()
-                .flat_map(|&id| self.members(id, name))
-                .collect();
+            let found = self.members_of(&types, name);
             return (!found.is_empty()).then_some(found);
         }
         // Inline modules of this file (`mod convert { pub fn usize() }`, `convert::usize(v)`).
@@ -3801,7 +3807,7 @@ impl<'a> Index<'a> {
             let found = self.js_function_members(*function, name, instance);
             return (!found.is_empty()).then_some(found);
         }
-        let found: Ids = types.iter().flat_map(|&s| self.members(s, name)).collect();
+        let found = self.members_of(&types, name);
         (!found.is_empty()).then_some(found)
     }
 
@@ -6831,10 +6837,7 @@ impl<'a> Index<'a> {
             && let Some((types, confidence)) =
                 self.resolve_type(file, Some(imports), reference.scope, path)
         {
-            let members = types
-                .iter()
-                .flat_map(|&class| self.members(class, &reference.name))
-                .collect();
+            let members = self.members_of(&types, &reference.name);
             return pick_members(self, members, confidence, reference.arity);
         }
         if reference.qualifier.as_deref() == Some(facts::R_DISPATCH) {
@@ -7224,7 +7227,7 @@ impl<'a> Index<'a> {
             Outcome::External => return Outcome::External,
             Outcome::Ambiguous | Outcome::Unresolved => return Outcome::Unresolved,
         };
-        let mut matching: Vec<(u32, Confidence)> = candidates
+        let mut matching: Targets = candidates
             .iter()
             .copied()
             .filter(|(symbol, _)| self.source_identity_matches(*symbol, reference, identity))
@@ -7237,7 +7240,7 @@ impl<'a> Index<'a> {
                 self.symbols[symbol as usize].signature.starts_with(side)
             };
             if matching.iter().any(on_side) {
-                matching.retain(on_side);
+                matching.retain(|candidate| on_side(candidate));
             }
         }
         if matching.is_empty() {
@@ -7260,7 +7263,7 @@ impl<'a> Index<'a> {
             };
             return Outcome::Targets(smallvec::smallvec![(only.0, confidence)], confidence);
         }
-        Outcome::Targets(smallvec::SmallVec::from_vec(matching), confidence)
+        Outcome::Targets(matching, confidence)
     }
 
     /// Whether a TypeScript symbol belongs to an ambient block instead of its file.
@@ -8469,17 +8472,14 @@ impl<'a> Index<'a> {
                     } else {
                         None
                     };
-                    let variants: Vec<(u32, Confidence)> = found
+                    let variants: Targets = found
                         .iter()
                         .filter(|&&(depth, id)| {
                             depth == best_depth && (inner.is_none() || block(id) >= inner)
                         })
                         .map(|&(_, id)| (id, Confidence::Exact))
                         .collect();
-                    return Outcome::Targets(
-                        smallvec::SmallVec::from_vec(variants),
-                        Confidence::Exact,
-                    );
+                    return Outcome::Targets(variants, Confidence::Exact);
                 }
                 // Objective-C: `@interface`, class extensions, categories and `@implementation`
                 // are parts of one class; the first part stands for it.
@@ -8761,10 +8761,7 @@ impl<'a> Index<'a> {
                         let chain: Vec<&str> = qualifier.split('.').collect();
                         match self.receiver_type(file, imports, reference, &chain) {
                             Receiver::Known(types, confidence) => {
-                                let mut found: Ids = types
-                                    .iter()
-                                    .flat_map(|&t| self.members(t, &reference.name))
-                                    .collect();
+                                let mut found = self.members_of(&types, &reference.name);
                                 if found.is_empty() && self.is_ecmascript(file) {
                                     found.extend(
                                         types
@@ -9115,10 +9112,7 @@ impl<'a> Index<'a> {
             return pick_members(self, static_methods, confidence, reference.arity);
         }
         if let Some(user) = self.laravel_user(file, qualifier) {
-            let methods = user
-                .iter()
-                .flat_map(|&class| self.members(class, name))
-                .collect();
+            let methods = self.members_of(&user, name);
             return pick_members(self, methods, Confidence::Inferred, reference.arity);
         }
         // `com.shop.Store.open(1)`: the class by its whole name.
@@ -9140,10 +9134,7 @@ impl<'a> Index<'a> {
                     .map(|(_, classes)| classes)
             }
         {
-            let mut members: Ids = classes
-                .iter()
-                .flat_map(|&class| self.members(class, name))
-                .collect();
+            let mut members = self.members_of(&classes, name);
             if members.is_empty() {
                 // `new com.shop.Store.Row()`
                 let named = self.types_by_name.get(name).into_iter().flatten();
@@ -9284,7 +9275,7 @@ impl<'a> Index<'a> {
         {
             return match self.resolve_type(file, Some(imports), reference.scope, class) {
                 Some((types, _)) => {
-                    let members: Ids = types.iter().flat_map(|&t| self.members(t, name)).collect();
+                    let members = self.members_of(&types, name);
                     if members.is_empty() {
                         Outcome::External
                     } else {
@@ -9335,10 +9326,7 @@ impl<'a> Index<'a> {
                 && let Some((types, confidence)) =
                     self.resolve_type(file, Some(imports), reference.scope, callee)
             {
-                let members: Ids = types
-                    .iter()
-                    .flat_map(|&type_symbol| self.members(type_symbol, name))
-                    .collect();
+                let members = self.members_of(&types, name);
                 if !members.is_empty() {
                     return pick_members(self, members, confidence, reference.arity);
                 }
@@ -9353,35 +9341,24 @@ impl<'a> Index<'a> {
                 declared: false,
             };
             if let Some((types, _)) = self.binding_type(file, imports, reference.scope, &binding) {
+                let mut members = self.members_of(&types, name);
                 if constructed
+                    && !members.is_empty()
                     && types
                         .iter()
                         .all(|&id| self.symbols[id as usize].kind.is_type())
                 {
-                    let members: Ids = types
-                        .iter()
-                        .flat_map(|&type_symbol| self.members(type_symbol, name))
-                        .collect();
-                    if !members.is_empty() {
-                        return pick_members(self, members, Confidence::Exact, reference.arity);
-                    }
+                    return pick_members(self, members, Confidence::Exact, reference.arity);
                 }
-                let mut members: Ids = types
-                    .iter()
-                    .flat_map(|&type_symbol| self.members(type_symbol, name))
-                    .collect();
                 if members.len() > 1 && self.file_type(file) == Some(FileType::Ruby) {
                     self.ruby_own_kind(file, reference, &mut members);
                 }
-                let targets: Vec<(u32, Confidence)> = members
-                    .into_iter()
-                    .map(|member| (member, Confidence::Inferred))
-                    .collect();
-                if !targets.is_empty() {
-                    return Outcome::Targets(
-                        smallvec::SmallVec::from_vec(targets),
-                        Confidence::Inferred,
-                    );
+                if !members.is_empty() {
+                    let targets = members
+                        .into_iter()
+                        .map(|member| (member, Confidence::Inferred))
+                        .collect();
+                    return Outcome::Targets(targets, Confidence::Inferred);
                 }
             }
         }
@@ -9461,16 +9438,16 @@ impl<'a> Index<'a> {
             let receiver = {
                 let arms = match &receiver {
                     Receiver::Composite(branches, confidence) => {
-                        Some((branches.clone(), *confidence))
+                        Some((self.receiving_arms(branches, name), *confidence))
                     }
                     // Code tells the arms of a named union apart before it calls them.
                     Receiver::Known(types, _) => self
                         .alias_arms(types)
-                        .map(|arms| (arms, Confidence::Inferred)),
+                        .map(|arms| (self.receiving_arms(&arms, name), Confidence::Inferred)),
                     _ => None,
                 };
                 match arms {
-                    Some((arms, confidence)) => match self.receiving_arms(&arms, name) {
+                    Some((selected, confidence)) => match selected {
                         Some((types, true)) => Receiver::Known(types, Confidence::Inferred),
                         Some((types, false)) => Receiver::Known(types, confidence),
                         None => return Outcome::Unresolved,
@@ -9501,9 +9478,15 @@ impl<'a> Index<'a> {
                 let types = self.ruby_nearest(&types, name).unwrap_or(types);
                 let confidence =
                     self.php_confidence(file, imports, reference, &chain, &types, confidence);
-                let mut targets = Vec::new();
+                let mut targets = Targets::new();
                 for &type_symbol in &types {
                     let mut members = self.members(type_symbol, name);
+                    // Virtual dispatch depends on the full set before overload filtering.
+                    let virtual_member = self.file_type(self.symbols[type_symbol as usize].file)
+                        == Some(FileType::Cpp)
+                        && members.iter().any(|&member| {
+                            self.symbols[member as usize].signature.contains("virtual")
+                        });
                     if members.len() > 1 && self.file_type(file) == Some(FileType::Ruby) {
                         self.ruby_own_kind(file, reference, &mut members);
                     }
@@ -9548,20 +9531,15 @@ impl<'a> Index<'a> {
                             continue;
                         }
                     }
-                    let members = if matches!(
+                    if matches!(
                         self.file_type(file),
                         Some(FileType::JavaScript | FileType::TypeScript)
                     ) {
                         // `this` of a static method is the class.
                         let class = matches!(qualifier, "this" | "super")
                             && self.is_static_place(file, reference.scope);
-                        members
-                            .into_iter()
-                            .filter(|&member| is_static_method(member) == class)
-                            .collect()
-                    } else {
-                        members
-                    };
+                        members.retain(|&mut member| is_static_method(member) == class);
+                    }
                     let arity = if self.file_type(file) == Some(FileType::Cpp)
                         && name == "operator="
                         && matches!(
@@ -9599,29 +9577,20 @@ impl<'a> Index<'a> {
                         );
                     }
                     // 6. Abstract receiver or C++ virtual member: every implementation, inferred.
-                    let virtual_member = self.file_type(self.symbols[type_symbol as usize].file)
-                        == Some(FileType::Cpp)
-                        && self.members(type_symbol, name).iter().any(|&member| {
-                            self.symbols[member as usize].signature.contains("virtual")
-                        });
                     // A Ruby object with a module mixed in is none of the other classes with it.
                     let mixed = self.file_type(self.symbols[type_symbol as usize].file)
                         == Some(FileType::Ruby);
                     if self.symbols[type_symbol as usize].kind.is_abstract() && !mixed
                         || virtual_member
                     {
-                        let implementations = self
-                            .implementations
-                            .get(&type_symbol)
-                            .cloned()
-                            .unwrap_or_default();
-                        let mut fan_out = Vec::new();
+                        let implementations = self.implementations.get(&type_symbol);
+                        let mut fan_out = Ids::new();
                         let mut dispatched = 0usize;
                         let caller_is_test = self.input.files[file as usize].role == Role::Test
                             || reference.scope.is_some_and(|scope| {
                                 self.is_test(self.base[file as usize] + scope)
                             });
-                        for implementation in implementations {
+                        for &implementation in implementations.into_iter().flatten() {
                             // Test fakes are implementations only for test callers.
                             if self.is_test(implementation) && !caller_is_test {
                                 continue;
@@ -9646,7 +9615,7 @@ impl<'a> Index<'a> {
                             if !members.is_empty() {
                                 dispatched += 1;
                             }
-                            fan_out.extend(members);
+                            fan_out.extend_from_slice(&members);
                         }
                         // `impl Shape for u8`: no class of the project stands for that one.
                         if self.file_type(file) == Some(FileType::Rust) {
@@ -9695,7 +9664,7 @@ impl<'a> Index<'a> {
                 targets.sort_unstable();
                 targets.dedup_by_key(|(member, _)| *member);
                 if !targets.is_empty() {
-                    return Outcome::Targets(smallvec::SmallVec::from_vec(targets), confidence);
+                    return Outcome::Targets(targets, confidence);
                 }
                 if self.file_type(file) == Some(FileType::Swift)
                     && name == "init"

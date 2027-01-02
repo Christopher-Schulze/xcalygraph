@@ -288,10 +288,7 @@ impl Index<'_> {
                 _ => smallvec::smallvec![class],
             })
             .collect();
-        let mut found: Ids = types
-            .iter()
-            .flat_map(|&class| self.members(class, name))
-            .collect();
+        let mut found = self.members_of(&types, name);
         found.extend(
             self.by_name
                 .get(name)

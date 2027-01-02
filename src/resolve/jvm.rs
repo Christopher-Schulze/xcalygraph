@@ -103,21 +103,13 @@ impl Index<'_> {
                     {
                         imports.modules.push(self.module_of(file));
                         if name == "*" {
-                            for target in targets.into_vec() {
+                            for target in targets {
                                 self.import_members(file, target, imports);
                             }
                         } else {
-                            let members: Ids = targets
-                                .iter()
-                                .flat_map(|&target| self.members(target, name))
-                                .collect();
+                            let members = self.members_of(&targets, name);
                             if !members.is_empty() {
-                                self.push_symbols(
-                                    file,
-                                    members.into_vec(),
-                                    local.to_string(),
-                                    imports,
-                                );
+                                self.push_symbols(file, members, local.to_string(), imports);
                             }
                         }
                         continue;
@@ -137,12 +129,7 @@ impl Index<'_> {
                                 })
                                 .collect();
                             if !types.is_empty() {
-                                self.push_symbols(
-                                    file,
-                                    types.into_vec(),
-                                    local.to_string(),
-                                    imports,
-                                );
+                                self.push_symbols(file, types, local.to_string(), imports);
                             } else {
                                 // Scala `import a.b.Util.{f, g}`: members of the object.
                                 let members: Ids = outers
@@ -150,12 +137,7 @@ impl Index<'_> {
                                     .flat_map(|&outer| self.members_direct(outer, name))
                                     .collect();
                                 if !members.is_empty() {
-                                    self.push_symbols(
-                                        file,
-                                        members.into_vec(),
-                                        local.to_string(),
-                                        imports,
-                                    );
+                                    self.push_symbols(file, members, local.to_string(), imports);
                                 }
                             }
                         }
@@ -192,7 +174,7 @@ impl Index<'_> {
                     }
                     continue;
                 }
-                self.push_symbols(file, found.into_vec(), local.to_string(), imports);
+                self.push_symbols(file, found, local.to_string(), imports);
             }
         }
     }
@@ -342,12 +324,9 @@ impl Index<'_> {
         if name == "*" {
             return;
         }
-        let members: Ids = classes
-            .into_iter()
-            .flat_map(|class| self.members(class, name))
-            .collect();
+        let members = self.members_of(&classes, name);
         if !members.is_empty() {
-            self.push_symbols(file, members.into_vec(), local, imports);
+            self.push_symbols(file, members, local, imports);
         }
     }
 
@@ -386,14 +365,14 @@ impl Index<'_> {
         }
     }
 
-    fn push_symbols(&self, file: u32, symbols: Vec<u32>, local: String, imports: &mut Imports) {
+    fn push_symbols(&self, file: u32, symbols: Ids, local: String, imports: &mut Imports) {
         for &symbol in &symbols {
             let target_file = self.symbols[symbol as usize].file;
             if target_file != file {
                 imports.file(target_file);
             }
         }
-        imports.names.insert(local, Target::Symbols(symbols.into()));
+        imports.names.insert(local, Target::Symbols(symbols));
     }
 
     /// An import outside the root: platform packages are dropped, others are external
@@ -565,10 +544,7 @@ impl Index<'_> {
     pub(super) fn enclosing_members(&self, file: u32, scope: Option<u32>, name: &str) -> Ids {
         // The receiver of an extension function hides the class around it.
         if let Some(types) = self.extended_type(file, scope) {
-            let own: Ids = types
-                .iter()
-                .flat_map(|&owner| self.members(owner, name))
-                .collect();
+            let own = self.members_of(&types, name);
             if !own.is_empty() {
                 return own;
             }

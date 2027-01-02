@@ -583,12 +583,7 @@ impl<'a> Index<'a> {
         if confidence == Confidence::Exact || self.file_type(file) != Some(FileType::Php) {
             return confidence;
         }
-        let members = |types: &Ids| -> Ids {
-            types
-                .iter()
-                .flat_map(|&class| self.members(class, &reference.name))
-                .collect()
-        };
+        let members = |types: &Ids| self.members_of(types, &reference.name);
         let proven = self
             .binding(file, reference.scope, head, reference.line, reference.byte)
             .filter(|stated| !stated.declared && is_check(stated))

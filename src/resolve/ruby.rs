@@ -667,10 +667,7 @@ impl<'a> Index<'a> {
             return None;
         }
         let around = self.owner_type(file, reference.scope)?;
-        let mut found: Ids = around
-            .iter()
-            .flat_map(|&class| self.members(class, &reference.name))
-            .collect();
+        let mut found = self.members_of(&around, &reference.name);
         found.retain(|&mut method| is_class_method(&self.symbols[method as usize].signature));
         (!found.is_empty()).then(|| self.ruby_own(file, found, reference.arity))
     }
@@ -1245,10 +1242,7 @@ impl<'a> Index<'a> {
             return Some(stated);
         }
         if made == 0 {
-            let mut found: Ids = around
-                .iter()
-                .flat_map(|&class| self.members(class, name))
-                .collect();
+            let mut found = self.members_of(&around, name);
             if found.len() > SEVERAL {
                 return Some(Outcome::Ambiguous);
             }

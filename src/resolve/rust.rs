@@ -837,10 +837,7 @@ impl<'a> Index<'a> {
         name: &str,
         test: bool,
     ) -> Option<Outcome> {
-        let mut found: Ids = traits
-            .iter()
-            .flat_map(|&bound| self.members(bound, name))
-            .collect();
+        let mut found = self.members_of(traits, name);
         if found.is_empty() {
             return None;
         }
@@ -1676,10 +1673,7 @@ impl<'a> Index<'a> {
                 Some(Target::Symbols(found))
             }
             Target::Symbols(symbols) => {
-                let found: Ids = symbols
-                    .iter()
-                    .flat_map(|&symbol| self.members(symbol, name))
-                    .collect();
+                let found = self.members_of(symbols, name);
                 if let (true, &[module]) = (found.is_empty(), symbols.as_slice()) {
                     return self.rust_inline_reexport(module, name);
                 }

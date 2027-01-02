@@ -1309,10 +1309,7 @@ impl Index<'_> {
         self.by_name.get(name)?.iter().find(valued)?;
         let found = if qualifier == "Self" {
             let owners = self.owner_type(file, scope)?;
-            owners
-                .iter()
-                .flat_map(|&owner| self.members(owner, name))
-                .collect()
+            self.members_of(&owners, name)
         } else {
             self.qualified_symbols(file, Some(imports), scope, qualifier, name)?
         };
