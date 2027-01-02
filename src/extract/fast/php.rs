@@ -5,14 +5,11 @@
 
 use std::ops::Range;
 
+use super::assembly::{Assembly, RawBinding, RawDef, RawField, RawRef};
 use super::php_tokens::{self, Kind, Token, Word};
-use crate::domain::facts::{
-    self, Binding, Coverage, EnvAccess, EnvRead, Facts, FieldName, Fields, Import, NO_ARITY,
-    NO_BYTE, Ref, RefKind, SymKind, Symbol,
-};
-use crate::domain::hash::FastSet as HashSet;
-use crate::domain::name::Name;
-use crate::extract::engine::{self, Definition, FileContext, Hooks, ImportExpansion, Parsed};
+use crate::domain::facts::{self, Import, NO_ARITY, RefKind, SymKind};
+use crate::domain::filetype::FileType;
+use crate::extract::engine::{self, Hooks, ImportExpansion, Parsed};
 
 /// More facts than any source file of the size limit holds.
 const MAX_MATCHES: usize = 4_000_000;
@@ -95,45 +92,27 @@ pub fn extract(
     if total > MAX_MATCHES {
         return None;
     }
-    let mut parsed = skim.assemble();
+    let mut parsed = Assembly {
+        language: FileType::Php,
+        text,
+        path,
+        hooks: skim.hooks,
+        line_starts: &skim.line_starts,
+        doc: String::new(),
+        package: skim.package,
+        defs: skim.defs,
+        emitted: skim.emitted,
+        bindings: skim.bindings,
+        returns: skim.returns,
+        fields: skim.fields,
+        envs: skim.envs,
+        imports: skim.imports,
+    }
+    .assemble();
     if capture_sql {
         crate::extract::sql::embedded_outside(text, read.comments, &mut parsed.facts);
     }
     Some(parsed)
-}
-
-struct RawDef {
-    start: usize,
-    end: usize,
-    name: usize,
-    kind: SymKind,
-    body: Option<usize>,
-    doc: String,
-}
-
-struct RawRef<'a> {
-    byte: usize,
-    kind: RefKind,
-    name: &'a str,
-    qualifier: Option<String>,
-    arity: u8,
-}
-
-struct RawBinding<'a> {
-    position: usize,
-    name: &'a str,
-    type_name: String,
-}
-
-struct RawField<'a> {
-    position: usize,
-    name: &'a str,
-    type_name: String,
-}
-
-struct RawEnv<'a> {
-    position: usize,
-    name: &'a str,
 }
 
 struct Skim<'a> {
@@ -152,7 +131,7 @@ struct Skim<'a> {
     /// Where a method starts and the type of its result.
     returns: Vec<(usize, String)>,
     fields: Vec<RawField<'a>>,
-    envs: Vec<RawEnv<'a>>,
+    envs: Vec<(usize, &'a str)>,
     imports: Vec<Import>,
     package: Option<String>,
     /// Classes without a name around the current place. No symbol owns their fields.
@@ -393,7 +372,10 @@ impl<'a> Skim<'a> {
         self.defs.push(RawDef {
             start: span.start,
             end: span.end,
-            name,
+            name: self
+                .toks
+                .get(name)
+                .map_or(0..0, |token| token.start..token.end),
             kind,
             body: body.map(|body| self.byte_of(body)),
             doc: self.doc_for(start),
@@ -717,6 +699,7 @@ impl<'a> Skim<'a> {
                 let type_name = engine::declared_type(self.path, self.source(typed))
                     .unwrap_or_else(|| facts::PATTERN_BINDING.to_owned());
                 self.bindings.push(RawBinding {
+                    declared: true,
                     position: self.byte_of(start),
                     name: self.text_of(name),
                     type_name,
@@ -937,6 +920,7 @@ impl<'a> Skim<'a> {
             && plain
         {
             self.bindings.push(RawBinding {
+                declared: true,
                 position: self.byte_of(start),
                 name: self.text_of(start),
                 type_name: engine::type_name(self.source(class)),
@@ -1097,10 +1081,7 @@ impl<'a> Skim<'a> {
         if matches!(self.text_of(start), "$_ENV" | "$_SERVER")
             && let Some(name) = self.environment_name(index)
         {
-            self.envs.push(RawEnv {
-                position: self.byte_of(start),
-                name: engine::unquote(name),
-            });
+            self.envs.push((self.byte_of(start), engine::unquote(name)));
         }
     }
 
@@ -1275,10 +1256,7 @@ impl<'a> Skim<'a> {
                 .and_then(|first| self.environment_name(first))
             && (function == "getenv" || is_environment_name(name))
         {
-            self.envs.push(RawEnv {
-                position: self.byte_of(start),
-                name: engine::unquote(name),
-            });
+            self.envs.push((self.byte_of(start), engine::unquote(name)));
         }
         Ok(Shape::Variable)
     }
@@ -2435,246 +2413,6 @@ impl<'a> Skim<'a> {
             return Ok(());
         }
         self.body(Word::Enddeclare)
-    }
-}
-
-// ---- facts of the file ----
-
-impl<'a> Skim<'a> {
-    /// Stronger references win at the same place.
-    fn priority(kind: RefKind) -> u8 {
-        match kind {
-            RefKind::Inherit | RefKind::Implement => 3,
-            RefKind::Call => 2,
-            RefKind::Value => 0,
-            _ => 1,
-        }
-    }
-
-    /// One line up to the body, as the engine cuts it.
-    fn signature(&self, def: &RawDef, kind: SymKind) -> String {
-        let whole = self.text.get(def.start..def.end).unwrap_or_default();
-        let raw = match def.body {
-            Some(body) => self.text.get(def.start..body).unwrap_or_default(),
-            None => engine::first_header(whole),
-        };
-        let header = engine::tidy_brackets(&facts::normalize_space(raw));
-        let header = header
-            .trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())
-            .trim_end_matches(" =");
-        let prefix = (self.hooks.signature_prefix)(kind, whole);
-        let written = format!("{prefix}{header}");
-        let compact = engine::compact_parameters(&written, self.text_of(def.name), 160);
-        facts::clip(&compact, 160)
-    }
-
-    fn assemble(mut self) -> Parsed {
-        let mut defs = std::mem::take(&mut self.defs);
-        defs.sort_by_key(|def| (def.start, std::cmp::Reverse(def.end)));
-        let ranges: Vec<(usize, usize)> = defs.iter().map(|def| (def.start, def.end)).collect();
-        let mut parents: Vec<Option<usize>> = Vec::with_capacity(defs.len());
-        let mut stack: Vec<usize> = Vec::new();
-        for (index, def) in defs.iter().enumerate() {
-            while stack.last().is_some_and(|&top| ranges[top].1 <= def.start) {
-                stack.pop();
-            }
-            parents.push(stack.last().copied());
-            stack.push(index);
-        }
-        let scope_of = |position: usize| -> Option<u32> {
-            let after = ranges.partition_point(|&(start, _)| start <= position);
-            let mut candidate = after.checked_sub(1)?;
-            loop {
-                if position < ranges[candidate].1 {
-                    return u32::try_from(candidate).ok();
-                }
-                candidate = parents[candidate]?;
-            }
-        };
-        let context = FileContext {
-            path: self.path,
-            package: None,
-        };
-        let mut symbols: Vec<Symbol> = Vec::with_capacity(defs.len());
-        for (index, def) in defs.iter().enumerate() {
-            let parent = parents[index];
-            let in_type = parent.is_some_and(|parent| symbols[parent].kind().is_type());
-            // A function that a method of the class declares has the method around it.
-            let kind = if def.kind == SymKind::Fn && in_type {
-                SymKind::Method
-            } else {
-                def.kind
-            };
-            let owner = match parent {
-                Some(parent) if kind == SymKind::Method && in_type => symbols[parent].name,
-                _ => Name::default(),
-            };
-            let name = self.text_of(def.name);
-            let inherited = parent.map_or(0, |parent| symbols[parent].flags & facts::FLAG_TEST);
-            let definition = Definition {
-                node_kind: "",
-                kind,
-                name,
-                text: self.text.get(def.start..def.end).unwrap_or_default(),
-                decorations: "",
-                test_declaration: false,
-                inherited,
-                parent: parent.map(|parent| (symbols[parent].kind(), symbols[parent].exported)),
-                in_trait_impl: false,
-                export_wrapper: false,
-            };
-            let exported = (self.hooks.exported)(&definition);
-            let flags = (self.hooks.flags)(&definition, &context) | inherited;
-            symbols.push(Symbol {
-                kind: Some(kind),
-                name: name.into(),
-                parent: parent.and_then(|parent| u32::try_from(parent).ok()),
-                owner,
-                line: self.line_at(def.start),
-                end_line: self.line_at(def.end.saturating_sub(1).max(def.start)),
-                signature: self.signature(def, kind).into(),
-                doc: def.doc.as_str().into(),
-                terms: String::new().into(),
-                exported,
-                flags,
-            });
-        }
-        let functions: HashSet<&str> = defs
-            .iter()
-            .zip(&symbols)
-            .filter(|(_, symbol)| symbol.kind == Some(SymKind::Fn))
-            .map(|(def, _)| self.text_of(def.name))
-            .collect();
-        let mut emitted = std::mem::take(&mut self.emitted);
-        emitted.sort_by_key(|raw| raw.byte);
-        let mut best: Vec<RawRef<'a>> = Vec::with_capacity(emitted.len());
-        for raw in emitted {
-            match best.last_mut() {
-                Some(known) if known.byte == raw.byte => {
-                    if Self::priority(raw.kind) >= Self::priority(known.kind) {
-                        *known = raw;
-                    }
-                }
-                _ => best.push(raw),
-            }
-        }
-        let mut refs: Vec<Ref> = best
-            .into_iter()
-            .filter(|raw| {
-                raw.qualifier.is_some()
-                    || !(self.hooks.builtin)(raw.name)
-                    || functions.contains(raw.name)
-            })
-            .map(|raw| Ref {
-                kind: raw.kind,
-                name: raw.name.into(),
-                qualifier: raw.qualifier.map(Name::from),
-                scope: scope_of(raw.byte),
-                line: self.line_at(raw.byte),
-                byte: u32::try_from(raw.byte).unwrap_or(NO_BYTE),
-                arity: raw.arity,
-            })
-            .collect();
-        refs.sort_by(crate::extract::order::reference);
-        let mut bindings: Vec<Binding> =
-            Vec::with_capacity(self.bindings.len() + self.returns.len());
-        for raw in std::mem::take(&mut self.bindings) {
-            if raw.type_name.is_empty() {
-                continue;
-            }
-            bindings.push(Binding {
-                scope: scope_of(raw.position),
-                name: raw.name.into(),
-                type_name: raw.type_name.into(),
-                line: self.line_at(raw.position),
-                visibility: None,
-                value_byte: u32::try_from(raw.position).unwrap_or(NO_BYTE),
-                declared: true,
-            });
-        }
-        for (position, type_name) in std::mem::take(&mut self.returns) {
-            // A result without a type name stays, unlike a variable without one.
-            let Some(scope) = scope_of(position) else {
-                continue;
-            };
-            bindings.push(Binding {
-                scope: Some(scope),
-                name: Name::default(),
-                type_name: type_name.into(),
-                line: symbols[scope as usize].line,
-                visibility: None,
-                value_byte: NO_BYTE,
-                declared: true,
-            });
-        }
-        bindings.sort_by(crate::extract::order::binding_by_value);
-        bindings.dedup();
-        let fields = self.owned_fields(&symbols, scope_of);
-        let mut envs: Vec<EnvRead> = std::mem::take(&mut self.envs)
-            .into_iter()
-            .map(|raw| EnvRead {
-                name: raw.name.to_owned(),
-                scope: scope_of(raw.position),
-                line: self.line_at(raw.position),
-                access: EnvAccess::Read,
-            })
-            .collect();
-        envs.sort_by(|a, b| (a.line, &a.name, a.scope).cmp(&(b.line, &b.name, b.scope)));
-        let mut imports = std::mem::take(&mut self.imports);
-        engine::sort_imports(&mut imports);
-        Parsed {
-            facts: Facts {
-                package: self.package.take(),
-                symbols,
-                imports,
-                refs,
-                bindings,
-                envs,
-                fields,
-                coverage: Coverage::Complete,
-                ..Facts::default()
-            },
-            spans: ranges,
-            identities: Vec::new(),
-            incomplete: false,
-        }
-    }
-
-    /// The fields of each class in the order of the source.
-    fn owned_fields(
-        &mut self,
-        symbols: &[Symbol],
-        scope_of: impl Fn(usize) -> Option<u32>,
-    ) -> Vec<Fields> {
-        let mut raw_fields = std::mem::take(&mut self.fields);
-        raw_fields.sort_by_key(|field| field.position);
-        let mut fields: Vec<Fields> = Vec::new();
-        for field in raw_fields {
-            // A promoted parameter stands in the constructor, whose class has the field.
-            let mut owner = scope_of(field.position);
-            while let Some(symbol) = owner.and_then(|owner| symbols.get(owner as usize)) {
-                if symbol.kind().is_type() {
-                    break;
-                }
-                owner = symbol.parent;
-            }
-            let Some(owner) = owner else {
-                continue;
-            };
-            let name = FieldName::Text(field.name.to_owned());
-            match fields.iter_mut().rfind(|known| known.owner == owner) {
-                Some(known) => {
-                    known.names.push(name);
-                    known.types.push(field.type_name);
-                }
-                None => fields.push(Fields {
-                    owner,
-                    names: vec![name],
-                    types: vec![field.type_name],
-                }),
-            }
-        }
-        fields
     }
 }
 

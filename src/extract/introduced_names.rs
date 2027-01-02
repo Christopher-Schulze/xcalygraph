@@ -152,7 +152,9 @@ pub(super) fn add(language: FileType, text: &str, spans: &Spans, facts: &mut Fac
         };
         facts.bindings.retain(kept);
         facts.bindings.extend(found);
-        facts.bindings.sort_by_key(|binding| binding.line);
+        facts
+            .bindings
+            .sort_by_key(crate::extract::order::binding_line);
     }
 }
 
@@ -246,7 +248,9 @@ pub(super) fn end_with_body(text: &str, spans: &Spans, facts: &mut Facts) {
     if !found.is_empty() {
         facts.fields.retain(|group| !group.names.is_empty());
         facts.bindings.extend(found);
-        facts.bindings.sort_by_key(|binding| binding.line);
+        facts
+            .bindings
+            .sort_by_key(crate::extract::order::binding_line);
     }
 }
 

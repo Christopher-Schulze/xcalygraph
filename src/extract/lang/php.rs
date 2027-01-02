@@ -32,14 +32,14 @@ pub static PACK: Pack = Pack {
 };
 
 fn exported(definition: &Definition) -> bool {
-    let head = super::java::header(definition);
+    let head = super::header(definition);
     !head
         .split_whitespace()
         .any(|word| matches!(word, "private" | "protected"))
 }
 
 fn flags(definition: &Definition, context: &FileContext) -> u8 {
-    let head = super::java::header(definition);
+    let head = super::header(definition);
     let method = definition.kind == SymKind::Method;
     let test_file = crate::domain::role::is_test_path(FileType::Php, context.path);
     if method && ((definition.name.starts_with("test") && test_file) || head.contains("#[Test]")) {

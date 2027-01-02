@@ -558,14 +558,18 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
         }
     }
     // The resolver finds what a constant binds by its line.
-    facts.bindings.sort_by_key(|binding| binding.line);
+    facts
+        .bindings
+        .sort_by_key(crate::extract::order::binding_line);
     let known: FastSet<u32> = facts.refs.iter().map(|reference| reference.byte).collect();
     members.retain(|member| !known.contains(&member.byte));
     facts.refs.extend(members);
     words.arguments(facts);
     words.follow(&scopes, facts, &mut lines);
     facts.bindings.append(&mut lines.bindings);
-    facts.bindings.sort_by_key(|binding| binding.line);
+    facts
+        .bindings
+        .sort_by_key(crate::extract::order::binding_line);
     lines.store(facts);
 }
 

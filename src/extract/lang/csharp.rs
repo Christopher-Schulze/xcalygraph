@@ -3,7 +3,7 @@
 //! `using` and attribute helpers serve VB.NET too.
 
 use super::Pack;
-use super::java::header;
+use super::header;
 use crate::domain::facts::{FLAG_ENTRY, FLAG_TEST, Import, SymKind};
 use crate::domain::filetype::FileType;
 use crate::domain::name::Name;

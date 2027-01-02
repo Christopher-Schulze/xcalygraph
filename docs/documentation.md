@@ -326,6 +326,8 @@ TypeScript interface cards include direct identifier-named properties, with vali
 
 ### Reading without the grammar
 
+The Dart, Groovy, PHP and Scala readers pass source ranges to one fact assembler. It assigns enclosing scopes and keeps the strongest reference at each byte. Each reader still recognizes its own syntax.
+
 A hand-written token reader (`src/extract/fast/`) reads a file first. It gives the facts of the tree-sitter engine or gives the whole file up, and the engine reads that file instead. A differential test compares both on fixtures, on mutated fixtures and on public corpora; `probe_js_bails_applications` groups what the TypeScript reader gives up by its cause, and `probe_projects` prints for the projects under `READER_PROBE_ROOT` the bytes read, every difference and the place where a file was given up.
 
 JSX is part of the TypeScript and JavaScript lexer (`Lexer::new_ts`), so every token-based reader (types of locals, routes, guards, JSON fields, commands) sees elements as elements. An apostrophe, a backtick or `//` in the text of an element is text. The `<` in front of an operand opens an element in these cases:

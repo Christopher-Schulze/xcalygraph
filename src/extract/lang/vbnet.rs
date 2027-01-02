@@ -2,7 +2,7 @@
 //! attributes, `Sub Main` entry. The files are read by `crate::extract::fast::vbnet`.
 
 use super::csharp::{attributes, dotnet_flags};
-use super::java::header;
+use super::header;
 use crate::domain::facts::SymKind;
 use crate::extract::engine::{Definition, FileContext, Hooks, ImportExpansion};
 

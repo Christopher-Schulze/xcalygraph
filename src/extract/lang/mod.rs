@@ -26,11 +26,7 @@ pub mod groovy;
     feature = "lang-java",
     feature = "lang-kotlin",
     feature = "lang-scala",
-    feature = "lang-groovy",
-    feature = "lang-csharp",
-    feature = "lang-vbnet",
-    feature = "lang-swift",
-    feature = "lang-php"
+    feature = "lang-groovy"
 ))]
 pub mod java;
 #[cfg(feature = "lang-julia")]
@@ -74,6 +70,29 @@ use tree_sitter::{Language, Query};
 
 use super::engine::Hooks;
 use crate::domain::filetype::FileType;
+
+/// Text of a definition before its name as a whole word: modifiers, annotations, return type.
+#[cfg(any(
+    feature = "lang-java",
+    feature = "lang-kotlin",
+    feature = "lang-scala",
+    feature = "lang-groovy",
+    feature = "lang-csharp",
+    feature = "lang-vbnet",
+    feature = "lang-swift",
+    feature = "lang-php"
+))]
+fn header<'a>(definition: &super::engine::Definition<'a>) -> &'a str {
+    let text = definition.text;
+    let word =
+        |ch: Option<char>| ch.is_some_and(|ch| ch.is_alphanumeric() || ch == '_' || ch == '@');
+    crate::domain::places::places(text, definition.name)
+        .find(|(start, name)| {
+            !word(text[..*start].chars().next_back())
+                && !word(text[start + name.len()..].chars().next())
+        })
+        .map_or(text, |(start, _)| &text[..start])
+}
 
 pub struct Pack {
     pub file_type: FileType,

@@ -3,6 +3,7 @@
 
 #[cfg(feature = "lang-java")]
 use super::Pack;
+use super::header;
 use crate::domain::facts::{FLAG_ENTRY, FLAG_TEST, Import, SymKind};
 use crate::domain::filetype::FileType;
 use crate::domain::name::Name;
@@ -34,19 +35,6 @@ pub static PACK: Pack = Pack {
         builtin,
     },
 };
-
-/// Text of a definition before its name as a whole word: modifiers, annotations, return type.
-pub(super) fn header<'a>(definition: &Definition<'a>) -> &'a str {
-    let text = definition.text;
-    let word =
-        |ch: Option<char>| ch.is_some_and(|ch| ch.is_alphanumeric() || ch == '_' || ch == '@');
-    crate::domain::places::places(text, definition.name)
-        .find(|(start, name)| {
-            !word(text[..*start].chars().next_back())
-                && !word(text[start + name.len()..].chars().next())
-        })
-        .map_or(text, |(start, _)| &text[..start])
-}
 
 #[cfg(feature = "lang-java")]
 fn exported(definition: &Definition) -> bool {

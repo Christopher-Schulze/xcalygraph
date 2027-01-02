@@ -83,6 +83,7 @@ impl<'t> TokenText<'t> {
     }
 
     /// Index behind the type arguments that start at `open`; nothing for a comparison.
+    #[cfg(any(feature = "lang-csharp", feature = "lang-dart", feature = "lang-swift"))]
     pub(super) fn behind_types(&self, open: usize) -> Option<usize> {
         let (mut depth, mut inside) = (0_usize, 0_usize);
         for index in open..self.tokens.len().min(open + 64) {
@@ -109,6 +110,7 @@ impl<'t> TokenText<'t> {
     }
 
     /// The only type argument of the group `open..end`.
+    #[cfg(any(feature = "lang-csharp", feature = "lang-dart", feature = "lang-swift"))]
     pub(super) fn single(&self, open: usize, end: usize) -> Option<&'t str> {
         let mut depth = 0_i32;
         for index in open + 1..end - 1 {
@@ -124,6 +126,7 @@ impl<'t> TokenText<'t> {
     }
 
     /// Index of the bracket that `close` closes.
+    #[cfg(any(feature = "lang-csharp", feature = "lang-dart"))]
     pub(super) fn before(&self, close: usize) -> Option<usize> {
         let mut depth = 0_usize;
         for index in (0..=close).rev() {

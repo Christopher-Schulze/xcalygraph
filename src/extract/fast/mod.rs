@@ -9,6 +9,13 @@
 use crate::domain::filetype::FileType;
 use crate::extract::engine::{Hooks, Parsed};
 
+#[cfg(any(
+    feature = "lang-dart",
+    feature = "lang-groovy",
+    feature = "lang-php",
+    feature = "lang-scala"
+))]
+mod assembly;
 #[cfg(feature = "lang-bash")]
 pub mod bash;
 #[cfg(feature = "lang-bash")]

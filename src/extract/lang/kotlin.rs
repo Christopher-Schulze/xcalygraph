@@ -2,7 +2,8 @@
 //! annotations as entrypoints; imports and annotations as in Java.
 
 use super::Pack;
-use super::java::{header, jvm_flags, jvm_import};
+use super::header;
+use super::java::{jvm_flags, jvm_import};
 use crate::domain::facts::{self, Binding, Facts, KOTLIN_RECEIVER_PREFIX};
 use crate::domain::filetype::FileType;
 use crate::domain::name::Name;

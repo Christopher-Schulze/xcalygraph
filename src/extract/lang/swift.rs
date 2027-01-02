@@ -71,13 +71,13 @@ pub(in crate::extract) fn receiver(text: &str) -> &str {
 }
 
 fn exported(definition: &Definition) -> bool {
-    let head = super::java::header(definition);
+    let head = super::header(definition);
     head.split_whitespace()
         .any(|word| matches!(word, "public" | "open"))
 }
 
 fn flags(definition: &Definition, context: &FileContext) -> u8 {
-    let head = super::java::header(definition);
+    let head = super::header(definition);
     let first_line = definition.text.split('{').next().unwrap_or_default();
     let mut flags = 0;
     if definition.kind == SymKind::Class && first_line.contains("XCTestCase") {

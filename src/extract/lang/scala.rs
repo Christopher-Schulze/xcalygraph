@@ -2,7 +2,8 @@
 //! `@main` entrypoints; imports and annotations as in Java.
 
 use super::Pack;
-use super::java::{header, jvm_flags, jvm_import};
+use super::header;
+use super::java::{jvm_flags, jvm_import};
 use crate::domain::filetype::FileType;
 use crate::extract::engine::{Definition, FileContext, Hooks, ImportExpansion};
 

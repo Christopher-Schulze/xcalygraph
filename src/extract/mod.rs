@@ -303,7 +303,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 423;
+const EXTRACTION_VERSION: u32 = 424;
 
 /// Keeps the whole parameter lists of functions whose signature is cut. A build with none of the
 /// languages that read arguments leaves them out.
@@ -345,7 +345,19 @@ pub fn extract(record: &FileRecord, content: &[u8]) -> Facts {
 /// The passes over the words of a file add their bindings behind the others; the resolver looks a
 /// line up in halves. An identity that names a binding by its place moves with it.
 fn sort_bindings(facts: &mut Facts) {
-    if facts.bindings.is_sorted_by_key(|binding| binding.line) {
+    if facts.bindings.is_sorted_by_key(order::binding_line) {
+        return;
+    }
+    let Some(identities) = &mut facts.source_identities else {
+        facts.bindings.sort_by_key(order::binding_line);
+        return;
+    };
+    if !identities
+        .iter()
+        .any(|identity| identity.kind == SourceIdentityKind::PythonContextBindingCall)
+    {
+        facts.bindings.sort_by_key(order::binding_line);
+        identities.sort_by_key(order::identity_key);
         return;
     }
     let mut order: Vec<u32> = (0..facts.bindings.len() as u32).collect();
@@ -354,17 +366,22 @@ fn sort_bindings(facts: &mut Facts) {
     for (place, &at) in (0..).zip(&order) {
         places[at as usize] = place;
     }
-    for identity in facts.source_identities.iter_mut().flatten() {
+    for identity in identities.iter_mut() {
         if identity.kind == SourceIdentityKind::PythonContextBindingCall
             && let Some(&place) = places.get(identity.index as usize)
         {
             identity.index = place;
         }
     }
-    if let Some(identities) = &mut facts.source_identities {
-        identities.sort_by_key(crate::extract::order::identity_key);
+    identities.sort_by_key(order::identity_key);
+    // Each swap puts one binding at its final index. Carry its destination with it.
+    for from in 0..places.len() {
+        while places[from] as usize != from {
+            let to = places[from] as usize;
+            facts.bindings.swap(from, to);
+            places.swap(from, to);
+        }
     }
-    facts.bindings.sort_by_key(|binding| binding.line);
 }
 
 /// Every pass over the graph walks from a symbol to the outermost one around it. A reader that

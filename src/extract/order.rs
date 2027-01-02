@@ -8,6 +8,10 @@ pub(super) fn identity_key(item: &SourceIdentity) -> (SourceIdentityKind, u32) {
     (item.kind, item.index)
 }
 
+pub(super) fn binding_line(binding: &Binding) -> u32 {
+    binding.line
+}
+
 pub(super) fn environment(a: &EnvRead, b: &EnvRead) -> Ordering {
     (a.line, &a.name, a.scope, a.access).cmp(&(b.line, &b.name, b.scope, b.access))
 }
@@ -60,6 +64,7 @@ pub(super) fn binding(a: &Binding, b: &Binding) -> Ordering {
     feature = "lang-csharp",
     feature = "lang-dart",
     feature = "lang-groovy",
+    feature = "lang-php",
     feature = "lang-scala",
     feature = "lang-zig"
 ))]
@@ -86,7 +91,6 @@ pub(super) fn binding_without_visibility(a: &Binding, b: &Binding) -> Ordering {
     feature = "lang-fortran",
     feature = "lang-julia",
     feature = "lang-pascal",
-    feature = "lang-php",
     feature = "lang-r",
     feature = "lang-solidity",
     feature = "lang-vbnet"

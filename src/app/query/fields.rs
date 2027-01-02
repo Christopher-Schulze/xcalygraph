@@ -661,12 +661,14 @@ pub fn render(
     related.extend(views_below(index, field.owner));
     typedefs(index, field.owner, &mut related);
     let sources = sources(index, filter, root, &field.name, language, |_| true);
-    let context = Context::new(index, root, field, related.clone());
-    let mut found: Vec<(u32, u32, FieldUse, Match)> = sources
+    let context = Context::new(index, root, field, related);
+    let found: Vec<(u32, u32, FieldUse, Match)> = sources
         .par_iter()
         .flat_map_iter(|source| context.matches(source))
         .collect();
     let declaration = context.declaration(&sources);
+    #[cfg(feature = "lang-csharp")]
+    let mut found = found;
     // The code reads the property that is generated from the field.
     #[cfg(feature = "lang-csharp")]
     if let Some(property) = generated_property(&sources, declaration, &field.name) {
@@ -675,7 +677,7 @@ pub fn render(
             name: property,
         };
         let sources = self::sources(index, filter, root, &property.name, language, |_| true);
-        let context = Context::new(index, root, &property, related);
+        let context = Context::new(index, root, &property, context.related);
         found.par_extend(
             sources
                 .par_iter()
