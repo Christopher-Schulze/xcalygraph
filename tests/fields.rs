@@ -668,6 +668,7 @@ fn an_untyped_field_is_found_where_its_type_stands() -> TestResult {
     assert!(tape.starts_with("tape.py:3 field Tape.volume"), "{tape}");
     assert_eq!(answer(&root, &["show", "plain.py::volume"])?, "");
     assert_eq!(answer(&root, &["show", "Disc.volume"])?, "");
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 

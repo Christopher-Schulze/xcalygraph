@@ -124,5 +124,6 @@ fn a_comment_behind_code_does_not_document_the_next_declaration() -> TestResult 
         let three = card(format!("{file}::three"))?;
         assert!(three.contains("NEW"), "{file}: {three}");
     }
+    fs::remove_dir_all(root)?;
     Ok(())
 }

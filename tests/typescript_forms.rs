@@ -42,6 +42,7 @@ fn a_checked_operand_is_the_receiver_alone() -> TestResult {
             !other.contains("both") && !other.contains("not "),
             "{other}"
         );
+        fs::remove_dir_all(root)?;
     }
     Ok(())
 }
@@ -67,6 +68,7 @@ fn a_module_named_in_a_type_is_a_dependency() -> TestResult {
     for file in ["a.ts", "b.ts", "c.ts"] {
         assert!(impact.contains(file), "{file}: {impact}");
     }
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -86,6 +88,7 @@ fn the_text_of_an_element_hides_nothing() -> TestResult {
     assert!(view.contains("view.tsx:11"), "{view}");
     let props = answer(&root, &["show", "BarProps", "--all"])?;
     assert!(props.contains("view.tsx:9"), "{props}");
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -105,6 +108,7 @@ fn kotlin_generic_calls_and_statements_are_found() -> TestResult {
     );
     let table = answer(&root, &["show", "rows", "--all"])?;
     assert!(table.contains("Store.kt:"), "{table}");
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -138,6 +142,7 @@ fn swift_properties_and_cases_are_found() -> TestResult {
         green.contains("case green") && green.contains("Plain ones."),
         "{green}"
     );
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -161,6 +166,7 @@ fn ruby_comments_texts_and_names_are_read() -> TestResult {
         let card = answer(&root, &["show", name])?;
         assert!(!card.contains("< "), "{card}");
     }
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -177,6 +183,7 @@ fn erlang_modules_and_comments_are_read() -> TestResult {
     assert!(card.contains("< g "), "{card}");
     assert!(!card.contains("< f "), "{card}");
     assert!(card.contains("Loads one row."), "{card}");
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -194,6 +201,7 @@ fn csharp_type_tests_and_receivers_are_read() -> TestResult {
     assert!(card.contains("< Shop.Name "), "{card}");
     let other = answer(&root, &["show", "Other.Load"])?;
     assert!(!other.contains("< Shop.Name "), "{other}");
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -208,6 +216,7 @@ fn dart_deferred_imports_reach_their_library() -> TestResult {
     )?;
     let card = answer(&root, &["show", "load"])?;
     assert!(card.contains("< open "), "{card}");
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -222,6 +231,7 @@ fn zig_declarations_keep_their_name() -> TestResult {
     let card = answer(&root, &["show", "total"])?;
     assert!(card.contains("main.zig:3"), "{card}");
     assert!(card.contains("< sum "), "{card}");
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -237,6 +247,7 @@ fn luau_exports_are_symbols() -> TestResult {
     assert!(card.contains("rows.luau:2"), "{card}");
     let card = answer(&root, &["show", "LIMIT"])?;
     assert!(card.contains("rows.luau:1"), "{card}");
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -257,6 +268,7 @@ fn php_group_imports_reach_their_function() -> TestResult {
         card.contains("< App.run ") || card.contains("< run "),
         "{card}"
     );
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -271,6 +283,7 @@ fn zsh_functions_are_found() -> TestResult {
     let card = answer(&root, &["show", "load"])?;
     assert!(card.contains("rows.zsh:1"), "{card}");
     assert!(card.contains("< open "), "{card}");
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -284,6 +297,7 @@ fn groovy_commands_and_closures_are_calls() -> TestResult {
     )?;
     let card = answer(&root, &["show", "Rows.load"])?;
     assert!(card.contains("< Rows.open "), "{card}");
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -297,6 +311,7 @@ fn scala_values_have_their_written_type() -> TestResult {
     )?;
     let card = answer(&root, &["show", "Store.load"])?;
     assert!(card.contains("< Main.run "), "{card}");
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -312,6 +327,7 @@ fn c_variables_in_branches_are_symbols() -> TestResult {
     assert!(card.contains("limits.c:2"), "{card}");
     let card = answer(&root, &["show", "narrow"])?;
     assert!(card.contains("limits.c:4"), "{card}");
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -326,6 +342,7 @@ fn c_macros_go_on_behind_their_comments() -> TestResult {
     let card = answer(&root, &["show", "keep"])?;
     assert!(card.contains("store.c:7"), "{card}");
     assert!(!card.contains("parse errors"), "{card}");
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -355,6 +372,7 @@ fn deeply_nested_files_do_not_end_the_run() -> TestResult {
     }
     let card = answer(&root, &["show", "kept"])?;
     assert!(card.contains("whole.py:1"), "{card}");
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -369,6 +387,7 @@ fn pascal_conditions_leave_a_file_whole() -> TestResult {
     let card = answer(&root, &["show", "Store"])?;
     assert!(card.contains("shop.pas:13-26"), "{card}");
     assert!(!card.contains("parse errors"), "{card}");
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -383,6 +402,7 @@ fn ocaml_pairs_behind_and_are_definitions() -> TestResult {
     let card = answer(&root, &["show", "second"])?;
     assert!(card.contains("rows.ml:2"), "{card}");
     assert!(card.contains("total rows.ml:4"), "{card}");
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -396,6 +416,7 @@ fn lisp_definitions_may_name_their_package() -> TestResult {
     )?;
     let card = answer(&root, &["show", "define-bits"])?;
     assert!(card.contains("bits.lisp:1-2 macro define-bits"), "{card}");
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -411,6 +432,7 @@ fn python_main_guards_are_entrypoints() -> TestResult {
     let entries = entries.split("\nhubs\n").next().unwrap_or_default();
     assert!(entries.contains("tool.py"), "{map}");
     assert!(!entries.contains("part.py"), "{map}");
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -424,6 +446,7 @@ fn cpp_calls_behind_several_scopes_reach_their_function() -> TestResult {
     )?;
     let card = answer(&root, &["show", "load"])?;
     assert!(card.contains("< run rows.cpp:7"), "{card}");
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -453,6 +476,7 @@ fn c_declarators_name_everything() -> TestResult {
     // A read means the definition, not the line with `extern`.
     let card = answer(&root, &["show", "use"])?;
     assert!(card.contains("> shared :6 uses"), "{card}");
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -482,6 +506,7 @@ fn cpp_receivers_have_their_declared_type() -> TestResult {
     )?;
     let card = answer(&root, &["show", "std"])?;
     assert!(!card.contains("pick.cpp"), "{card}");
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -509,6 +534,7 @@ fn c_branches_and_own_classes_are_told_apart() -> TestResult {
     let card = answer(&root, &["show", "posix"])?;
     assert!(card.contains("> Limiter::Max posix.cc:2\n"), "{card}");
     assert!(!card.contains("windows.cc"), "{card}");
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -540,6 +566,7 @@ fn objective_c_members_and_messages_are_whole() -> TestResult {
     }
     let card = answer(&root, &["show", "to"])?;
     assert!(!card.contains("< Row.run"), "{card}");
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -579,6 +606,7 @@ fn cpp_macros_around_declarations_leave_a_file_whole() -> TestResult {
         assert!(card.contains(name), "{card}");
         assert!(!card.contains("parse errors"), "{card}");
     }
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -596,5 +624,6 @@ fn typescript_import_equals_and_ambient_modules_are_read() -> TestResult {
     let card = answer(&root, &["show", "load"])?;
     assert!(card.contains("run.ts:4"), "{card}");
     assert!(!card.contains("parse errors"), "{card}");
+    fs::remove_dir_all(root)?;
     Ok(())
 }
