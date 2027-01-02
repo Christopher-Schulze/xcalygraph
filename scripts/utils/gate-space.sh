@@ -10,8 +10,8 @@ gate_has_space() {
 
 reserve_gate_space() {
   local extra_kib="$1"
-  # On macOS each link leaves another set of unpacked debug objects.
-  if [[ "${2-}" != finished || "${OSTYPE}" != darwin* ]]; then
+  # Retire superseded generations at completion even if space is ample.
+  if [[ "${2-}" != finished ]]; then
     gate_has_space "${extra_kib}" && return 0
   fi
   [[ ! -L "${CARGO_TARGET_DIR}" && -f "${CARGO_TARGET_DIR}/.silphscope-verification-owner" ]] || exit 1
@@ -82,7 +82,8 @@ for profile in ("debug", "tuning", "x86_64-unknown-linux-gnu/debug"):
         continue
     if profile == "debug" and sys.platform == "darwin":
         prune_debug_objects(cache.parent)
-    if shutil.disk_usage(target).free >= needed or not cache.is_dir():
+    pressure = shutil.disk_usage(target).free < needed
+    if not cache.is_dir() or not (pressure or finished):
         continue
     for unit in cache.iterdir():
         if unit.is_symlink() or not unit.is_dir():
@@ -94,10 +95,11 @@ for profile in ("debug", "tuning", "x86_64-unknown-linux-gnu/debug"):
             graph = session / "dep-graph.bin"
             if not graph.is_symlink() and graph.is_file():
                 sessions.append((graph.stat().st_mtime_ns, session))
-        for index, (stamp, session) in enumerate(sorted(sessions, reverse=True)):
-            if index:
+        newest = max((stamp for stamp, _ in sessions), default=None)
+        for stamp, session in sessions:
+            if stamp != newest:
                 rank = 0
-            elif profile == "tuning" and not finished:
+            elif not pressure or (profile == "tuning" and not finished):
                 continue
             else:
                 compiled = any(item.suffix in (".o", ".obj") for item in session.iterdir())
@@ -106,7 +108,7 @@ for profile in ("debug", "tuning", "x86_64-unknown-linux-gnu/debug"):
 
 for rank, _, session in sorted(candidates):
     # Object files can be hard-linked. Only actual free space counts.
-    if shutil.disk_usage(target).free >= needed:
+    if (rank != 0 or not finished) and shutil.disk_usage(target).free >= needed:
         break
     unit = session.parent
     lock = unit / (session.name.rsplit("-", 1)[0] + ".lock")

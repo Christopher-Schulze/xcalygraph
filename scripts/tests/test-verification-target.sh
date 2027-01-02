@@ -177,6 +177,24 @@ with tempfile.TemporaryDirectory(prefix="verification-target.", dir=repo / ".cac
         assert result.stdout.strip() == "rebuilt"
     assert (first_target / ".silphscope-verification-owner").is_file()
 
+    # Completion retires the previous generation with no pressure. Cargo must reuse the current build.
+    if shutil.disk_usage(second_target).free >= 11 * 1024**3:
+        (second / "src/main.rs").write_text('fn main() { println!("latest"); }\n')
+        second_env = dict(environment, CARGO_TARGET_DIR=str(second_target), CARGO_BUILD_BUILD_DIR=str(second_target))
+        build = ["cargo", "build", "--locked", "--jobs", "1"]
+        subprocess.run(["df", "-h", "/"], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(build, cwd=second, env=second_env, capture_output=True, check=True)
+        current, = set(other.glob("*/*/dep-graph.bin")) - {other_graph}
+        assert other_graph.is_file()
+        subprocess.run([*reserve, "0", "finished"], env=second_env, check=True)
+        assert not other_graph.parent.exists() and current.is_file()
+        subprocess.run(["df", "-h", "/"], check=True, stdout=subprocess.DEVNULL)
+        fresh = subprocess.run(build, cwd=second, env=second_env, capture_output=True, text=True, check=True)
+        assert "Compiling checkout-fixture" not in fresh.stderr, fresh.stderr
+        result = subprocess.run([second_target / "debug/checkout-fixture"], env=second_env,
+                                capture_output=True, text=True, check=True)
+        assert result.stdout.strip() == "latest"
+
     # Without another target the checkout's own one serves, also when an ordinary build made it.
     own_environment = {key: value for key, value in environment.items()
                        if key not in ("CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR")}
