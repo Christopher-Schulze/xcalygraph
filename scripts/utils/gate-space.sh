@@ -64,9 +64,10 @@ needed = int(sys.argv[2]) * 1024
 finished = sys.argv[3] == "finished"
 candidates = []
 profile_locks = []
-for profile in ("debug", "tuning"):
+for profile in ("debug", "tuning", "x86_64-unknown-linux-gnu/debug"):
     cache = target / profile / "incremental"
-    if cache.parent.is_symlink() or cache.is_symlink():
+    # check-linux.sh adds a target triple above the profile directory.
+    if cache.parent.parent.is_symlink() or cache.parent.is_symlink() or cache.is_symlink():
         continue
     # Retain the Cargo profile lock until the last removal. A standalone
     # build can run outside the verification lock.

@@ -98,12 +98,17 @@ with tempfile.TemporaryDirectory(prefix="verification-target.", dir=repo / ".cac
     reserve = ["bash", "-euo", "pipefail", "-c", 'source "$1"; reserve_gate_space "$2" "${3-}"',
                "gate", repo / "scripts/utils/gate-space.sh"]
     impossible = str(shutil.disk_usage(first_target).total // 1024)
+    linux = first_target / "x86_64-unknown-linux-gnu"
+    other_graph, = other.glob("*/*/dep-graph.bin")
+    linux.symlink_to(second_target, target_is_directory=True)
     lock, = incremental.glob("*/*.lock")
     with lock.open("r+b") as handle:
         fcntl.lockf(handle, fcntl.LOCK_SH)
         busy = subprocess.run([*reserve, impossible], env=derived_environment, capture_output=True, text=True)
         assert busy.returncode != 0 and "insufficient space" in busy.stderr, busy.stderr
         assert previous.is_file() and lock.is_file()
+        assert other_graph.is_file()
+    linux.unlink()
     (first / "src/main.rs").write_text('fn main() { println!("rebuilt"); }\n')
     checked_environment = dict(derived_environment, CARGO_BUILD_BUILD_DIR=str(first_target))
     subprocess.run(["df", "-h", "/"], check=True, stdout=subprocess.DEVNULL)
@@ -125,12 +130,25 @@ with tempfile.TemporaryDirectory(prefix="verification-target.", dir=repo / ".cac
                    capture_output=True, text=True, check=True)
     checked_units = set(incremental.iterdir()) - built_units
     assert built_units and checked_units
+    # Reuse the real Cargo generations in the Linux lint layout without another compiler run.
+    lint = linux / "debug/incremental"
+    shutil.copytree(incremental, lint)
+    lint_lock = lint.parent / ".cargo-lock"
+    shutil.copyfile(first_target / "debug/.cargo-lock", lint_lock)
+    lint_previous = lint / previous.relative_to(incremental)
+    with (first_target / "debug/.cargo-lock").open("r+b") as native, lint_lock.open("r+b") as cross:
+        for handle in (native, cross):
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        busy = subprocess.run([*reserve, impossible], env=derived_environment, capture_output=True, text=True)
+        assert busy.returncode != 0 and "insufficient space" in busy.stderr, busy.stderr
+        assert lint_previous.is_file() and previous.is_file()
     (first_target / "tuning").symlink_to(second_target / "debug", target_is_directory=True)
     reclaimed = None
     if shutil.disk_usage(first_target).free >= 11 * 1024**3:
         subprocess.run([*reserve, "0"], env=derived_environment, check=True)
         assert incremental.is_dir()
         assert set(incremental.iterdir()) == checked_units | built_units
+        assert lint_previous.is_file()
         # Fit the running phase above the stop threshold, but force debug reclamation.
         growth = str(shutil.disk_usage(first_target).free // 1024 - 7 * 1024**2)
         reclaimed = subprocess.run([*reserve, growth], env=derived_environment, check=True,
@@ -140,9 +158,13 @@ with tempfile.TemporaryDirectory(prefix="verification-target.", dir=repo / ".cac
     assert refused.returncode != 0 and "insufficient space" in refused.stderr, refused.stderr
     log = (reclaimed or refused).stderr
     # Checkout names can contain newlines. Match each complete path.
+    assert not lint.exists() and not lint_previous.exists(), log
+    checked_units |= {lint / unit.name for unit in checked_units}
+    built_units |= {lint / unit.name for unit in built_units}
     positions = {unit: log.find(f"gate: reclaiming {unit}\n") for unit in checked_units | built_units}
     assert min(positions.values()) >= 0 and log.count("gate: reclaiming ") == len(positions), log
     assert 0 <= log.find(f"gate: removed previous session {previous.parent}\n") < min(positions.values()), log
+    assert 0 <= log.find(f"gate: removed previous session {lint_previous.parent}\n") < min(positions.values()), log
     assert max(map(positions.get, checked_units)) < min(map(positions.get, built_units)), log
     assert not incremental.exists() and other.is_dir()
     finished = subprocess.run([*reserve, impossible, "finished"], env=derived_environment)
