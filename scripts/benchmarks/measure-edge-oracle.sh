@@ -177,24 +177,36 @@ for corpus in "$@"; do
   fi
   git --no-optional-locks -C "${source_root}" --work-tree="${copy}" diff --exit-code "${revision}" -- . \
     > "${WORK}/${corpus}.source.diff" || { echo "measure-edge-oracle.sh: ${corpus}: indexer changed pinned source" >&2; exit 1; }
-  scip print --json "${WORK}/${corpus}.scip" > "${WORK}/${corpus}.scip.json"
-  python3 -I - "${corpus}" "${language}" "${WORK}/${corpus}.scip.json" "${WORK}/${corpus}.edges.tsv" \
+  python3 -I - "${corpus}" "${language}" "${WORK}/${corpus}.scip" "${WORK}/${corpus}.edges.tsv" \
     "${WORK}/${corpus}.verdicts.tsv" "${site_binary}" "${REPO_ROOT}" >> "${WORK}/summary.tsv" <<'PYTHON'
 import ast
 import collections
 import functools
+import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 
 corpus, language, scip_path, edges_path, verdicts_path = sys.argv[1:6]
 site_binary, repo_root = sys.argv[6:] or ("", "")
-index = json.load(open(scip_path))
+# Keep the raw index as evidence. Read its rendering once, or the recorded JSON of a fixture.
+if scip_path.endswith(".scip"):
+    rendered = subprocess.check_output(["scip", "print", "--json", scip_path])
+else:
+    with open(scip_path, "rb") as stream:
+        rendered = stream.read()
+if site_binary:
+    scip_sha256 = hashlib.sha256(rendered).hexdigest()
+text = rendered.decode("utf-8")
+del rendered
+index = json.loads(text)
+del text
 # Several compiler projects may share a package name, so one symbol string would name a definition
 # per app. A symbol belongs to the project of its document: no reference crosses projects unnoticed.
-projects_path = scip_path.replace(".scip.json", ".projects")
-if projects_path != scip_path and os.path.exists(projects_path):
+projects_path = scip_path.removesuffix(".json").removesuffix(".scip") + ".projects"
+if scip_path.endswith((".scip", ".scip.json")) and os.path.exists(projects_path):
     projects = open(projects_path, encoding="utf-8").read().split()
     for document in index["documents"]:
         project = next((p for p in projects if document["relative_path"].startswith(p + "/")), "")
@@ -794,9 +806,7 @@ if os.path.exists(resolved_path):
 def python_sites(binary, repo):
     import ast
     import csv
-    import hashlib
     from pathlib import Path
-    import subprocess
     import tempfile
 
     def file_sha256(path):
@@ -1049,7 +1059,7 @@ def python_sites(binary, repo):
             summary[kind, outcome] += 1
     provenance = {"revision": revision, "source_sha256": digest, "corpus": corpus,
                   "compiler": index["metadata"]["tool_info"], "python": sys.version.split()[0],
-                  "scip_sha256": file_sha256(scip_path),
+                  "scip_sha256": scip_sha256,
                   "scorer_sha256": hashlib.sha256((repo / "scripts/benchmarks/measure-edge-oracle.sh").read_bytes()).hexdigest(),
                   "binary_sha256": file_sha256(binary),
                   "documents": len(indexed), "queries": len(grouped), "budget": 600}
