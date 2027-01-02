@@ -114,7 +114,7 @@ elif (( tuning_gib == 0 )); then
   echo "check-instructions.sh: no retired-instruction count; instructions unchecked" >&2
 else
   if [[ -z "${CI-}" ]]; then
-    reserve_gate_space "$((tuning_gib * 1024 * 1024))"
+    reserve_gate_space "$((tuning_gib * 1024 * 1024))" tuning
   fi
   bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile tuning
   tuning_build() {

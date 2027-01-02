@@ -9,7 +9,13 @@ gate_has_space() {
 }
 
 reserve_gate_space() {
-  local extra_kib="$1"
+  local growth_kib="$1" extra_kib="$1" stop_gib=5
+  if [[ "${2-}" == tuning ]]; then
+    # Last build: recover to the larger of the cleanup floor and the stop
+    # reserve plus growth. Check its actual footprint again at completion.
+    local margin_kib=$(((GATE_RESERVE_GIB - stop_gib) * 1024 * 1024))
+    extra_kib=$((growth_kib > margin_kib ? growth_kib - margin_kib : 0))
+  fi
   # Retire superseded generations at completion even if space is ample.
   if [[ "${2-}" != finished ]]; then
     gate_has_space "${extra_kib}" && return 0
@@ -142,7 +148,7 @@ PYTHON
   # Never discard the tuning inputs used by the estimate. The live gate can
   # spend the cleanup margin, but never the 5 GiB stop reserve.
   if [[ "${2-}" == finished ]]; then return 1; fi
-  gate_has_space "${extra_kib}" 5 && return 0
-  echo "gate: insufficient space for 5 GiB reserve plus ${extra_kib} KiB" >&2
+  gate_has_space "${growth_kib}" "${stop_gib}" && return 0
+  echo "gate: insufficient space for ${stop_gib} GiB reserve plus ${growth_kib} KiB" >&2
   return 1
 }

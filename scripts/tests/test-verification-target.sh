@@ -151,6 +151,11 @@ with tempfile.TemporaryDirectory(prefix="verification-target.", dir=repo / ".cac
         assert lint_previous.is_file()
         # Fit the running phase above the stop threshold, but force debug reclamation.
         growth = str(shutil.disk_usage(first_target).free // 1024 - 7 * 1024**2)
+        # Tuning is last. Preserve the reusable units when both current space and the
+        # growth-adjusted stop reserve fit, then prove a genuinely impossible forecast fails.
+        subprocess.run([*reserve, growth, "tuning"], env=derived_environment, check=True)
+        assert set(incremental.iterdir()) == checked_units | built_units
+        assert previous.is_file() and lint_previous.is_file()
         reclaimed = subprocess.run([*reserve, growth], env=derived_environment, check=True,
                                    capture_output=True, text=True)
         assert not incremental.exists() and other.is_dir()
@@ -167,6 +172,9 @@ with tempfile.TemporaryDirectory(prefix="verification-target.", dir=repo / ".cac
     assert 0 <= log.find(f"gate: removed previous session {lint_previous.parent}\n") < min(positions.values()), log
     assert max(map(positions.get, checked_units)) < min(map(positions.get, built_units)), log
     assert not incremental.exists() and other.is_dir()
+    unsafe = subprocess.run([*reserve, impossible, "tuning"], env=derived_environment,
+                            capture_output=True, text=True)
+    assert unsafe.returncode != 0 and "insufficient space" in unsafe.stderr, unsafe.stderr
     finished = subprocess.run([*reserve, impossible, "finished"], env=derived_environment)
     assert finished.returncode != 0 and other.is_dir()
     assert (first_target / "debug/checkout-fixture").is_file()
