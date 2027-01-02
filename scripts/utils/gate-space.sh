@@ -10,24 +10,78 @@ gate_has_space() {
 
 reserve_gate_space() {
   local extra_kib="$1"
-  gate_has_space "${extra_kib}" && return 0
+  # On macOS each link leaves another set of unpacked debug objects.
+  if [[ "${2-}" != finished || "${OSTYPE}" != darwin* ]]; then
+    gate_has_space "${extra_kib}" && return 0
+  fi
   [[ ! -L "${CARGO_TARGET_DIR}" && -f "${CARGO_TARGET_DIR}/.silphscope-verification-owner" ]] || exit 1
   # rustc keeps the previous session alongside the current one. Reclaim it
   # before losing any current cache, including a cheap metadata-only check.
   python3 -I - "${CARGO_TARGET_DIR}" "$((GATE_RESERVE_GIB * 1024 * 1024 + extra_kib))" "${2-}" <<'PYTHON' || exit 1
 import fcntl
+import mmap
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
+
+def prune_debug_objects(debug):
+    deps = debug / "deps"
+    if deps.is_symlink() or not deps.is_dir():
+        return
+    # One random suffix per link. Keep the entire set even if the linker
+    # omitted some compilation units from its debug map.
+    groups = {}
+    for path in deps.glob("*.rcgu.o"):
+        match = re.fullmatch(r"([\w-]+-[0-9a-f]{16})\.[a-z0-9]+\.([a-z0-9]{7})\.rcgu\.o", path.name)
+        if match and not path.is_symlink() and path.is_file():
+            groups.setdefault(match[1], {}).setdefault(match[2], []).append(path)
+    for stem, generations in groups.items():
+        if len(generations) < 2:
+            continue
+        # Cargo can leave the top-level executable and deps copy out of sync.
+        name = stem.rsplit("-", 1)[0]
+        programs = [deps / stem] + [path for path in debug.iterdir() if path.name.replace("-", "_") == name]
+        keep = set()
+        for program in programs:
+            if program.is_symlink() or not program.is_file() or not program.stat().st_size:
+                break
+            with program.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                suffixes = {data[m.start() - 7:m.start()] for m in re.finditer(rb"\.rcgu\.o", data)}
+            live = {key for key in generations if key.encode() in suffixes}
+            if not live and program == programs[0]:
+                break
+            keep.update(live)
+        else:
+            for key in generations.keys() - keep:
+                for path in generations[key]:
+                    path.unlink()
+                print(f"gate: removed {len(generations[key])} obsolete debug objects for {stem}", file=sys.stderr)
 
 target = Path(sys.argv[1])
 needed = int(sys.argv[2]) * 1024
 finished = sys.argv[3] == "finished"
 candidates = []
+profile_locks = []
 for profile in ("debug", "tuning"):
     cache = target / profile / "incremental"
-    if cache.parent.is_symlink() or cache.is_symlink() or not cache.is_dir():
+    if cache.parent.is_symlink() or cache.is_symlink():
+        continue
+    # Retain the Cargo profile lock until the last removal. A standalone
+    # build can run outside the verification lock.
+    lock = cache.parent / ".cargo-lock"
+    if lock.is_symlink() or not lock.is_file():
+        continue
+    try:
+        descriptor = os.open(lock, os.O_RDWR | os.O_NOFOLLOW)
+        profile_locks.append(descriptor)
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, PermissionError, FileNotFoundError):
+        continue
+    if profile == "debug" and sys.platform == "darwin":
+        prune_debug_objects(cache.parent)
+    if shutil.disk_usage(target).free >= needed or not cache.is_dir():
         continue
     for unit in cache.iterdir():
         if unit.is_symlink() or not unit.is_dir():
@@ -78,6 +132,8 @@ for rank, _, session in sorted(candidates):
             unit.rmdir()
             if not any(unit.parent.iterdir()):
                 unit.parent.rmdir()
+for descriptor in profile_locks:
+    os.close(descriptor)
 PYTHON
   gate_has_space "${extra_kib}" && return 0
   # Never discard the tuning inputs used by the estimate. The live gate can

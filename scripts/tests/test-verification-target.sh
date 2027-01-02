@@ -92,6 +92,8 @@ with tempfile.TemporaryDirectory(prefix="verification-target.", dir=repo / ".cac
     other = second_target / "debug/incremental"
     assert incremental.is_dir() and other.is_dir()
     built_units = set(incremental.iterdir())
+    deps = first_target / "debug/deps"
+    first_objects = set(deps.glob("*.rcgu.o"))
     previous, = incremental.glob("*/*/dep-graph.bin")
     reserve = ["bash", "-euo", "pipefail", "-c", 'source "$1"; reserve_gate_space "$2" "${3-}"',
                "gate", repo / "scripts/utils/gate-space.sh"]
@@ -109,6 +111,14 @@ with tempfile.TemporaryDirectory(prefix="verification-target.", dir=repo / ".cac
     subprocess.run(["cargo", "build", "--locked", "--jobs", "1"], cwd=first, env=checked_environment,
                    capture_output=True, text=True, check=True)
     assert previous.is_file() and len(list(incremental.glob("*/*/dep-graph.bin"))) == 2
+    rebuilt_objects = set(deps.glob("*.rcgu.o")) - first_objects
+    if sys.platform == "darwin":
+        assert first_objects and rebuilt_objects
+        with (first_target / "debug/.cargo-lock").open("r+b") as cargo_lock:
+            fcntl.flock(cargo_lock, fcntl.LOCK_EX)
+            busy = subprocess.run([*reserve, impossible], env=derived_environment, capture_output=True, text=True)
+            assert busy.returncode != 0 and "insufficient space" in busy.stderr, busy.stderr
+            assert previous.is_file() and set(deps.glob("*.rcgu.o")) == first_objects | rebuilt_objects
     subprocess.run(["df", "-h", "/"], check=True, stdout=subprocess.DEVNULL)
     assert shutil.disk_usage(first_target).free > 2 * 1024**3 + 128 * 1024**2
     subprocess.run(["cargo", "check", "--locked", "--jobs", "1"], cwd=first, env=checked_environment,
@@ -138,6 +148,11 @@ with tempfile.TemporaryDirectory(prefix="verification-target.", dir=repo / ".cac
     finished = subprocess.run([*reserve, impossible, "finished"], env=derived_environment)
     assert finished.returncode != 0 and other.is_dir()
     assert (first_target / "debug/checkout-fixture").is_file()
+    if sys.platform == "darwin":
+        assert set(deps.glob("*.rcgu.o")) == rebuilt_objects
+        result = subprocess.run([first_target / "debug/checkout-fixture"], env=checked_environment,
+                                capture_output=True, text=True, check=True)
+        assert result.stdout.strip() == "rebuilt"
     assert (first_target / ".silphscope-verification-owner").is_file()
 
     # Without another target the checkout's own one serves, also when an ordinary build made it.
