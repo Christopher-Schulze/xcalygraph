@@ -33,10 +33,15 @@ with tempfile.TemporaryDirectory(prefix="depth-comparison.", dir=repo / ".cache"
     shutil.copyfile(repo / "rust-toolchain.toml", root / "rust-toolchain.toml")
     (root / "research/corpora/fixture/main.py").write_text(
         "def answer():\n    return calculate()\n\ndef calculate():\n    return 42\n")
-    source = root / "src/lib.rs"
-    source.write_text('''use std::path::PathBuf;
+    source = root / "src/main.rs"
+    source.write_text('''#[cfg(test)]
+use std::path::PathBuf;
 
 const BUILD_MARKER: &str = "BEFORE";
+
+fn main() {
+    println!("{BUILD_MARKER}");
+}
 
 #[test]
 #[ignore = "isolated depth provenance fixture"]
@@ -58,12 +63,20 @@ fn dump_edges() -> Result<(), std::io::Error> {
 }
 ''')
     (root / "src/guard-input.txt").write_text("before\n")
+    (root / "tests").mkdir()
+    (root / "tests/launch.rs").write_text('''#[test]
+fn launch() -> std::io::Result<()> {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_silphscope")).output()?;
+    assert!(output.status.success() && !output.stdout.is_empty());
+    Ok(())
+}
+''')
 
     runner_source = (repo / "scripts/benchmarks/compare-depth.sh").read_text()
     (root / "scripts/benchmarks/compare-depth.sh").write_text(runner_source)
     for name in ("output-writer.sh",):
         shutil.copyfile(repo / "scripts/benchmarks" / name, root / "scripts/benchmarks" / name)
-    for name in ("check-build-space.sh", "prepare-corpus.sh", "guard-benchmark.sh",
+    for name in ("build-edge-dumper.sh", "cargo-artifact.sh", "check-build-space.sh", "prepare-corpus.sh", "guard-benchmark.sh",
                  "verification-lock.sh", "verification-source.sh", "verification-target.sh"):
         shutil.copyfile(repo / "scripts/utils" / name, root / "scripts/utils" / name)
 
@@ -99,6 +112,8 @@ fn dump_edges() -> Result<(), std::io::Error> {
 
     first_run = run_depth()
     assert (first_run / "edges.marker").read_text() == "BEFORE"
+    assert not (root / "target/debug/silphscope").exists(), "depth built the standalone binary"
+    assert not list((root / "target/debug/deps").glob("launch-*")), "depth built integration tests"
 
     before = source.stat()
     changed = source.read_text().replace('BUILD_MARKER: &str = "BEFORE"',

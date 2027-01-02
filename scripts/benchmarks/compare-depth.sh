@@ -11,7 +11,7 @@
 #   Edges are matched by source file, source line (+-1) and target file;
 #   imports by the file pair; a C-family header and its implementation count as one target; an
 #   edge of the same family from the same source file to a target of the same name also counts.
-# Requires: graphify, python3, Cargo; the guarded release test build is made here.
+# Requires: graphify, python3, Cargo. Only the guarded debug test harness is needed.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && printf '%s.' "$PWD")"
@@ -44,7 +44,7 @@ if ! bash "${REPO_ROOT}/scripts/utils/verification-lock.sh"; then
   exec bash "${REPO_ROOT}/scripts/utils/guard-benchmark.sh" \
     bash "${REPO_ROOT}/scripts/benchmarks/compare-depth.sh" "$@"
 fi
-bash "${REPO_ROOT}/scripts/utils/check-build-space.sh"
+bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile debug
 mkdir -p "${WORK_BASE}"
 WORK="$(mktemp -d "${WORK_BASE}/run.XXXXXXXX")"
 readonly WORK
@@ -55,13 +55,9 @@ mkdir -p "${BENCHMARK_HOME}"
 copy="$(env HOME="${BENCHMARK_HOME}" bash "${REPO_ROOT}/scripts/utils/prepare-corpus.sh" "${source_dir}" "${REPO_ROOT}/.cache/corpus-snapshots" --graphify)"
 
 ours="${WORK}/edges.tsv"
-(
-  cd "${REPO_ROOT}"
-  bash "${REPO_ROOT}/scripts/utils/check-build-space.sh"
-  env CARGO_HOME="${CARGO_HOME:-${HOME}/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-${HOME}/.rustup}" \
-    HOME="${BENCHMARK_HOME}" SILPHSCOPE_DUMP_ROOT="${copy}" SILPHSCOPE_DUMP_FILE="${ours}" \
-    cargo test -q --locked dump_edges -- --ignored >/dev/null
-)
+dumper="$(bash "${REPO_ROOT}/scripts/utils/build-edge-dumper.sh")"
+HOME="${BENCHMARK_HOME}" SILPHSCOPE_DUMP_ROOT="${copy}" SILPHSCOPE_DUMP_FILE="${ours}" \
+  "${dumper}" dump_edges --ignored >/dev/null
 
 python3 -I - "${copy}/graphify-out/graph.json" "${ours}" "${SAMPLES}" <<'PYTHON'
 import collections

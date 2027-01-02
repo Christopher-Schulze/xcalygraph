@@ -253,9 +253,9 @@ with tempfile.TemporaryDirectory(prefix="benchmark-output-writer.", dir=repo / "
 
     original_depth = (repo / "scripts/benchmarks/compare-depth.sh").read_text()
     cargo_command = (
-        '  env CARGO_HOME="${CARGO_HOME:-${HOME}/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-${HOME}/.rustup}" \\\n'
-        '    HOME="${BENCHMARK_HOME}" SILPHSCOPE_DUMP_ROOT="${copy}" SILPHSCOPE_DUMP_FILE="${ours}" \\\n'
-        '    cargo test -q --locked dump_edges -- --ignored >/dev/null'
+        'dumper="$(bash "${REPO_ROOT}/scripts/utils/build-edge-dumper.sh")"\n'
+        'HOME="${BENCHMARK_HOME}" SILPHSCOPE_DUMP_ROOT="${copy}" SILPHSCOPE_DUMP_FILE="${ours}" \\\n'
+        '  "${dumper}" dump_edges --ignored >/dev/null'
     )
     assert original_depth.count(cargo_command) == 1
     depth_source = original_depth.replace(cargo_command, '  : > "${ours}"', 1)
