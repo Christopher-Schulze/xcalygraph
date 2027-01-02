@@ -136,12 +136,29 @@ with tempfile.TemporaryDirectory(prefix="verification-target.", dir=repo / ".cac
     lint_lock = lint.parent / ".cargo-lock"
     shutil.copyfile(first_target / "debug/.cargo-lock", lint_lock)
     lint_previous = lint / previous.relative_to(incremental)
+    # cc keeps its compile inputs beside the static archive. Exercise a real
+    # archive, a changed object and a link into an unrelated directory.
+    output = first_target / "debug/build/tree-sitter-c-0123456789abcdef/out"
+    output.mkdir(parents=True)
+    parser = output / "1234567890abcdef-parser.o"
+    scanner = output / "1234567890abcdef-scanner.o"
+    archive = output / "libtree-sitter-c.a"
+    source = work / "parser.c"
+    source.write_text('#include <stdlib.h>\nlong number(const char *s) { return strtol(s, NULL, 16); }\n')
+    subprocess.run(["cc", "-c", source, "-o", parser], env=environment, check=True)
+    subprocess.run(["cc", "-Dnumber=scan", "-c", source, "-o", scanner], env=environment, check=True)
+    subprocess.run(["ar", "rcs", archive, parser, scanner], env=environment, check=True)
+    scanner.write_bytes(scanner.read_bytes() + b"changed")
+    link = output / "fedcba0987654321-parser.o"
+    link.symlink_to(foreign)
+    digest = hashlib.sha256(archive.read_bytes()).digest()
     with (first_target / "debug/.cargo-lock").open("r+b") as native, lint_lock.open("r+b") as cross:
         for handle in (native, cross):
             fcntl.flock(handle, fcntl.LOCK_EX)
         busy = subprocess.run([*reserve, impossible], env=derived_environment, capture_output=True, text=True)
         assert busy.returncode != 0 and "insufficient space" in busy.stderr, busy.stderr
         assert lint_previous.is_file() and previous.is_file()
+        assert parser.is_file()
     (first_target / "tuning").symlink_to(second_target / "debug", target_is_directory=True)
     reclaimed = None
     if shutil.disk_usage(first_target).free >= 11 * 1024**3:
@@ -172,6 +189,13 @@ with tempfile.TemporaryDirectory(prefix="verification-target.", dir=repo / ".cac
     assert 0 <= log.find(f"gate: removed previous session {lint_previous.parent}\n") < min(positions.values()), log
     assert max(map(positions.get, checked_units)) < min(map(positions.get, built_units)), log
     assert not incremental.exists() and other.is_dir()
+    assert not parser.exists() and scanner.read_bytes().endswith(b"changed")
+    assert link.is_symlink() and foreign.read_text() == "keep\n"
+    assert hashlib.sha256(archive.read_bytes()).digest() == digest
+    main = work / "main.c"
+    main.write_text('long number(const char *);\nint main(void) { return number("2a") != 42; }\n')
+    subprocess.run(["cc", main, archive, "-o", work / "parse"], env=environment, check=True)
+    subprocess.run([work / "parse"], env=environment, check=True)
     unsafe = subprocess.run([*reserve, impossible, "tuning"], env=derived_environment,
                             capture_output=True, text=True)
     assert unsafe.returncode != 0 and "insufficient space" in unsafe.stderr, unsafe.stderr

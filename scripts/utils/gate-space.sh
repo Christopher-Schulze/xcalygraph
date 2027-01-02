@@ -33,6 +33,38 @@ import shutil
 import sys
 import time
 
+def prune_archived_objects(build):
+    # cc links the library. Keep unmatched objects and never follow a thin archive.
+    if build.is_symlink() or not build.is_dir():
+        return
+    removed = 0
+    for package in build.glob("tree-sitter-*"):
+        out = package / "out"
+        if (not re.fullmatch(r"tree-sitter-[\w-]+-[0-9a-f]{16}", package.name)
+                or package.is_symlink() or out.is_symlink() or not out.is_dir()):
+            continue
+        objects = [p for p in out.glob("*.o") if re.fullmatch(r"[0-9a-f]{16}-(parser|scanner)\.o", p.name)
+                   and not p.is_symlink() and p.is_file() and p.stat().st_size]
+        if not objects:
+            continue
+        libraries = list(out.glob("lib*.a"))
+        if len(libraries) != 1:
+            continue
+        library = libraries[0]
+        if library.is_symlink() or not library.is_file() or library.stat().st_size < 8:
+            continue
+        with library.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as archive:
+            if archive[:8] != b"!<arch>\n":
+                continue
+            for path in objects:
+                with path.open("rb") as source, mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                    if archive.find(path.name.encode()) < 0 or archive.find(data) < 0:
+                        continue
+                path.unlink()
+                removed += 1
+    if removed:
+        print(f"gate: removed {removed} archived grammar objects from {build}", file=sys.stderr)
+
 def prune_debug_objects(debug):
     deps = debug / "deps"
     if deps.is_symlink() or not deps.is_dir():
@@ -92,6 +124,7 @@ for profile in ("debug", "tuning", "x86_64-unknown-linux-gnu/debug"):
         continue
     if profile == "debug" and sys.platform == "darwin":
         prune_debug_objects(cache.parent)
+    prune_archived_objects(cache.parent / "build")
     pressure = shutil.disk_usage(target).free < metadata_goal
     if not cache.is_dir() or not (pressure or finished):
         continue
