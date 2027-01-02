@@ -66,6 +66,17 @@ def prune_archived_objects(build):
     if removed:
         print(f"gate: removed {removed} archived grammar objects from {build}", file=sys.stderr)
 
+def tuning_harness(session):
+    # Rust's test entry point distinguishes probes from the gate CLI. This
+    # hint affects eviction order only. Keep the old priority on a miss.
+    for obj in session.iterdir():
+        if obj.suffix not in (".o", ".obj") or obj.is_symlink() or not obj.is_file() or not obj.stat().st_size:
+            continue
+        with obj.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            if data.find(b"4test16test_main_static") >= 0:
+                return True
+    return False
+
 def prune_debug_objects(debug):
     deps = debug / "deps"
     if deps.is_symlink() or not deps.is_dir():
@@ -156,7 +167,14 @@ for profile in ("debug", "tuning", "release", "x86_64-unknown-linux-gnu/debug"):
                 continue
             else:
                 compiled = any(item.suffix in (".o", ".obj") for item in session.iterdir())
-                rank = 1 + compiled + 2 * (profile == "tuning")
+                if profile != "tuning":
+                    rank = 3 if compiled else 1
+                elif not compiled:
+                    rank = 4
+                elif shutil.disk_usage(target).free < needed and tuning_harness(session):
+                    rank = 2
+                else:
+                    rank = 5
             candidates.append((rank, stamp, session))
 
 for rank, _, session in sorted(candidates):

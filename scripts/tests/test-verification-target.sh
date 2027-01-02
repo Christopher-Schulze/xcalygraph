@@ -303,6 +303,25 @@ with tempfile.TemporaryDirectory(prefix="verification-target.", dir=repo / ".cac
     assert (own / "target/.silphscope-verification-owner").is_file()
     assert (own / "target/debug/checkout-fixture").is_file()
 
+    # A probe harness competes with the next gate's debug build only at completion.
+    tuning = own / "target/tuning/incremental"
+    for action in (["build"], ["test", "--no-run"]):
+        subprocess.run(["df", "-h", "/"], check=True, stdout=subprocess.DEVNULL)
+        assert shutil.disk_usage(own).free > 2 * 1024**3 + 128 * 1024**2
+        subprocess.run(["cargo", *action, "--locked", "--jobs", "1", "--profile", "tuning",
+                        "--config", 'profile.tuning.inherits="dev"'], cwd=own, env=own_environment,
+                       capture_output=True, check=True)
+        if action == ["build"]:
+            program, = tuning.iterdir()
+    harness, = set(tuning.iterdir()) - {program}
+    debug, = (own / "target/debug/incremental").iterdir()
+    owned = dict(own_environment, CARGO_TARGET_DIR=str(own / "target"))
+    completion = subprocess.run([*reserve, impossible, "benchmark"], env=owned, capture_output=True,
+                                text=True, check=True)
+    order = [completion.stderr.index(f"gate: reclaiming {unit}\n") for unit in (harness, debug, program)]
+    assert order == sorted(order), completion.stderr
+    assert (own / "target/tuning/checkout-fixture").is_file()
+
     blocked, blocked_helper = project("blocked")
     digest = hashlib.sha256(os.fsencode(blocked.resolve())).hexdigest()
     occupied = shared / ".silphscope-verification" / digest

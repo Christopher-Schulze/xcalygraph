@@ -86,11 +86,20 @@ check_filesystems() {
 cd "${REPO_ROOT}"
 df -h / >&2
 cargo_metadata="$(cargo metadata --locked --no-deps --format-version 1)"
-# Keep a suffix so command substitution cannot strip newlines from the paths.
-target="$(python3 -I -c 'import json,sys; from pathlib import Path; sys.stdout.write(str(Path(json.load(sys.stdin)["target_directory"]).resolve()) + ".")' <<< "${cargo_metadata}")"
-build="$(python3 -I -c 'import json,sys; from pathlib import Path; sys.stdout.write(str(Path(json.load(sys.stdin)["build_directory"]).resolve()) + ".")' <<< "${cargo_metadata}")"
-target="${target%.}"
-build="${build%.}"
+# Read both resolved paths from one metadata document. NUL preserves
+# embedded whitespace and trailing newlines, even on Bash 3.
+{
+  IFS= read -r -d '' target
+  IFS= read -r -d '' build
+} < <(python3 -I -S -c '
+import json, os, sys
+from pathlib import Path
+
+metadata = json.load(sys.stdin)
+target = Path(metadata["target_directory"]).resolve()
+build = Path(metadata["build_directory"]).resolve()
+sys.stdout.buffer.write(os.fsencode(target) + b"\0" + os.fsencode(build) + b"\0")
+' <<< "${cargo_metadata}")
 target_artifacts="${target}${profile:+/${profile}}"
 build_artifacts="${build}${profile:+/${profile}}"
 measure_artifacts() {
