@@ -81,9 +81,10 @@ trap 'rm -rf -- "${work}"' EXIT
 
 # Names the directory of a corpus in `root` and its revision in `revision`; fetches an unseen one.
 find_corpus() {
-  local name="$1" url
-  root="$(awk -F '\t' -v name="${name}" '$1 == name { print $4; exit }' "${ROOTS}")"
-  revision="$(awk -F '\t' -v name="${name}" '$1 == name { print $1, $3; exit }' "${ROOTS}")"
+  local name="$1" url entry
+  entry="$(awk -F '\t' -v name="${name}" '$1 == name { print $1, $3 "\t" $4; exit }' "${ROOTS}")"
+  revision="${entry%%$'\t'*}"
+  root="${entry#*$'\t'}"
   if [[ -z "${root}" ]]; then
     IFS=$'\t' read -r _ url revision < <(awk -F '\t' -v name="${name}" '$1 == name' "${UNSEEN}")
     root="${REPO_ROOT}/research/corpora/${name}"
@@ -200,9 +201,17 @@ PYTHON
 take_reference() {
   local language="$1" measurement="$2" helper="$3" corpus="$4" kept="${KEPT}/$1" key
   local script="scripts/benchmarks/measure-${measurement}-oracle.sh"
+  local digest=(shasum -a 256)
+  if [[ -x /usr/bin/openssl ]]; then
+    digest=(/usr/bin/openssl dgst -sha256 -r)
+  elif command -v sha256sum >/dev/null; then
+    digest=(sha256sum)
+  fi
   key="$({ printf '%s\n' "${revision}"
-    cat "${script}" ${helper:+"scripts/benchmarks/${helper}"}; } | shasum -a 256 | cut -d' ' -f1)"
-  [[ "$(cat "${kept}/${corpus}.key" 2>/dev/null)" == "${key}" ]] && return 0
+    cat "${script}" ${helper:+"scripts/benchmarks/${helper}"}; } | "${digest[@]}")"
+  key="${key%% *}"
+  [[ "${key}" =~ ^[0-9a-f]{64}$ ]] || { echo "measure-accuracy.sh: invalid reference digest" >&2; return 1; }
+  [[ -f "${kept}/${corpus}.key" && "$(<"${kept}/${corpus}.key")" == "${key}" ]] && return 0
   echo "measure-accuracy.sh: taking the reference of ${language} ${corpus}" >&2
   # A pinned name or the directory of an unseen project.
   if grep -q "^${corpus}"$'\t' "${UNSEEN}"; then measure "${script}" "${root}"; else measure "${script}" "${corpus}"; fi
@@ -232,29 +241,13 @@ while IFS='|' read -r language measurement helper suffixes corpora; do
     fi
     find_corpus "${corpus}"
     take_reference "${language}" "${measurement}" "${helper}" "${corpus}"
-    cp "${KEPT}/${language}/${corpus}".{calls,methods}.tsv "${work}/"
-    [[ ! -f "${KEPT}/${language}/${corpus}.compiled.tsv" ]] || cp "${KEPT}/${language}/${corpus}.compiled.tsv" "${work}/"
     SILPHSCOPE_DUMP_INVENTORY="${inventory}" SILPHSCOPE_DUMP_ROOT="${root}" SILPHSCOPE_DUMP_FILE="${work}/${corpus}.edges.tsv" \
       SILPHSCOPE_DUMP_BODIES="${work}/${corpus}.bodies.tsv" \
       "${dumper}" resolve::tests::precision_tools::dump_edges --ignored --exact >/dev/null
-    python3 -I scripts/benchmarks/score-call-oracle.py "${work}" "${corpus}" "${suffix_list[@]}" > "${work}/score"
+    python3 -I scripts/benchmarks/score-call-oracle.py "${work}" "${corpus}" \
+      --accuracy "${language}" "${KEPT}" "${suffix_list[@]}" >> "${work}/measured.tsv"
     cp "${work}/${corpus}.incorrect.tsv" "${work}/${corpus}.missed.tsv" "${KEPT}/${language}/"
-    python3 -I - "${language}" "${corpus}" "${work}/score" >> "${work}/measured.tsv" <<'PYTHON'
-import re
-import sys
-
-language, corpus, path = sys.argv[1:]
-text = open(path, encoding="utf-8").read()
-pairs, found = re.search(r"pairs (\d+), found (\d+)", text).groups()
-row = [language, corpus, pairs, found]
-unknown = 0
-for label in ("exact", "inferred"):
-    line = re.search(rf"  {label}: (.*)", text)[1]
-    value = {key: int(count) for key, count in re.findall(r"(\w+) (\d+)(?:,|$)", line)}
-    row += [value["correct"] + value["dispatch"], value["overload"] + value["incorrect"]]
-    unknown += value["unknown"]
-print(*row, unknown, sep="\t")
-PYTHON
+    rm -- "${work}/${corpus}".{edges,bodies,incorrect,missed}.tsv
   done
 done <<<"${REFERENCES}"
 

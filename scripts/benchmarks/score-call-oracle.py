@@ -1,5 +1,6 @@
 """Score emitted call edges against the calls a compiler binds.
-Usage: score-call-oracle.py WORK CORPUS SUFFIX...
+Usage: score-call-oracle.py WORK CORPUS [--accuracy LANGUAGE REFERENCES] SUFFIX...
+  With --accuracy read compiler tables from REFERENCES/LANGUAGE and print one accuracy TSV row.
   Reads CORPUS.calls.tsv, CORPUS.methods.tsv and CORPUS.edges.tsv in WORK; SUFFIX names the source
   files that count. A target that CORPUS.compiled.tsv, if there is one, does not name belongs to
   another variant of the build and stays unknown, as does a call of the form `skipped`, which has no
@@ -15,11 +16,16 @@ import os
 import sys
 
 work, corpus = sys.argv[1:3]
-suffixes = tuple(sys.argv[3:])
+references = work
+language = None
+if sys.argv[3:4] == ["--accuracy"]:
+    language, root = sys.argv[4:6]
+    references = os.path.join(root, language)
+suffixes = tuple(sys.argv[6:] if language is not None else sys.argv[3:])
 
 
-def rows(kind):
-    with open(f"{work}/{corpus}.{kind}.tsv", encoding="utf-8") as lines:
+def rows(kind, directory=work):
+    with open(f"{directory}/{corpus}.{kind}.tsv", encoding="utf-8") as lines:
         for line in lines:
             yield line.rstrip("\n").split("\t")
 
@@ -30,7 +36,7 @@ skipped = set()
 outside = set()
 also = collections.defaultdict(set)
 source_files = set() if suffixes == ("*",) else None
-for form, source, line, target, first, last, name in rows("calls"):
+for form, source, line, target, first, last, name in rows("calls", references):
     if source_files is not None:
         source_files.add(source)
     # `this(...)` and `super(...)` are the relation of a class to itself and its parent.
@@ -47,7 +53,7 @@ for form, source, line, target, first, last, name in rows("calls"):
 if source_files is not None:
     suffixes = tuple(source_files)
 overridden = collections.defaultdict(list)
-for target, first, last, name, over in rows("methods"):
+for target, first, last, name, over in rows("methods", references):
     for place in filter(None, over.split(";")):
         path, start, end = place.rsplit(":", 2)
         overridden[target, name].append((int(first), int(last), (path, int(start), int(end))))
@@ -57,7 +63,9 @@ def names(place, target, line):
     return place[0] == target and place[1] <= line <= place[2]
 
 
-compiled = {(path, int(line)) for path, line in rows("compiled")} if os.path.exists(f"{work}/{corpus}.compiled.tsv") else None
+compiled = None
+if os.path.exists(f"{references}/{corpus}.compiled.tsv"):
+    compiled = {(path, int(line)) for path, line in rows("compiled", references)}
 counts = collections.Counter()
 incorrect = []
 reached = collections.defaultdict(set)
@@ -125,6 +133,14 @@ with open(f"{work}/{corpus}.incorrect.tsv", "w", encoding="utf-8") as out:
 with open(f"{work}/{corpus}.missed.tsv", "w", encoding="utf-8") as out:
     out.writelines(f"{s}\t{n}\t{p[0][0]}:{p[0][1]}\t{','.join(map(str, sorted(pairs[s, n, p])[:6]))}\n" for s, n, p in missed)
 total = sum(sites is None for sites in pairs.values()) + len(missed)
+if language is not None:
+    row = [language, corpus, total, total - len(missed)]
+    for label in ("exact", "inferred"):
+        row.extend((counts[label, "correct"] + counts[label, "dispatch"],
+                    counts[label, "overload"] + counts[label, "incorrect"]))
+    print(*row, counts["exact", "unknown"] + counts["inferred", "unknown"], sep="\t")
+    sys.exit(0)
+
 print(f"{corpus}: pairs {total}, found {total - len(missed)} ({(total - len(missed)) * 100 / max(total, 1):.1f}%), missed {len(missed)}")
 for label in ("exact", "inferred"):
     values = {verdict: counts[label, verdict] for verdict in ("correct", "dispatch", "overload", "incorrect", "unknown")}
