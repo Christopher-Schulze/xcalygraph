@@ -173,20 +173,50 @@ tokens() {
   echo $(( (bytes + 2) / 3 ))
 }
 
-# Prints "<file hit> <symbol hit> <file anywhere>" for the JSON Lines records: the expected file
-# among the first five (docs/documentation.md, Evaluation, hit@5), the expected symbol name in that file,
-# and the expected file anywhere in the answer (Graphify's hit criterion).
-json_hit() {
-  local path="$1" name="$2"
-  jq -r 'if .t == "sym" or .t == "file" then [.path, (.name // "")]
-      elif .t == "hits" then .hits[] | (capture("^(?<path>.*?):[0-9]+ (?<name>.*)$") // {path: ., name: ""})
-        | [.path, .name]
-      else empty end | @tsv' \
-    | awk -F'\t' -v path="${path}" -v name="${name}" '
-        NR <= 5 && $1 == path { file = 1 }
-        NR <= 5 && $1 == path && name != "" && ($2 == name || $2 ~ ("(\\.|::)" name "$")) { symbol = 1 }
-        $1 == path { anywhere = 1 }
-        END { print file + 0, symbol + 0, anywhere + 0 }'
+# Score the recorded answers once per corpus. Retain the miss order for the short diagnostic queries.
+score_answers() {
+  python3 -I - "$1" "$2" "$3" <<'PYTHON'
+import json
+from pathlib import Path
+import re
+import sys
+
+def locations(answer):
+    with answer.open("rb") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if row["t"] in ("sym", "file"):
+                yield row["path"], row.get("name") or ""
+            elif row["t"] == "hits":
+                for text in row["hits"]:
+                    match = re.fullmatch(r"(.*?):[0-9]+ (.*)", text)
+                    yield match.groups() if match else (text, "")
+
+root = Path(sys.argv[1])
+file_hits = symbol_hits = anywhere = find_tokens = graph_hits = graph_tokens = 0
+missed = []
+for number in range(1, int(sys.argv[2]) + 1):
+    directory = root / f"q-{number}"
+    expected = (directory / "question.tsv").read_bytes().rstrip(b"\n").split(b"\t", 1)[1]
+    path, _, name = expected.decode().partition("::")
+    rows = list(locations(directory / "find.jsonl"))
+    matches = [symbol for file, symbol in rows[:5] if file == path]
+    if not matches:
+        missed.append(number)
+    file_hits += bool(matches)
+    symbol_hits += bool(name) and any(item == name or item.endswith(("." + name, "::" + name))
+                                     for item in matches)
+    anywhere += any(file == path for file, _ in rows)
+    find_tokens += ((directory / "find.txt").stat().st_size + 2) // 3
+    if sys.argv[3] == "1":
+        # The stored file includes the newline that the legacy token formula excludes.
+        answer = (directory / "graphify.txt").read_bytes().removesuffix(b"\n")
+        graph_tokens += (len(answer) + 2) // 3
+        graph_hits += (directory / "graphify.exit").read_bytes() == b"0\n" and path.encode() in answer
+print(file_hits, symbol_hits, anywhere, find_tokens, graph_hits, graph_tokens, *missed)
+PYTHON
 }
 
 stopword() {
@@ -242,30 +272,20 @@ for corpus in "${corpora[@]}"; do
   if (( upstream )); then
     graph="${root}/graphify-out/graph.json"
   fi
-  n=0 find_hits=0 symbol_hits=0 any_hits=0 find_tokens=0 rg_hits=0 rg_tokens=0 gfy_hits=0 gfy_tokens=0
+  answers="${WORK}/${corpus//\//-}"
+  n=0 rg_hits=0 rg_tokens=0
   while IFS=$'\t' read -r question expected || [[ -n "${question}${expected}" ]]; do
     [[ "${question}" == "question" || -z "${question}" ]] && continue
     [[ -n "${expected}" ]] || { echo "run-evaluation.sh: ${corpus}: question has no expected location" >&2; exit 1; }
     n=$(( n + 1 ))
     path="${expected%%::*}"
-    name=""
-    [[ "${expected}" == *::* ]] && name="${expected#*::}"
-    answer_dir="${WORK}/${corpus//\//-}/q-${n}"
+    answer_dir="${answers}/q-${n}"
     mkdir -p "${answer_dir}"
     printf '%s\t%s\n' "${question}" "${expected}" > "${answer_dir}/question.tsv"
     find_json="$(query find "${question}" --json -b 600 2>"${answer_dir}/find-json.stderr")"
     printf '%s\n' "${find_json}" > "${answer_dir}/find.jsonl"
-    read -r hit symbol_hit any_hit < <(json_hit "${path}" "${name}" <<<"${find_json}")
-    find_hits=$(( find_hits + hit ))
-    symbol_hits=$(( symbol_hits + symbol_hit ))
-    any_hits=$(( any_hits + any_hit ))
     find_text="$(query find "${question}" -b 600 2>"${answer_dir}/find-text.stderr")"
     printf '%s\n' "${find_text}" > "${answer_dir}/find.txt"
-    find_tokens=$(( find_tokens + $(printf '%s\n' "${find_text}" | tokens) ))
-    if (( hit == 0 )); then
-      first="$(query find "${question}" -b 60 2>/dev/null | sed -n '1,2p' | tr '\n' ' ')"
-      printf 'find miss: %s -> expected %s, got %s\n' "${question}" "${expected}" "${first}" >> "${misses}"
-    fi
     terms=()
     while IFS= read -r term; do terms+=(-e "${term}"); done < <(rg_terms "${question}")
     rg_hit=0 spent=0
@@ -295,32 +315,42 @@ for corpus in "${corpora[@]}"; do
       printf '%s\n' "${gfy_status}" > "${answer_dir}/graphify.exit"
       # Graphify documents 3 as ambiguous and 4 as no matching node: valid misses, not runtime failures.
       (( gfy_status == 0 || gfy_status == 3 || gfy_status == 4 )) || exit "${gfy_status}"
-      gfy_tokens=$(( gfy_tokens + $(printf '%s' "${gfy_out}" | tokens) ))
-      if (( gfy_status == 0 )) && grep -q -F "${path}" <<<"${gfy_out}"; then
-        gfy_hits=$(( gfy_hits + 1 ))
-      fi
     fi
   done < "${questions}"
+  (( n > 0 )) || { echo "run-evaluation.sh: ${corpus}: no questions" >&2; exit 1; }
+  scores="$(score_answers "${answers}" "${n}" "${upstream}")"
+  read -r find_hits symbol_hits any_hits find_tokens gfy_hits gfy_tokens missed <<<"${scores}"
+  for number in ${missed}; do
+    IFS=$'\t' read -r question expected < "${answers}/q-${number}/question.tsv"
+    first="$(query find "${question}" -b 60 2>/dev/null | sed -n '1,2p' | tr '\n' ' ')"
+    printf 'find miss: %s -> expected %s, got %s\n' "${question}" "${expected}" "${first}" >> "${misses}"
+  done
   # Impact recall: the expected dependent among the affected lines of `impact NAME`.
   impact_set="${questions%.tsv}-impact.tsv"
-  impact_n=0 impact_hits=0 impact_tokens=0
+  impact_n=0 impact_hits=0 impact_tokens=0 last_target=""
   if [[ -f "${impact_set}" ]]; then
     while IFS=$'\t' read -r target dependent; do
       [[ "${target}" == "name" || -z "${target}" ]] && continue
       impact_n=$(( impact_n + 1 ))
       dep_path="${dependent%%::*}"
       dep_name="${dependent#*::}"
-      found="$(query impact "${target}" --json 2>/dev/null \
-        | jq -r 'select(.rel == "in") | [.path, .name] | @tsv' \
-        | awk -F'\t' -v path="${dep_path}" -v name="${dep_name}" '$1 == path && ($2 == name || $2 ~ ("(\\.|::)" name "$")) { hit = 1 } END { print hit + 0 }')"
+      # Adjacent labels for the same target need the same two independent answers.
+      if [[ "${target}" != "${last_target}" ]]; then
+        impact_json="$(query impact "${target}" --json 2>/dev/null)"
+        impact_cost="$(query impact "${target}" 2>/dev/null | tokens)"
+        last_target="${target}"
+      fi
+      found="$(jq -sr --arg path "${dep_path}" --arg name "${dep_name}" '
+        if any(.[]; .rel == "in" and .path == $path and
+            ((.name // "") | . == $name or endswith("." + $name) or endswith("::" + $name)))
+        then 1 else 0 end' <<<"${impact_json}")"
       impact_hits=$(( impact_hits + found ))
-      impact_tokens=$(( impact_tokens + $(query impact "${target}" 2>/dev/null | tokens) ))
+      impact_tokens=$(( impact_tokens + impact_cost ))
       (( found == 1 )) || printf 'impact miss: %s -> expected dependent %s\n' "${target}" "${dependent}" >> "${misses}"
     done < "${impact_set}"
   fi
   remove_index
   trap - EXIT
-  (( n > 0 )) || { echo "run-evaluation.sh: ${corpus}: no questions" >&2; exit 1; }
   if [[ -n "${graph}" ]]; then
     gfy_rate="$(( 100 * gfy_hits / n ))%"
     gfy_mean=$(( gfy_tokens / n ))

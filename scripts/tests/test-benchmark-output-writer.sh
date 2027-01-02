@@ -230,6 +230,17 @@ with tempfile.TemporaryDirectory(prefix="benchmark-output-writer.", dir=repo / "
             "question\texpected\nfind answer\tsrc/main.rs::answer\n"
             "WITHOUT absent ans.wer\tsrc/main.rs::answer\n"
             "WHICH foo.bar second answer\tsrc/main.rs::answer\n")
+        # A dotted expectation is a literal symbol, even after a module qualifier.
+        names = project / "research/corpora/names"
+        names.mkdir()
+        (names / "lib.rs").write_text(
+            "pub mod tree {\n    pub fn answer() -> u32 { 42 }\n"
+            "    pub fn caller() -> u32 { answer() }\n}\n")
+        (questions / "names.tsv").write_text(
+            "question\texpected\nfind answer\tlib.rs::answer\nfind answer\tlib.rs::ans.er\n"
+            "find answer\tmissing.rs::answer\n")
+        (questions / "names-impact.tsv").write_text(
+            "name\texpected\ntree::answer\tlib.rs::caller\ntree::answer\tlib.rs::call.r\n")
         (project / "scripts/benchmarks/run-evaluation.sh").write_text(evaluation_source)
         shutil.copyfile(writer_source, project / "scripts/benchmarks/output-writer.sh")
         utilities = project / "scripts/utils"
@@ -239,7 +250,7 @@ with tempfile.TemporaryDirectory(prefix="benchmark-output-writer.", dir=repo / "
         environment = tools_for_entrypoint(shell, f"evaluation-{number}")
         environment["EVALUATION_TEST_BINARY"] = str(binary)
         run = subprocess.run([shell, str(project / "scripts/benchmarks/run-evaluation.sh"),
-                              "--no-upstream", "--set", "writer-set", "silphscope", "terms"],
+                              "--no-upstream", "--set", "writer-set", "silphscope", "terms", "names"],
                              cwd=project, env=environment, capture_output=True, timeout=120)
         evidence = verify_evidence(
             run, rb"evidence: ([^\s]+) \(identity\.tsv, misses-<corpus>\.txt, upstream-errors\.log\)",
@@ -248,6 +259,13 @@ with tempfile.TemporaryDirectory(prefix="benchmark-output-writer.", dir=repo / "
         assert row[1] == b"3" and row[6] == b"66%", row
         # Two 110-byte outputs plus a 41-byte file read each, then a 53-byte miss.
         assert row[7] == b"40", row
+        scores, impact = [line.split() for line in run.stdout.splitlines() if line.startswith(b"names ")]
+        assert scores[1:5] == [b"3", b"66%", b"33%", b"66%"], scores
+        answers = [evidence / f"names/q-{i}/find.txt" for i in range(1, 4)]
+        assert int(scores[5]) == sum((len(path.read_bytes()) + 2) // 3 for path in answers) // 3
+        assert impact[1:6] == [b"impact", b"recall", b"50%", b"of", b"2,"], impact
+        misses = (evidence / "misses-names.txt").read_text().splitlines()
+        assert len(misses) == 2 and "missing.rs::answer" in misses[0] and "lib.rs::call.r" in misses[1], misses
         assert (evidence / "silphscope/q-1/find.txt").read_bytes()
         assert not list(evidence.glob("index-*"))
 
