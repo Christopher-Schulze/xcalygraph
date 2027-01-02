@@ -222,7 +222,8 @@ with os.fdopen(descriptor, "r+b") as state:
         # build wrote since the last verified command is never trusted.
         verified = verified_fingerprints()
         stale = []
-        for name, record in fingerprints(current["root"]).items():
+        before = fingerprints(current["root"])
+        for name, record in before.items():
             built = any("build-script" in item for item, _ in record)
             if verified.get(name) != record or not (reusable or keep_build and built):
                 stale.append(name)
@@ -255,8 +256,15 @@ with os.fdopen(descriptor, "r+b") as state:
             raise SystemExit(result.returncode if result.returncode > 0 else 128 - result.returncode)
         if snapshot() != current:
             raise ValueError("verification inputs changed during the gate")
+        after = fingerprints(current["root"])
+        # A guarded benchmark can compile several programs without running the gate.
+        # Retire superseded artifacts under the same lock only when Cargo wrote a unit.
+        if export_lock and any(record != before.get(name) for name, record in after.items()):
+            subprocess.run(["bash", "-euo", "pipefail", "-c", 'source "$1"; reserve_gate_space 0 obsolete',
+                            "benchmark", root / "scripts/utils/gate-space.sh"],
+                           cwd=root, env=source_environment(), check=True, pass_fds=(state.fileno(),))
         artifacts_path.unlink(missing_ok=True)
-        artifacts_path.write_text(json.dumps(fingerprints(current["root"]), sort_keys=True))
+        artifacts_path.write_text(json.dumps(after, sort_keys=True))
         append(state, b"ok " + encoded)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print("verification-source.sh: " + str(error), file=sys.stderr)

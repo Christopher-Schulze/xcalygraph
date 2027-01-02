@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory(prefix="cache-producers.", dir=repo / ".cache")
                        CARGO_TARGET_DIR=str(work / "target"), CARGO_NET_OFFLINE="true")
     for relative in ("scripts/utils/prepare-corpus.sh", "scripts/utils/prune-cache.sh", "scripts/utils/check-build-space.sh",
                      "scripts/utils/verification-target.sh", "scripts/utils/verification-source.sh",
-                     "scripts/utils/verification-lock.sh", "scripts/utils/guard-benchmark.sh",
+                     "scripts/utils/verification-lock.sh", "scripts/utils/gate-space.sh", "scripts/utils/guard-benchmark.sh",
                      "scripts/benchmarks/measure-index-validation.sh", "scripts/benchmarks/measure-query-compute.sh"):
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)

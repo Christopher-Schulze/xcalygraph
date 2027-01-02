@@ -78,7 +78,7 @@ with tempfile.TemporaryDirectory(prefix="performance-source-paths.", dir=repo / 
     (project / "src/main.rs").write_text('fn main() { println!("fixture"); }\n')
     (project / ".gitignore").write_text('.cache/\n')
     for item in ("read-private-corpus.sh", "guard-benchmark.sh", "verification-target.sh", "verification-source.sh",
-                 "verification-lock.sh", "prepare-corpus.sh", "check-build-space.sh"):
+                 "verification-lock.sh", "gate-space.sh", "prepare-corpus.sh", "check-build-space.sh"):
         shutil.copyfile(repo / "scripts/utils" / item, project / "scripts/utils" / item)
     shutil.copyfile(repo / "scripts/benchmarks/output-writer.sh",
                     project / "scripts/benchmarks/output-writer.sh")

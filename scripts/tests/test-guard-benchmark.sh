@@ -28,7 +28,8 @@ with tempfile.TemporaryDirectory(prefix="guard-benchmark.", dir=repo / ".cache")
     source.write_text('fn main() { println!("FIRST"); }\n')
     sentinel = root / "build output/foreign"
     sentinel.write_text("preserve\n")
-    for name in ("verification-target.sh", "verification-source.sh", "verification-lock.sh", "guard-benchmark.sh"):
+    for name in ("verification-target.sh", "verification-source.sh", "verification-lock.sh", "guard-benchmark.sh",
+                 "gate-space.sh"):
         shutil.copyfile(repo / "scripts/utils" / name, root / "scripts/utils" / name)
     environment = {key: value for key, value in os.environ.items()
                    if not key.startswith(("GIT_", "SILPHSCOPE_", "BASH_FUNC_", "CARGO_", "RUSTUP_"))
@@ -54,11 +55,14 @@ with tempfile.TemporaryDirectory(prefix="guard-benchmark.", dir=repo / ".cache")
     command = 'set -e; exec 3>"$1"; bash "$2"; cargo build --locked -q; "$CARGO_TARGET_DIR/debug/silphscope"'
     first = guarded("bash", "-c", command, "benchmark", str(work / "descriptor-3"), str(lock))
     assert first.returncode == 0 and first.stdout.strip() == "FIRST", first.stderr
+    previous, = (root / "build output").glob(".silphscope-verification/*/debug/incremental/*/*/dep-graph.bin")
     before = source.stat()
     source.write_text('fn main() { println!("OTHER"); }\n')
     os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
     second = guarded("bash", "-c", command, "benchmark", str(work / "descriptor-3"), str(lock))
     assert second.returncode == 0 and second.stdout.strip() == "OTHER", second.stderr
+    graphs = list(previous.parent.parent.glob("*/dep-graph.bin"))
+    assert len(graphs) == 1 and previous not in graphs and graphs[0].stat().st_size, graphs
     assert sentinel.read_text() == "preserve\n"
 
     def wait_for(path):
@@ -82,6 +86,7 @@ with tempfile.TemporaryDirectory(prefix="guard-benchmark.", dir=repo / ".cache")
             release.touch()
             assert first_process.wait(timeout=10) == 0
             assert second_process.wait(timeout=10) == 0 and ran.exists()
+            assert graphs[0].is_file()
         finally:
             if second_process.poll() is None:
                 second_process.kill()

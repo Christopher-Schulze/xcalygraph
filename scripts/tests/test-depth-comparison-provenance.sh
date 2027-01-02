@@ -77,7 +77,7 @@ fn launch() -> std::io::Result<()> {
     for name in ("output-writer.sh",):
         shutil.copyfile(repo / "scripts/benchmarks" / name, root / "scripts/benchmarks" / name)
     for name in ("build-edge-dumper.sh", "cargo-artifact.sh", "check-build-space.sh", "prepare-corpus.sh", "guard-benchmark.sh",
-                 "verification-lock.sh", "verification-source.sh", "verification-target.sh"):
+                 "verification-lock.sh", "gate-space.sh", "verification-source.sh", "verification-target.sh"):
         shutil.copyfile(repo / "scripts/utils" / name, root / "scripts/utils" / name)
 
     environment = {key: value for key, value in os.environ.items()

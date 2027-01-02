@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sourced by the gate only after target selection. Never remove the live lock or follow a profile link.
+# Source only after target selection. Never remove the live lock or follow a profile link.
 readonly GATE_RESERVE_GIB=10
 gate_has_space() {
   local extra_kib="$1" reserve_gib="${2:-${GATE_RESERVE_GIB}}" free_kib
@@ -17,7 +17,7 @@ reserve_gate_space() {
     extra_kib=$((growth_kib > margin_kib ? growth_kib - margin_kib : 0))
   fi
   # Retire superseded generations at completion even if space is ample.
-  if [[ "${2-}" != finished ]]; then
+  if [[ "${2-}" != finished && "${2-}" != obsolete ]]; then
     gate_has_space "${extra_kib}" && return 0
   fi
   [[ ! -L "${CARGO_TARGET_DIR}" && -f "${CARGO_TARGET_DIR}/.silphscope-verification-owner" ]] || exit 1
@@ -102,6 +102,8 @@ def prune_debug_objects(debug):
 target = Path(sys.argv[1])
 needed = int(sys.argv[2]) * 1024
 finished = sys.argv[3] == "finished"
+obsolete_only = sys.argv[3] == "obsolete"
+retire = finished or obsolete_only
 # Free space can fall again between completion and the next disk check.
 # Only metadata-only debug units may pay for this optional margin.
 metadata_goal = needed + (256 * 1024**2 if finished else 0)
@@ -128,8 +130,8 @@ for profile in ("debug", "tuning", "release", "x86_64-unknown-linux-gnu/debug"):
     prune_archived_objects(cache.parent / "build")
     if profile == "release":
         continue
-    pressure = shutil.disk_usage(target).free < metadata_goal
-    if not cache.is_dir() or not (pressure or finished):
+    pressure = not obsolete_only and shutil.disk_usage(target).free < metadata_goal
+    if not cache.is_dir() or not (pressure or retire):
         continue
     for unit in cache.iterdir():
         if unit.is_symlink() or not unit.is_dir():
@@ -161,7 +163,7 @@ for profile in ("debug", "tuning", "release", "x86_64-unknown-linux-gnu/debug"):
 for rank, _, session in sorted(candidates):
     # Object files can be hard-linked. Only actual free space counts.
     goal = metadata_goal if rank == 1 else needed
-    if (rank != 0 or not finished) and shutil.disk_usage(target).free >= goal:
+    if (rank != 0 or not retire) and shutil.disk_usage(target).free >= goal:
         break
     unit = session.parent
     lock = unit / (session.name.rsplit("-", 1)[0] + ".lock")
@@ -200,6 +202,7 @@ for rank, _, session in sorted(candidates):
 for descriptor in profile_locks:
     os.close(descriptor)
 PYTHON
+  [[ "${2-}" != obsolete ]] || return 0
   gate_has_space "${extra_kib}" && return 0
   # Never discard the tuning inputs used by the estimate. The live gate can
   # spend the cleanup margin, but never the 5 GiB stop reserve.

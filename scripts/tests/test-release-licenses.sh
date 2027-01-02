@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory(prefix="release-licenses.", dir=repo / ".cache"
         directory.mkdir(parents=True)
     script = root / "scripts/build/build-release.sh"
     shutil.copyfile(repo / "scripts/build/build-release.sh", script)
-    for name in ("verification-target.sh", "verification-source.sh", "verification-lock.sh", "guard-benchmark.sh",
+    for name in ("verification-target.sh", "verification-source.sh", "verification-lock.sh", "gate-space.sh", "guard-benchmark.sh",
                  "check-build-space.sh", "cargo-artifact.sh"):
         shutil.copyfile(repo / "scripts/utils" / name, root / "scripts/utils" / name)
     (root / "src/main.rs").write_text("fn main() {}\n")

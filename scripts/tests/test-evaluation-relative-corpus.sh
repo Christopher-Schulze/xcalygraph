@@ -31,7 +31,7 @@ with tempfile.TemporaryDirectory(prefix="evaluation-relative-corpus.", dir=repo 
     script = root / "scripts/benchmarks/run-evaluation.sh"
     shutil.copyfile(repo / "scripts/benchmarks/run-evaluation.sh", script)
     for name in ("read-private-corpus.sh", "guard-benchmark.sh", "verification-target.sh", "verification-source.sh",
-                 "verification-lock.sh", "check-build-space.sh", "cargo-artifact.sh"):
+                 "verification-lock.sh", "gate-space.sh", "check-build-space.sh", "cargo-artifact.sh"):
         shutil.copyfile(repo / "scripts/utils" / name, root / "scripts/utils" / name)
     environment = {key: value for key, value in os.environ.items()
                    if not key.startswith(("GIT_", "SILPHSCOPE_", "BASH_FUNC_", "CARGO_", "RUSTUP_"))

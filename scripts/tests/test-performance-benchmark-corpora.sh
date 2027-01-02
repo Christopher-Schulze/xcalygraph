@@ -96,7 +96,7 @@ with tempfile.TemporaryDirectory(prefix="performance-corpora.", dir=repo / ".cac
         (project / "src/main.rs").write_text('fn main() { println!("fixture"); }\n')
         (project / ".gitignore").write_text('.cache/\n')
         utilities = ["read-private-corpus.sh", "guard-benchmark.sh", "verification-target.sh",
-                     "verification-source.sh", "verification-lock.sh", "prepare-corpus.sh"]
+                     "verification-source.sh", "verification-lock.sh", "gate-space.sh", "prepare-corpus.sh"]
         if include_build_space:
             utilities.append("check-build-space.sh")
         for utility in utilities:

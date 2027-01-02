@@ -36,7 +36,7 @@ with tempfile.TemporaryDirectory(prefix="release-provenance.", dir=repo / ".cach
     shutil.copyfile(repo / "scripts/build/build-release.sh", release)
     shutil.copyfile(repo / "scripts/utils/validate-release-tag.sh",
                     root / "scripts/utils/validate-release-tag.sh")
-    for name in ("verification-target.sh", "verification-source.sh", "verification-lock.sh", "guard-benchmark.sh",
+    for name in ("verification-target.sh", "verification-source.sh", "verification-lock.sh", "gate-space.sh", "guard-benchmark.sh",
                  "check-build-space.sh", "cargo-artifact.sh"):
         shutil.copyfile(repo / "scripts/utils" / name, root / "scripts/utils" / name)
     environment = {key: value for key, value in os.environ.items()

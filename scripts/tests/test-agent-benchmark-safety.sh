@@ -187,7 +187,7 @@ printf '%s\0' "$home"
     source = root / "src/main.rs"
     source.write_text('const SKILL: &str = include_str!("../skills/silphscope/SKILL.md");\n'
                       'fn main() { println!("FIRST {}", SKILL.len()); }\n')
-    for item in ("verification-target.sh", "verification-source.sh", "verification-lock.sh", "guard-benchmark.sh",
+    for item in ("verification-target.sh", "verification-source.sh", "verification-lock.sh", "gate-space.sh", "guard-benchmark.sh",
                  "check-build-space.sh", "cargo-artifact.sh", "capture-benchmark-binary.sh"):
         dest = root / "scripts/utils" / item
         dest.parent.mkdir(parents=True, exist_ok=True)
