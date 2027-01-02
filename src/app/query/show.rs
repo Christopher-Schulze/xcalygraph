@@ -246,7 +246,7 @@ pub fn render(
             .interface_parts(node)
             .filter(|&part| filter.node(index, part))
             .flat_map(|part| {
-                edges(
+                matching_edges(
                     index,
                     filter,
                     index.derived.outgoing(part),
@@ -261,20 +261,7 @@ pub fn render(
                 .then(a.node.cmp(&b.node))
                 .then(b.is_exact().cmp(&a.is_exact()))
         });
-        let mut positions: HashMap<(u32, EdgeKind), usize> = HashMap::new();
-        let mut distinct: Vec<&EdgeRecord> = Vec::with_capacity(supertypes.len());
-        for edge in supertypes {
-            let key = (index.derived.interface_canonical(edge.node), edge.kind());
-            if let Some(&position) = positions.get(&key) {
-                if edge.is_exact() && !distinct[position].is_exact() {
-                    distinct[position] = edge;
-                }
-            } else {
-                positions.insert(key, distinct.len());
-                distinct.push(edge);
-            }
-        }
-        relation(index, &mut writer, ("^", "sup"), &distinct, cap, None, 0);
+        relation(index, &mut writer, ("^", "sup"), &supertypes, cap, None, 0);
         let subtypes = edges(
             index,
             filter,
@@ -397,17 +384,13 @@ fn member_users(
     cap: usize,
 ) -> bool {
     let members = super::members_within(index, node);
+    if members.is_empty() {
+        return false;
+    }
     let mut seen: HashSet<u32> = index
         .derived
         .interface_parts(node)
         .chain(members.iter().copied())
-        .collect();
-    let direct: Vec<u32> = index
-        .derived
-        .interface_parts(node)
-        .flat_map(|part| index.derived.incoming(part))
-        .filter(|edge| INCOMING.contains(&edge.kind()))
-        .map(|edge| edge.node)
         .collect();
     let mut users: Vec<(&EdgeRecord, u32)> = Vec::new();
     for &member in &members {
@@ -422,8 +405,17 @@ fn member_users(
             }
         }
     }
-    let used = !users.is_empty();
-    seen.extend(direct);
+    if users.is_empty() {
+        return false;
+    }
+    // A direct caller still proves use, but needs no second line via a member.
+    for part in index.derived.interface_parts(node) {
+        for edge in index.derived.incoming(part) {
+            if INCOMING.contains(&edge.kind()) {
+                seen.insert(edge.node);
+            }
+        }
+    }
     users.sort_by(|(a, _), (b, _)| {
         rank_of(index, b.node)
             .total_cmp(&rank_of(index, a.node))
@@ -470,7 +462,7 @@ fn member_users(
             ],
         );
     }
-    used
+    true
 }
 
 fn callers<'a>(
@@ -795,19 +787,28 @@ fn members(
     }
 }
 
+fn matching_edges<'a>(
+    index: &Index,
+    filter: &Filter,
+    list: &'a [EdgeRecord],
+    kinds: &[EdgeKind],
+) -> impl Iterator<Item = &'a EdgeRecord> {
+    let outgoing = kinds == OUTGOING;
+    list.iter().filter(move |edge| {
+        kinds.contains(&edge.kind())
+            && filter.edge(edge)
+            && filter.node(index, edge.node)
+            && (!outgoing || !is_selector(index, edge.node))
+    })
+}
+
 fn edges<'a>(
     index: &Index,
     filter: &Filter,
     list: &'a [EdgeRecord],
     kinds: &[EdgeKind],
 ) -> Vec<&'a EdgeRecord> {
-    let mut found: Vec<&EdgeRecord> = list
-        .iter()
-        .filter(|edge| {
-            kinds.contains(&edge.kind()) && filter.edge(edge) && filter.node(index, edge.node)
-        })
-        .filter(|edge| kinds != OUTGOING || !is_selector(index, edge.node))
-        .collect();
+    let mut found: Vec<_> = matching_edges(index, filter, list, kinds).collect();
     // Calls before type uses and references; within a kind by rank.
     found.sort_by(|a, b| {
         kind_order(a.kind())
@@ -942,30 +943,37 @@ fn relation(
     used: Option<u32>,
     indent: usize,
 ) {
-    let mut positions: HashMap<(u32, EdgeKind), usize> = HashMap::new();
-    let mut distinct: Vec<&EdgeRecord> = Vec::with_capacity(list.len());
-    for &edge in list {
-        let groups = index.derived.interface_groups();
-        if groups
-            .binary_search_by_key(&edge.node, |pair| pair[0])
-            .is_err()
-        {
-            distinct.push(edge);
-            continue;
-        }
-        let key = (index.derived.interface_canonical(edge.node), edge.kind());
-        if let Some(&position) = positions.get(&key) {
-            if edge.is_exact() && !distinct[position].is_exact() {
+    // Supertypes collapse across all parts of the owner. For other relations,
+    // only a proven group can collapse two physical declarations.
+    let supertypes = rel == "sup";
+    let mut distinct;
+    let list = if list.len() < 2 || (!supertypes && index.derived.interface_groups().is_empty()) {
+        list
+    } else {
+        let mut positions: HashMap<(u32, EdgeKind), usize> = HashMap::new();
+        distinct = Vec::with_capacity(list.len());
+        for &edge in list {
+            let canonical = match index.derived.interface_group(edge.node) {
+                Some(group) => group,
+                None if supertypes => edge.node,
+                None => {
+                    distinct.push(edge);
+                    continue;
+                }
+            };
+            let key = (canonical, edge.kind());
+            let position = *positions.entry(key).or_insert(distinct.len());
+            if position == distinct.len() {
+                distinct.push(edge);
+            } else if edge.is_exact() && !distinct[position].is_exact() {
                 distinct[position] = edge;
             }
-        } else {
-            positions.insert(key, distinct.len());
-            distinct.push(edge);
         }
-    }
-    for (shown, edge) in distinct.iter().enumerate() {
+        &distinct
+    };
+    for (shown, edge) in list.iter().enumerate() {
         if shown >= cap {
-            writer.skip(distinct.len() - shown);
+            writer.skip(list.len() - shown);
             break;
         }
         write_edge(
@@ -1512,32 +1520,33 @@ fn documents(index: &Index, filter: &Filter, writer: &mut Writer, node: u32, all
     if !matches!(index.node(node), Node::Symbol(_)) {
         return false;
     }
-    let mut sections = edges(
+    let sections = edges(
         index,
         filter,
         index.derived.incoming(node),
         &[EdgeKind::Mentions],
     );
-    sections.sort_by(|a, b| rank_of(index, b.node).total_cmp(&rank_of(index, a.node)));
     let cap = if all { usize::MAX } else { DOCUMENTS };
     relation(index, writer, ("<", "in"), &sections, cap, Some(node), 0);
     !sections.is_empty()
 }
 
 fn envs(index: &Index, filter: &Filter, writer: &mut Writer, node: u32, cap: usize) {
-    let sites: Vec<_> = index
-        .derived
-        .envs()
-        .iter()
-        .filter(|env| env.source == 0 || is_env_write(env.source))
-        .filter(|env| filter.includes(index, env.node))
-        .filter(|env| env.node == node)
-        .collect();
-    for (shown, env) in sites.iter().enumerate() {
-        if shown >= cap {
-            writer.skip(sites.len() - shown);
-            break;
+    let envs = index.derived.envs();
+    if envs.is_empty() || !filter.includes(index, node) {
+        return;
+    }
+    let mut shown = 0;
+    let mut skipped = 0;
+    for env in envs {
+        if env.node != node || (env.source != 0 && !is_env_write(env.source)) {
+            continue;
         }
+        if shown >= cap {
+            skipped += 1;
+            continue;
+        }
+        shown += 1;
         let name = index.string(env.name);
         let path = index.path_of(env.node);
         let write = is_env_write(env.source);
@@ -1555,5 +1564,8 @@ fn envs(index: &Index, filter: &Filter, writer: &mut Writer, node: u32, cap: usi
                 ("line", Value::Int(u64::from(env.line))),
             ],
         );
+    }
+    if skipped > 0 {
+        writer.skip(skipped);
     }
 }

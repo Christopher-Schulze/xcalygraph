@@ -370,9 +370,7 @@ fn step<'a>(
     exact: bool,
 ) -> Option<(u32, &'a EdgeRecord)> {
     let to = index.derived.interface_canonical(to);
-    let parts = index
-        .derived
-        .interface_parts(index.derived.interface_canonical(from));
+    let parts = index.derived.interface_parts(from);
     let edges = parts
         .filter(|&part| filter.includes(index, part))
         .flat_map(|part| {

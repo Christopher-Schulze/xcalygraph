@@ -740,28 +740,22 @@ fn search_terms(index: &Index, filter: &Filter, query: &str) -> Vec<Hit> {
         .collect();
     if !derived.interface_groups().is_empty() {
         let mut positions: HashMap<u32, usize> = HashMap::new();
-        let mut distinct: Vec<Hit> = Vec::with_capacity(hits.len());
-        for entry in hits {
-            let node = entry.node;
-            if derived
-                .interface_groups()
-                .binary_search_by_key(&node, |pair| pair[0])
-                .is_err()
-            {
-                distinct.push(entry);
-                continue;
-            }
-            let canonical = derived.interface_canonical(node);
-            if let Some(&position) = positions.get(&canonical) {
-                if entry.score > distinct[position].score {
-                    distinct[position] = entry;
+        let mut kept = 0;
+        for at in 0..hits.len() {
+            let entry = hits[at];
+            if let Some(canonical) = derived.interface_group(entry.node) {
+                let position = *positions.entry(canonical).or_insert(kept);
+                if position < kept {
+                    if entry.score > hits[position].score {
+                        hits[position] = entry;
+                    }
+                    continue;
                 }
-            } else {
-                positions.insert(canonical, distinct.len());
-                distinct.push(entry);
             }
+            hits[kept] = entry;
+            kept += 1;
         }
-        hits = distinct;
+        hits.truncate(kept);
     }
     // The final score floor does not depend on order; discard noise before sorting it.
     if let Some(top) = hits.iter().map(|hit| hit.score).max_by(f32::total_cmp) {

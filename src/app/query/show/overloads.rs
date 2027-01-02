@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use super::super::output::{Value, Writer};
 use super::super::{Filter, Index, Node};
 use super::{
-    EdgeDisplay, INCOMING, OUTGOING, SECTION_LINES, ShowOptions, TestLink, edges, rank_of,
+    EdgeDisplay, INCOMING, OUTGOING, SECTION_LINES, ShowOptions, TestLink, matching_edges, rank_of,
     tests_of, write_edge, write_tests,
 };
 
@@ -62,17 +62,28 @@ pub fn render(
         );
     }
     let own: HashSet<u32> = overloads.iter().copied().collect();
-    let mut users = Vec::new();
-    let mut used = Vec::new();
-    for &overload in overloads {
-        let incoming = edges(index, filter, index.derived.incoming(overload), &INCOMING);
-        users.extend(incoming.into_iter().map(|edge| (edge, overload)));
-        let outgoing = edges(index, filter, index.derived.outgoing(overload), &OUTGOING);
-        used.extend(outgoing.into_iter().map(|edge| (edge, overload)));
-    }
-    let unused = users.iter().all(|(edge, _)| own.contains(&edge.node));
-    for (marker, relation, mut found) in [("<", "in", users), (">", "out", used)] {
-        found.retain(|(edge, _)| !own.contains(&edge.node));
+    let mut unused = true;
+    let mut found = Vec::new();
+    for (marker, relation, kinds) in [
+        ("<", "in", INCOMING.as_slice()),
+        (">", "out", OUTGOING.as_slice()),
+    ] {
+        found.clear();
+        for &overload in overloads {
+            let list = if marker == "<" {
+                index.derived.incoming(overload)
+            } else {
+                index.derived.outgoing(overload)
+            };
+            for edge in matching_edges(index, filter, list, kinds) {
+                if !own.contains(&edge.node) {
+                    found.push((edge, overload));
+                }
+            }
+        }
+        if marker == "<" {
+            unused = found.is_empty();
+        }
         found.sort_by(|(a, _), (b, _)| {
             (super::kind_order(a.kind()).cmp(&super::kind_order(b.kind())))
                 .then(b.is_exact().cmp(&a.is_exact()))

@@ -1924,25 +1924,34 @@ impl Derived {
         self.slice(section::INTERFACE_GROUPS)
     }
 
-    /// Returns the logical identity of a physical interface declaration, or the node itself.
-    pub fn interface_canonical(&self, node: u32) -> u32 {
-        self.interface_groups()
+    /// A canonical declaration also belongs to its own group.
+    pub fn interface_group(&self, node: u32) -> Option<u32> {
+        let groups = self.interface_groups();
+        groups
             .binary_search_by_key(&node, |pair| pair[0])
             .ok()
-            .map_or(node, |position| self.interface_groups()[position][1])
+            .map(|position| groups[position][1])
+    }
+
+    /// Returns the logical identity of a physical interface declaration, or the node itself.
+    pub fn interface_canonical(&self, node: u32) -> u32 {
+        self.interface_group(node).unwrap_or(node)
     }
 
     /// Returns all physical declarations in the same proven group, including the given node.
     pub fn interface_parts(&self, node: u32) -> impl Iterator<Item = u32> + '_ {
-        let canonical = self.interface_canonical(node);
-        let groups = self.interface_groups();
-        let grouped = groups.binary_search_by_key(&node, |pair| pair[0]).is_ok();
-        let groups = if grouped { groups } else { &[] };
+        let group = self.interface_group(node);
+        let groups = if group.is_some() {
+            self.interface_groups()
+        } else {
+            &[]
+        };
+        let canonical = group.unwrap_or(node);
         groups
             .iter()
             .filter(move |pair| pair[1] == canonical)
             .map(|pair| pair[0])
-            .chain((!grouped).then_some(node))
+            .chain(group.is_none().then_some(node))
     }
 
     fn typescript_namespace_path(&self, symbol: &SymbolRecord) -> Option<Vec<String>> {

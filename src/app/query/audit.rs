@@ -855,13 +855,7 @@ fn unreferenced(index: &Index, filter: &Filter, owners: &HashMap<u32, u32>) -> U
         {
             continue;
         }
-        let canonical = index.derived.interface_canonical(node);
-        if (canonical != node
-            || index
-                .derived
-                .interface_groups()
-                .binary_search_by_key(&node, |pair| pair[0])
-                .is_ok())
+        if let Some(canonical) = index.derived.interface_group(node)
             && !seen_interfaces.insert(canonical)
         {
             continue;
