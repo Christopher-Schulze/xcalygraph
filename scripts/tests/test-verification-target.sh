@@ -152,13 +152,26 @@ with tempfile.TemporaryDirectory(prefix="verification-target.", dir=repo / ".cac
     link = output / "fedcba0987654321-parser.o"
     link.symlink_to(foreign)
     digest = hashlib.sha256(archive.read_bytes()).digest()
-    with (first_target / "debug/.cargo-lock").open("r+b") as native, lint_lock.open("r+b") as cross:
-        for handle in (native, cross):
+    release = first_target / "release"
+    release_output = release / output.relative_to(first_target / "debug")
+    shutil.copytree(output, release_output, symlinks=True)
+    runtime = release / "build/tree-sitter-0123456789abcdef/out"
+    runtime.mkdir(parents=True)
+    library = runtime / "1234567890abcdef-lib.o"
+    shutil.copyfile(parser, library)
+    subprocess.run(["ar", "rcs", runtime / "libtree-sitter.a", library], env=environment, check=True)
+    release_lock = release / ".cargo-lock"
+    shutil.copyfile(first_target / "debug/.cargo-lock", release_lock)
+    shutil.copytree(incremental, release / "incremental")
+    with ((first_target / "debug/.cargo-lock").open("r+b") as native,
+          lint_lock.open("r+b") as cross, release_lock.open("r+b") as production):
+        for handle in (native, cross, production):
             fcntl.flock(handle, fcntl.LOCK_EX)
         busy = subprocess.run([*reserve, impossible], env=derived_environment, capture_output=True, text=True)
         assert busy.returncode != 0 and "insufficient space" in busy.stderr, busy.stderr
         assert lint_previous.is_file() and previous.is_file()
         assert parser.is_file()
+        assert (release_output / parser.name).is_file() and library.is_file()
     (first_target / "tuning").symlink_to(second_target / "debug", target_is_directory=True)
     reclaimed = None
     if shutil.disk_usage(first_target).free >= 11 * 1024**3:
@@ -192,6 +205,11 @@ with tempfile.TemporaryDirectory(prefix="verification-target.", dir=repo / ".cac
     assert not parser.exists() and scanner.read_bytes().endswith(b"changed")
     assert link.is_symlink() and foreign.read_text() == "keep\n"
     assert hashlib.sha256(archive.read_bytes()).digest() == digest
+    assert not (release_output / parser.name).exists() and not library.exists()
+    assert (release_output / scanner.name).read_bytes() == scanner.read_bytes()
+    assert (release_output / link.name).is_symlink()
+    assert hashlib.sha256((release_output / archive.name).read_bytes()).digest() == digest
+    assert (release / "incremental" / previous.relative_to(incremental)).is_file()
     main = work / "main.c"
     main.write_text('long number(const char *);\nint main(void) { return number("2a") != 42; }\n')
     subprocess.run(["cc", main, archive, "-o", work / "parse"], env=environment, check=True)

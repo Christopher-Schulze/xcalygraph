@@ -40,10 +40,11 @@ def prune_archived_objects(build):
     removed = 0
     for package in build.glob("tree-sitter-*"):
         out = package / "out"
-        if (not re.fullmatch(r"tree-sitter-[\w-]+-[0-9a-f]{16}", package.name)
-                or package.is_symlink() or out.is_symlink() or not out.is_dir()):
+        package_name = re.fullmatch(r"tree-sitter(-[\w-]+)?-[0-9a-f]{16}", package.name)
+        if not package_name or package.is_symlink() or out.is_symlink() or not out.is_dir():
             continue
-        objects = [p for p in out.glob("*.o") if re.fullmatch(r"[0-9a-f]{16}-(parser|scanner)\.o", p.name)
+        names = r"[0-9a-f]{16}-(parser|scanner)\.o" if package_name[1] else r"[0-9a-f]{16}-lib\.o"
+        objects = [p for p in out.glob("*.o") if re.fullmatch(names, p.name)
                    and not p.is_symlink() and p.is_file() and p.stat().st_size]
         if not objects:
             continue
@@ -106,7 +107,7 @@ finished = sys.argv[3] == "finished"
 metadata_goal = needed + (256 * 1024**2 if finished else 0)
 candidates = []
 profile_locks = []
-for profile in ("debug", "tuning", "x86_64-unknown-linux-gnu/debug"):
+for profile in ("debug", "tuning", "release", "x86_64-unknown-linux-gnu/debug"):
     cache = target / profile / "incremental"
     # check-linux.sh adds a target triple above the profile directory.
     if cache.parent.parent.is_symlink() or cache.parent.is_symlink() or cache.is_symlink():
@@ -125,6 +126,8 @@ for profile in ("debug", "tuning", "x86_64-unknown-linux-gnu/debug"):
     if profile == "debug" and sys.platform == "darwin":
         prune_debug_objects(cache.parent)
     prune_archived_objects(cache.parent / "build")
+    if profile == "release":
+        continue
     pressure = shutil.disk_usage(target).free < metadata_goal
     if not cache.is_dir() or not (pressure or finished):
         continue
