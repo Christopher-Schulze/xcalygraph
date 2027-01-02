@@ -24,16 +24,13 @@ framework="$("${sdk}/dotnet" --version | cut -d. -f1).0"
 packs="$(find -L "${sdk}/packs" -type d -path "*.Ref/*/ref/net${framework}" | paste -sd: -)"
 export DOTNET_ROOT="${sdk}" DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_CLI_HOME="${REPO_ROOT}/.cache/markup-oracle/home"
 cd "${REPO_ROOT}"
-bash scripts/utils/check-build-space.sh
 
-dumper="$(cargo test --locked --bins --no-run --message-format=json 2>/dev/null | python3 -I -c '
-import json, sys
-found = [item["executable"] for item in map(json.loads, sys.stdin)
-         if item.get("executable") and item["target"]["name"] == "silphscope" and item["profile"]["test"]]
-print(found[0] if len(found) == 1 else "")')"
-[[ -x "${dumper}" ]] || { echo "measure-markup-oracle.sh: Cargo reported no test binary" >&2; exit 1; }
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  dumper="$(bash scripts/utils/build-edge-dumper.sh)"
+fi
 
-cargo build --locked --quiet
+bash scripts/utils/check-build-space.sh --profile debug
+binary="$(cargo build --locked --bin silphscope --message-format=json --quiet | bash scripts/utils/cargo-artifact.sh)"
 mkdir -p .cache/markup-oracle
 WORK="$(mktemp -d "${REPO_ROOT}/.cache/markup-oracle/run.XXXXXXXX")"
 readonly WORK
@@ -56,7 +53,7 @@ for corpus in "$@"; do
   "${sdk}/dotnet" "${WORK}/reader/out/markup-uses.dll" "${root}" "${name}.uses.tsv" "${name}.declarations.tsv" "${packs}"
   SILPHSCOPE_DUMP_ROOT="${root}" SILPHSCOPE_DUMP_FILE="${name}.edges.tsv" \
     "${dumper}" resolve::tests::precision_tools::dump_edges --ignored --exact >/dev/null
-  SILPHSCOPE_INDEX_DIR="${WORK}/index" python3 -I scripts/benchmarks/score-markup-members.py target/debug/silphscope \
+  SILPHSCOPE_INDEX_DIR="${WORK}/index" python3 -I scripts/benchmarks/score-markup-members.py "${binary}" \
     "${root}" "${name}.uses.tsv" "${LANGUAGE}" "${name}.fields.tsv"
   python3 -I scripts/benchmarks/score-markup.py "${LANGUAGE}" "${name}.uses.tsv" "${name}.edges.tsv" "${name}.fields.tsv" "${name}.incorrect.tsv" "${name}.missed.tsv"
 done

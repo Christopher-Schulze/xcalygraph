@@ -75,14 +75,7 @@ for language in "$@"; do
 done
 wanted=" ${*:-${known}} "
 
-dumper="$(cargo test --locked --bins --no-run --message-format=json 2>/dev/null | python3 -I -c '
-import json, sys
-found = [item["executable"] for item in map(json.loads, sys.stdin)
-         if item.get("executable") and item["target"]["name"] == "silphscope" and item["profile"]["test"]]
-print(found[0] if len(found) == 1 else "")')"
-[[ -x "${dumper}" ]] || { echo "measure-accuracy.sh: Cargo reported no test binary" >&2; exit 1; }
-
-[[ "${dumper}" == /* ]] || dumper="${REPO_ROOT}/${dumper}"
+dumper="$(bash scripts/utils/build-edge-dumper.sh)"
 work="$(mktemp -d "${TMPDIR:-/tmp}/silphscope-accuracy.XXXXXXXX")"
 trap 'rm -rf -- "${work}"' EXIT
 
@@ -113,11 +106,19 @@ measure() {
   case "$1" in
     *-lua-*|*-ocaml-*|*-ruby-*|*-swift-*) temporary="${work}/temporary"; mkdir -p "${temporary}" ;;
   esac
-  TMPDIR="${temporary}" bash "$@" > "${work}/reference.out" 2> "${work}/reference.err" ||
+  local script="$1"
+  # Text readers run in a fresh shell with our selected dumper. Invoked
+  # directly, each reader asks Cargo and ignores inherited paths.
+  if [[ "${measurement}" == text ]]; then
+    set -- bash -c 'dumper=$1; shift; source "$@"' measure-accuracy "${dumper}" "$@"
+  else
+    set -- bash "$@"
+  fi
+  TMPDIR="${temporary}" "$@" > "${work}/reference.out" 2> "${work}/reference.err" ||
     { tail -5 "${work}/reference.err" >&2; return 1; }
   evidence="$(sed -n 's/^evidence: //p' "${work}/reference.err" | tail -1)"
   [[ "${evidence}" == "${REPO_ROOT}"/.cache/*-oracle/run.* && -d "${evidence}" ]] ||
-    { echo "measure-accuracy.sh: $1 names no evidence" >&2; return 1; }
+    { echo "measure-accuracy.sh: ${script} names no evidence" >&2; return 1; }
 }
 
 # Counts and lists of the comparison with a compiler index.

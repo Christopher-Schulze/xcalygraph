@@ -21,14 +21,10 @@ root="$(cd "${root}" && /bin/pwd -P)"
 readonly root
 shift
 cd "${REPO_ROOT}"
-bash scripts/utils/check-build-space.sh
 
-dumper="$(cargo test --locked --bins --no-run --message-format=json 2>/dev/null | python3 -I -c '
-import json, sys
-found = [item["executable"] for item in map(json.loads, sys.stdin)
-         if item.get("executable") and item["target"]["name"] == "silphscope" and item["profile"]["test"]]
-print(found[0] if len(found) == 1 else "")')"
-[[ -x "${dumper}" ]] || { echo "measure-robot-oracle.sh: Cargo reported no test binary" >&2; exit 1; }
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  dumper="$(bash scripts/utils/build-edge-dumper.sh)"
+fi
 
 mkdir -p .cache/robot-oracle
 WORK="$(mktemp -d "${REPO_ROOT}/.cache/robot-oracle/run.XXXXXXXX")"
