@@ -5,3 +5,7 @@ rustc-wrapper = "scripts/utils/sccache.sh"
 
 [env]
 RUST_TEST_THREADS = "2"
+
+# Limit the scope of incremental recompilation without changing dependency builds or jobs.
+[profile.tuning.package.silphscope]
+codegen-units = 64
