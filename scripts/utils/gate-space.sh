@@ -68,6 +68,9 @@ def prune_debug_objects(debug):
 target = Path(sys.argv[1])
 needed = int(sys.argv[2]) * 1024
 finished = sys.argv[3] == "finished"
+# Free space can fall again between completion and the next disk check.
+# Only metadata-only debug units may pay for this optional margin.
+metadata_goal = needed + (256 * 1024**2 if finished else 0)
 candidates = []
 profile_locks = []
 for profile in ("debug", "tuning", "x86_64-unknown-linux-gnu/debug"):
@@ -88,7 +91,7 @@ for profile in ("debug", "tuning", "x86_64-unknown-linux-gnu/debug"):
         continue
     if profile == "debug" and sys.platform == "darwin":
         prune_debug_objects(cache.parent)
-    pressure = shutil.disk_usage(target).free < needed
+    pressure = shutil.disk_usage(target).free < metadata_goal
     if not cache.is_dir() or not (pressure or finished):
         continue
     for unit in cache.iterdir():
@@ -114,7 +117,8 @@ for profile in ("debug", "tuning", "x86_64-unknown-linux-gnu/debug"):
 
 for rank, _, session in sorted(candidates):
     # Object files can be hard-linked. Only actual free space counts.
-    if (rank != 0 or not finished) and shutil.disk_usage(target).free >= needed:
+    goal = metadata_goal if rank == 1 else needed
+    if (rank != 0 or not finished) and shutil.disk_usage(target).free >= goal:
         break
     unit = session.parent
     lock = unit / (session.name.rsplit("-", 1)[0] + ".lock")

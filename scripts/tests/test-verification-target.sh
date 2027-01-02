@@ -203,6 +203,18 @@ with tempfile.TemporaryDirectory(prefix="verification-target.", dir=repo / ".cac
                                 capture_output=True, text=True, check=True)
         assert result.stdout.strip() == "latest"
 
+        # A small drop just after the gate must not cost an entire rebuild. With only
+        # half the soft margin available, reclaim check data but keep compiled units.
+        subprocess.run(["df", "-h", "/"], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["cargo", "check", "--locked", "--jobs", "1"], cwd=second, env=second_env,
+                       capture_output=True, check=True)
+        check_unit, = set(other.iterdir()) - {current.parent.parent}
+        assert any(check_unit.glob("*/dep-graph.bin"))
+        margin = 128 * 1024
+        near_floor = str(shutil.disk_usage(second_target).free // 1024 - 10 * 1024**2 - margin)
+        subprocess.run([*reserve, near_floor, "finished"], env=second_env, check=True)
+        assert not check_unit.exists() and current.is_file()
+
     # Without another target the checkout's own one serves, also when an ordinary build made it.
     own_environment = {key: value for key, value in environment.items()
                        if key not in ("CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR")}
