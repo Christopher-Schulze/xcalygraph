@@ -31,7 +31,12 @@ pub fn exclusive_dir(label: &str) -> io::Result<PathBuf> {
 /// forks at that moment, and Linux then refuses to start the program ("Text file busy").
 pub fn place_program(source: &Path, target: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let output = Command::new("/bin/cp").arg(source).arg(target).output()?;
+    let mut copy = Command::new("/bin/cp");
+    // Keep an independent executable without rewriting every block on APFS.
+    if cfg!(target_os = "macos") {
+        copy.arg("-c");
+    }
+    let output = copy.arg(source).arg(target).output()?;
     if !output.status.success() {
         return Err(io::Error::other(
             String::from_utf8_lossy(&output.stderr).into_owned(),
@@ -43,6 +48,7 @@ pub fn place_program(source: &Path, target: &Path) -> io::Result<()> {
 /// Starts a test subprocess inside its fixture, without inherited product or Git overrides.
 pub fn command(program: impl AsRef<OsStr>, fixture: &Path) -> Command {
     let mut command = Command::new(program);
+    let cargo_target = fixture.join("cargo-target");
     for (name, _) in std::env::vars_os() {
         let name_text = name.to_string_lossy();
         if name_text.starts_with("GIT_")
@@ -67,7 +73,8 @@ pub fn command(program: impl AsRef<OsStr>, fixture: &Path) -> Command {
         .env("GOMAXPROCS", "1")
         .env("CARGO_BUILD_JOBS", "1")
         .env("RUST_TEST_THREADS", "1")
-        .env("CARGO_TARGET_DIR", fixture.join("cargo-target"));
+        .env("CARGO_TARGET_DIR", &cargo_target)
+        .env("CARGO_BUILD_BUILD_DIR", cargo_target);
     command
 }
 

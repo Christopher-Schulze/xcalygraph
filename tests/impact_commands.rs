@@ -257,6 +257,15 @@ fn nested_cargo_test_commands_use_manifests_and_run_multiple_tests() -> TestResu
         "{}",
         String::from_utf8_lossy(&output.stdout)
     );
+    // The gate also sets a separate intermediates directory. Neither Cargo
+    // fingerprints nor generated objects may escape this temporary project.
+    let fingerprints = fixture.0.join("cargo-target/debug/.fingerprint");
+    let mut found = false;
+    for entry in fs::read_dir(fingerprints)? {
+        let name = entry?.file_name();
+        found |= name.to_string_lossy().starts_with("storage-fixture-");
+    }
+    assert!(found, "missing local Cargo fingerprint for storage-fixture");
     Ok(())
 }
 
