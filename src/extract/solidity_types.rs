@@ -154,7 +154,7 @@ pub(super) fn add(text: &str, root: impl Syntax, parsed: &mut Parsed) {
             });
         }
     }
-    identities.sort_by_key(|identity| (identity.kind, identity.index));
+    identities.sort_by_key(crate::extract::order::identity_key);
     if !identities.is_empty() {
         facts.source_identities = Some(identities.into_boxed_slice());
     }

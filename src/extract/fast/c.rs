@@ -7268,7 +7268,7 @@ impl<'a> Skim<'a> {
             }
             refs.push(reference);
         }
-        source_identities.sort_unstable_by_key(|entry| (entry.kind, entry.index));
+        source_identities.sort_unstable_by_key(crate::extract::order::identity_key);
         let mut bindings: Vec<Binding> = Vec::with_capacity(self.bindings.len());
         for raw in std::mem::take(&mut self.bindings) {
             if raw.type_name.is_empty() {
@@ -7298,24 +7298,7 @@ impl<'a> Skim<'a> {
                 declared: true,
             });
         }
-        bindings.sort_by(|a, b| {
-            (
-                a.line,
-                &a.name,
-                &a.type_name,
-                a.scope,
-                a.value_byte,
-                a.declared,
-            )
-                .cmp(&(
-                    b.line,
-                    &b.name,
-                    &b.type_name,
-                    b.scope,
-                    b.value_byte,
-                    b.declared,
-                ))
-        });
+        bindings.sort_by(crate::extract::order::binding_without_visibility);
         bindings.dedup();
         let mut raw_fields = std::mem::take(&mut self.fields);
         raw_fields.sort_by_key(|field| field.position);
@@ -7352,9 +7335,7 @@ impl<'a> Skim<'a> {
                 access: EnvAccess::Read,
             })
             .collect();
-        envs.sort_by(|a, b| {
-            (a.line, &a.name, a.scope, a.access).cmp(&(b.line, &b.name, b.scope, b.access))
-        });
+        envs.sort_by(crate::extract::order::environment);
         let mut imports = std::mem::take(&mut self.written.imports);
         engine::sort_imports(&mut imports);
         Parsed {

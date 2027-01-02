@@ -268,6 +268,6 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
             identity: modules_given,
         }),
     }
-    known.sort_by_key(|identity| (identity.kind, identity.index));
+    known.sort_by_key(crate::extract::order::identity_key);
     facts.source_identities = Some(known.into_boxed_slice());
 }

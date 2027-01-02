@@ -615,16 +615,7 @@ fn on_deep_stack(read: impl FnOnce() -> Parsed + Send) -> Option<Parsed> {
 
 /// The one order of imports on both routes.
 pub(super) fn sort_imports(imports: &mut [Import]) {
-    imports.sort_by(|a, b| {
-        (a.line, &a.spec, &a.names, &a.alias, a.reexport, a.type_only).cmp(&(
-            b.line,
-            &b.spec,
-            &b.names,
-            &b.alias,
-            b.reexport,
-            b.type_only,
-        ))
-    });
+    imports.sort_by(crate::extract::order::import);
 }
 
 /// Reads a C-family or C# file with the first branch of each condition alone, where an `#if` that
@@ -2758,7 +2749,7 @@ fn collect(
             &mut parsed.facts.imports,
             &mut identities,
         );
-        identities.sort_by_key(|item| (item.kind, item.index));
+        identities.sort_by_key(crate::extract::order::identity_key);
         parsed.facts.source_identities =
             (!identities.is_empty()).then(|| identities.into_boxed_slice());
     }
@@ -2806,7 +2797,7 @@ fn collect(
                     .take()
                     .map_or_else(Vec::new, |items| items.into_vec());
                 identities.push(identity);
-                identities.sort_by_key(|item| (item.kind, item.index));
+                identities.sort_by_key(crate::extract::order::identity_key);
                 parsed.facts.source_identities = Some(identities.into_boxed_slice());
             }
         }
@@ -2825,7 +2816,7 @@ fn collect(
             .take()
             .map_or_else(Vec::new, |items| items.into_vec());
         identities.push(values);
-        identities.sort_by_key(|item| (item.kind, item.index));
+        identities.sort_by_key(crate::extract::order::identity_key);
         parsed.facts.source_identities = Some(identities.into_boxed_slice());
     }
     #[cfg(feature = "lang-typescript")]
@@ -2908,7 +2899,7 @@ fn collect(
                 identity: "complex".to_owned(),
             });
         }
-        identities.sort_unstable_by_key(|identity| (identity.kind, identity.index));
+        identities.sort_unstable_by_key(crate::extract::order::identity_key);
         parsed.facts.source_identities = Some(identities.into_boxed_slice());
     }
     parsed.facts.doc = doc;
@@ -4383,7 +4374,7 @@ fn assemble(assembly: Assembly) -> Parsed {
             super::lang::typescript::interface_groups(&symbols, &source_identities, &nodes, source);
         source_identities.extend(groups);
     }
-    source_identities.sort_unstable_by_key(|identity| (identity.kind, identity.index));
+    source_identities.sort_unstable_by_key(crate::extract::order::identity_key);
     let source_identities =
         (!source_identities.is_empty()).then(|| source_identities.into_boxed_slice());
     // A reassignment counts only beside a declaration of the same name in its scope; one of an
@@ -4519,26 +4510,7 @@ fn assemble(assembly: Assembly) -> Parsed {
             });
         }
     }
-    facts_bindings.sort_by(|a, b| {
-        (
-            a.line,
-            &a.name,
-            &a.type_name,
-            a.scope,
-            a.visibility.as_ref().map(|range| (range.start, range.end)),
-            a.value_byte,
-            a.declared,
-        )
-            .cmp(&(
-                b.line,
-                &b.name,
-                &b.type_name,
-                b.scope,
-                b.visibility.as_ref().map(|range| (range.start, range.end)),
-                b.value_byte,
-                b.declared,
-            ))
-    });
+    facts_bindings.sort_by(crate::extract::order::binding);
     facts_bindings.dedup();
     let mut grouped: Vec<Fields> = Vec::new();
     let mut raw_fields: Vec<RawField> = fields.into_values().collect();
@@ -4652,9 +4624,7 @@ fn assemble(assembly: Assembly) -> Parsed {
             },
         });
     }
-    facts_envs.sort_by(|a, b| {
-        (a.line, &a.name, a.scope, a.access).cmp(&(b.line, &b.name, b.scope, b.access))
-    });
+    facts_envs.sort_by(crate::extract::order::environment);
     let spans = if ranges.len() == symbols.len() {
         ranges
     } else {

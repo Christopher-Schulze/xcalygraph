@@ -170,7 +170,7 @@ pub(super) fn extract(text: &str) -> super::engine::Parsed {
             });
         }
     }
-    identities.sort_by_key(|identity| (identity.kind, identity.index));
+    identities.sort_by_key(crate::extract::order::identity_key);
     if !identities.is_empty() {
         parsed.facts.source_identities = Some(identities.into_boxed_slice());
     }

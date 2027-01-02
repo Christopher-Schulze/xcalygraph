@@ -8077,7 +8077,7 @@ impl<'a> Skim<'a> {
                 });
             }
         }
-        source_identities.sort_unstable_by_key(|identity| (identity.kind, identity.index));
+        source_identities.sort_unstable_by_key(crate::extract::order::identity_key);
         let source_identities =
             (!source_identities.is_empty()).then(|| source_identities.into_boxed_slice());
         Some(Parsed {
@@ -8705,26 +8705,7 @@ impl<'a> Skim<'a> {
                 });
             }
         }
-        facts_bindings.sort_by(|a, b| {
-            (
-                a.line,
-                &a.name,
-                &a.type_name,
-                a.scope,
-                a.visibility.as_ref().map(|range| (range.start, range.end)),
-                a.value_byte,
-                a.declared,
-            )
-                .cmp(&(
-                    b.line,
-                    &b.name,
-                    &b.type_name,
-                    b.scope,
-                    b.visibility.as_ref().map(|range| (range.start, range.end)),
-                    b.value_byte,
-                    b.declared,
-                ))
-        });
+        facts_bindings.sort_by(crate::extract::order::binding);
         facts_bindings.dedup();
         facts_bindings
     }
@@ -8805,9 +8786,7 @@ impl<'a> Skim<'a> {
                 },
             });
         }
-        facts_envs.sort_by(|a, b| {
-            (a.line, &a.name, a.scope, a.access).cmp(&(b.line, &b.name, b.scope, b.access))
-        });
+        facts_envs.sort_by(crate::extract::order::environment);
         facts_envs
     }
 }

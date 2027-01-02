@@ -352,7 +352,7 @@ fn merge_facts(document: &mut Facts, script: &mut Facts, line_offset: u32, byte_
             identities.push(identity);
         }
     }
-    identities.sort_unstable_by_key(|item| (item.kind, item.index));
+    identities.sort_unstable_by_key(crate::extract::order::identity_key);
     document.source_identities = (!identities.is_empty()).then(|| identities.into_boxed_slice());
     for symbol in &mut script.symbols {
         symbol.line = symbol.line.saturating_add(line_offset);

@@ -103,7 +103,7 @@ pub(super) fn add(language: FileType, text: &str, facts: &mut Facts) {
             identity: lines,
         }),
     }
-    identities.sort_by_key(|identity| (identity.kind, identity.index));
+    identities.sort_by_key(crate::extract::order::identity_key);
     facts.source_identities = Some(identities.into_boxed_slice());
 }
 

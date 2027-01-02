@@ -191,7 +191,7 @@ fn add_data(facts: &mut Facts, lines: Vec<String>) {
         index: 0,
         identity: lines.join("\n"),
     });
-    identities.sort_by_key(|identity| (identity.kind, identity.index));
+    identities.sort_by_key(crate::extract::order::identity_key);
     facts.source_identities = Some(identities.into_boxed_slice());
 }
 

@@ -431,7 +431,7 @@ pub(crate) fn global_augmentation_evidence(
             return GlobalAugmentationEvidence::Unproven;
         }
     }
-    identities.sort_unstable_by_key(|identity| (identity.kind, identity.index));
+    identities.sort_unstable_by_key(crate::extract::order::identity_key);
     GlobalAugmentationEvidence::Complete(identities)
 }
 

@@ -135,7 +135,7 @@ pub(super) fn bind<'t>(
             });
         }
     }
-    identities.sort_by_key(|identity| (identity.kind, identity.index));
+    identities.sort_by_key(crate::extract::order::identity_key);
     if !identities.is_empty() {
         facts.source_identities = Some(identities.into_boxed_slice());
     }
@@ -227,16 +227,7 @@ fn add_uses(text: &str, uses: &[Use], parsed: &mut Parsed) {
         });
     }
     if added {
-        parsed.facts.refs.sort_by(|a, b| {
-            (a.line, &a.name, a.kind, &a.qualifier, a.scope, a.byte).cmp(&(
-                b.line,
-                &b.name,
-                b.kind,
-                &b.qualifier,
-                b.scope,
-                b.byte,
-            ))
-        });
+        parsed.facts.refs.sort_by(crate::extract::order::reference);
     }
 }
 

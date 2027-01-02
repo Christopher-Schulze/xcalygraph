@@ -242,7 +242,7 @@ pub(super) fn add(source: &[u8], spans: &Spans, facts: &mut Facts) {
         }
     }
     if !identities.is_empty() {
-        identities.sort_unstable_by_key(|item| (item.kind, item.index));
+        identities.sort_unstable_by_key(crate::extract::order::identity_key);
         facts.source_identities = Some(identities.into_boxed_slice());
     }
 }

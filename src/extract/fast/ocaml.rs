@@ -3539,16 +3539,7 @@ impl Skim<'_> {
                 arity: NO_ARITY,
             });
         }
-        refs.sort_by(|a, b| {
-            (a.line, &a.name, a.kind, &a.qualifier, a.scope, a.byte).cmp(&(
-                b.line,
-                &b.name,
-                b.kind,
-                &b.qualifier,
-                b.scope,
-                b.byte,
-            ))
-        });
+        refs.sort_by(crate::extract::order::reference);
         let mut envs: Vec<EnvRead> = self
             .envs
             .iter()
@@ -3563,9 +3554,7 @@ impl Skim<'_> {
             })
             .filter(|read| !read.name.is_empty())
             .collect();
-        envs.sort_by(|a, b| {
-            (a.line, &a.name, a.scope, a.access).cmp(&(b.line, &b.name, b.scope, b.access))
-        });
+        envs.sort_by(crate::extract::order::environment);
         let mut imports = std::mem::take(&mut self.imports);
         engine::sort_imports(&mut imports);
         Parsed {

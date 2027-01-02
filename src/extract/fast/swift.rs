@@ -684,7 +684,7 @@ impl<'a> Skim<'a> {
                 });
             }
         }
-        source_identities.sort_unstable_by_key(|entry| (entry.kind, entry.index));
+        source_identities.sort_unstable_by_key(crate::extract::order::identity_key);
         let refs: Vec<Ref> = refs.into_iter().map(|(reference, _)| reference).collect();
         let mut bindings: Vec<crate::domain::facts::Binding> = Vec::new();
         for raw in &self.bindings {
@@ -717,26 +717,7 @@ impl<'a> Skim<'a> {
                 declared: raw.declared,
             });
         }
-        bindings.sort_by(|a, b| {
-            (
-                a.line,
-                &a.name,
-                &a.type_name,
-                a.scope,
-                a.visibility.as_ref().map(|range| (range.start, range.end)),
-                a.value_byte,
-                a.declared,
-            )
-                .cmp(&(
-                    b.line,
-                    &b.name,
-                    &b.type_name,
-                    b.scope,
-                    b.visibility.as_ref().map(|range| (range.start, range.end)),
-                    b.value_byte,
-                    b.declared,
-                ))
-        });
+        bindings.sort_by(crate::extract::order::binding);
         bindings.dedup();
         let mut raw_fields: Vec<&RawField> = self.fields.iter().collect();
         raw_fields.sort_by_key(|field| field.position);
@@ -767,16 +748,7 @@ impl<'a> Skim<'a> {
             }
         }
         let mut imports = std::mem::take(&mut self.imports);
-        imports.sort_by(|a, b| {
-            (a.line, &a.spec, &a.names, &a.alias, a.reexport, a.type_only).cmp(&(
-                b.line,
-                &b.spec,
-                &b.names,
-                &b.alias,
-                b.reexport,
-                b.type_only,
-            ))
-        });
+        imports.sort_by(crate::extract::order::import);
         Parsed {
             facts: Facts {
                 doc: self.file_doc(),

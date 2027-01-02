@@ -1857,7 +1857,7 @@ impl Words<'_> {
             index: 0,
             identity: lines,
         });
-        identities.sort_by_key(|identity| (identity.kind, identity.index));
+        identities.sort_by_key(crate::extract::order::identity_key);
         facts.source_identities = Some(identities.into_boxed_slice());
     }
 
@@ -3302,7 +3302,7 @@ fn share_items(facts: &mut Facts, elements: &Elements) {
         index: 0,
         identity: lines.concat(),
     });
-    identities.sort_by_key(|identity| (identity.kind, identity.index));
+    identities.sort_by_key(crate::extract::order::identity_key);
     facts.source_identities = Some(identities.into_boxed_slice());
 }
 

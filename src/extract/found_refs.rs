@@ -56,15 +56,6 @@ pub(super) fn add(text: &str, mut found: Vec<Found>, parsed: &mut Parsed) {
         });
     }
     if parsed.facts.refs.len() > before {
-        parsed.facts.refs.sort_by(|a, b| {
-            (a.line, &a.name, a.kind, &a.qualifier, a.scope, a.byte).cmp(&(
-                b.line,
-                &b.name,
-                b.kind,
-                &b.qualifier,
-                b.scope,
-                b.byte,
-            ))
-        });
+        parsed.facts.refs.sort_by(crate::extract::order::reference);
     }
 }

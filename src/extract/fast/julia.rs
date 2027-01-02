@@ -2525,15 +2525,7 @@ fn assemble(
             declared: true,
         })
         .collect();
-    bindings.sort_by(|a, b| {
-        (a.line, &a.name, &a.type_name, a.scope, a.value_byte).cmp(&(
-            b.line,
-            &b.name,
-            &b.type_name,
-            b.scope,
-            b.value_byte,
-        ))
-    });
+    bindings.sort_by(crate::extract::order::binding_by_value);
     let mut imports: Vec<Import> = read
         .imports
         .iter()
@@ -2558,9 +2550,7 @@ fn assemble(
         })
         .filter(|env| !env.name.is_empty())
         .collect();
-    envs.sort_by(|a, b| {
-        (a.line, &a.name, a.scope, a.access).cmp(&(b.line, &b.name, b.scope, b.access))
-    });
+    envs.sort_by(crate::extract::order::environment);
     Parsed {
         facts: Facts {
             doc: flat_tree::file_documentation(text, comments),

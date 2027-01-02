@@ -161,6 +161,7 @@ mod messages;
 mod narrowing;
 #[cfg(feature = "lang-ocaml")]
 mod ocaml_scopes;
+mod order;
 mod outside_names;
 mod paired;
 #[cfg(test)]
@@ -302,7 +303,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 421;
+const EXTRACTION_VERSION: u32 = 422;
 
 /// Keeps the whole parameter lists of functions whose signature is cut. A build with none of the
 /// languages that read arguments leaves them out.
@@ -361,7 +362,7 @@ fn sort_bindings(facts: &mut Facts) {
         }
     }
     if let Some(identities) = &mut facts.source_identities {
-        identities.sort_by_key(|identity| (identity.kind, identity.index));
+        identities.sort_by_key(crate::extract::order::identity_key);
     }
     facts.bindings.sort_by_key(|binding| binding.line);
 }
@@ -844,7 +845,7 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
             index: 0,
             identity: marks,
         });
-        identities.sort_by_key(|identity| (identity.kind, identity.index));
+        identities.sort_by_key(crate::extract::order::identity_key);
         facts.source_identities = Some(identities.into_boxed_slice());
     }
     #[cfg(feature = "lang-python")]
@@ -1368,7 +1369,7 @@ fn push_identity(facts: &mut Facts, identity: crate::domain::facts::SourceIdenti
         .take()
         .map_or_else(Vec::new, |items| items.into_vec());
     identities.push(identity);
-    identities.sort_unstable_by_key(|identity| (identity.kind, identity.index));
+    identities.sort_unstable_by_key(crate::extract::order::identity_key);
     facts.source_identities = Some(identities.into_boxed_slice());
 }
 

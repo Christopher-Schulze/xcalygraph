@@ -3303,39 +3303,11 @@ impl<'a> Skim<'a> {
                 ))
         });
         let facts_refs: Vec<Ref> = rows.into_iter().map(|(reference, _)| reference).collect();
-        imports.sort_by(|a, b| {
-            (a.line, &a.spec, &a.names, &a.alias, a.reexport, a.type_only).cmp(&(
-                b.line,
-                &b.spec,
-                &b.names,
-                &b.alias,
-                b.reexport,
-                b.type_only,
-            ))
-        });
+        imports.sort_by(crate::extract::order::import);
         let mut facts_bindings = bindings_of(bindings, &facts_refs, |position| {
             scope_of(position).and_then(|scope| u32::try_from(scope).ok())
         });
-        facts_bindings.sort_by(|a, b| {
-            (
-                a.line,
-                &a.name,
-                &a.type_name,
-                a.scope,
-                a.visibility.as_ref().map(|range| (range.start, range.end)),
-                a.value_byte,
-                a.declared,
-            )
-                .cmp(&(
-                    b.line,
-                    &b.name,
-                    &b.type_name,
-                    b.scope,
-                    b.visibility.as_ref().map(|range| (range.start, range.end)),
-                    b.value_byte,
-                    b.declared,
-                ))
-        });
+        facts_bindings.sort_by(crate::extract::order::binding);
         facts_bindings.dedup();
         let mut grouped: Vec<Fields> = Vec::new();
         let mut raw_fields = fields;
@@ -3375,9 +3347,7 @@ impl<'a> Skim<'a> {
                 access: EnvAccess::Read,
             });
         }
-        facts_envs.sort_by(|a, b| {
-            (a.line, &a.name, a.scope, a.access).cmp(&(b.line, &b.name, b.scope, b.access))
-        });
+        facts_envs.sort_by(crate::extract::order::environment);
         Parsed {
             facts: Facts {
                 package: Some(package.unwrap_or_default()),

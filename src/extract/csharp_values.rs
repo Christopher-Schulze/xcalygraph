@@ -343,9 +343,7 @@ impl<'t> Words<'t> {
             });
         }
         if facts.envs.len() > known {
-            facts.envs.sort_by(|a, b| {
-                (a.line, &a.name, a.scope, a.access).cmp(&(b.line, &b.name, b.scope, b.access))
-            });
+            facts.envs.sort_by(crate::extract::order::environment);
         }
     }
 

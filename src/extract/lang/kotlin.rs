@@ -229,26 +229,7 @@ pub(crate) fn receiver_lambda_bindings(source: &[u8], facts: &mut Facts) {
         return;
     }
     facts.bindings.extend(found);
-    facts.bindings.sort_by(|a, b| {
-        (
-            a.line,
-            &a.name,
-            &a.type_name,
-            a.scope,
-            a.visibility.as_ref().map(|range| (range.start, range.end)),
-            a.value_byte,
-            a.declared,
-        )
-            .cmp(&(
-                b.line,
-                &b.name,
-                &b.type_name,
-                b.scope,
-                b.visibility.as_ref().map(|range| (range.start, range.end)),
-                b.value_byte,
-                b.declared,
-            ))
-    });
+    facts.bindings.sort_by(crate::extract::order::binding);
     facts.bindings.dedup();
 }
 

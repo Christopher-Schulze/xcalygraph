@@ -739,7 +739,7 @@ impl<'s> Reader<'s> {
                 index: 0,
                 identity: lines.join("\n"),
             });
-            all.sort_by_key(|identity| (identity.kind, identity.index));
+            all.sort_by_key(crate::extract::order::identity_key);
             facts.source_identities = Some(all.into_boxed_slice());
         }
     }

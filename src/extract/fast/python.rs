@@ -6324,29 +6324,11 @@ impl<'a> Parser<'a> {
                 arity: entry.arity,
             })
             .collect();
-        refs.sort_by(|a, b| {
-            (a.line, &a.name, a.kind, &a.qualifier, a.scope, a.byte).cmp(&(
-                b.line,
-                &b.name,
-                b.kind,
-                &b.qualifier,
-                b.scope,
-                b.byte,
-            ))
-        });
+        refs.sort_by(crate::extract::order::reference);
 
         // --- imports ---
         let mut facts_imports = std::mem::take(&mut self.imports);
-        facts_imports.sort_by(|a, b| {
-            (a.line, &a.spec, &a.names, &a.alias, a.reexport, a.type_only).cmp(&(
-                b.line,
-                &b.spec,
-                &b.names,
-                &b.alias,
-                b.reexport,
-                b.type_only,
-            ))
-        });
+        facts_imports.sort_by(crate::extract::order::import);
 
         // --- bindings ---
         let mut raw_bindings = std::mem::take(&mut self.bindings);
@@ -6390,26 +6372,7 @@ impl<'a> Parser<'a> {
                 });
             }
         }
-        facts_bindings.sort_by(|a, b| {
-            (
-                a.line,
-                &a.name,
-                &a.type_name,
-                a.scope,
-                a.visibility.as_ref().map(|range| (range.start, range.end)),
-                a.value_byte,
-                a.declared,
-            )
-                .cmp(&(
-                    b.line,
-                    &b.name,
-                    &b.type_name,
-                    b.scope,
-                    b.visibility.as_ref().map(|range| (range.start, range.end)),
-                    b.value_byte,
-                    b.declared,
-                ))
-        });
+        facts_bindings.sort_by(crate::extract::order::binding);
         facts_bindings.dedup();
 
         // --- fields grouping ---
@@ -6453,9 +6416,7 @@ impl<'a> Parser<'a> {
                 access: EnvAccess::Read,
             });
         }
-        facts_envs.sort_by(|a, b| {
-            (a.line, &a.name, a.scope, a.access).cmp(&(b.line, &b.name, b.scope, b.access))
-        });
+        facts_envs.sort_by(crate::extract::order::environment);
 
         let mut facts = crate::domain::facts::Facts {
             symbols,
@@ -6484,7 +6445,7 @@ impl<'a> Parser<'a> {
                     });
                 }
             }
-            collect_ids.sort_unstable_by_key(|item| (item.kind, item.index));
+            collect_ids.sort_unstable_by_key(crate::extract::order::identity_key);
             if !collect_ids.is_empty() {
                 facts.source_identities = Some(collect_ids.into_boxed_slice());
             }
@@ -6505,7 +6466,7 @@ impl<'a> Parser<'a> {
                     });
                 }
             }
-            ids.sort_unstable_by_key(|item| (item.kind, item.index));
+            ids.sort_unstable_by_key(crate::extract::order::identity_key);
             ids.dedup_by_key(|item| (item.kind, item.index));
             if !ids.is_empty() {
                 facts.source_identities = Some(ids.into_boxed_slice());
@@ -7122,7 +7083,7 @@ impl<'a> Parser<'a> {
         if identities.is_empty() {
             parsed.facts.source_identities = None;
         } else {
-            identities.sort_unstable_by_key(|identity| (identity.kind, identity.index));
+            identities.sort_unstable_by_key(crate::extract::order::identity_key);
             identities.dedup_by_key(|identity| (identity.kind, identity.index));
             parsed.facts.source_identities = Some(identities.into_boxed_slice());
         }

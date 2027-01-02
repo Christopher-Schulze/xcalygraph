@@ -45,7 +45,7 @@ impl Lines {
                 });
             }
         }
-        identities.sort_by_key(|identity| (identity.kind, identity.index));
+        identities.sort_by_key(crate::extract::order::identity_key);
         facts.source_identities = (!identities.is_empty()).then(|| identities.into_boxed_slice());
     }
 }

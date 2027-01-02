@@ -2575,16 +2575,7 @@ impl<'a> Skim<'a> {
                 arity: raw.arity,
             })
             .collect();
-        refs.sort_by(|a, b| {
-            (a.line, &a.name, a.kind, &a.qualifier, a.scope, a.byte).cmp(&(
-                b.line,
-                &b.name,
-                b.kind,
-                &b.qualifier,
-                b.scope,
-                b.byte,
-            ))
-        });
+        refs.sort_by(crate::extract::order::reference);
         let mut bindings: Vec<Binding> =
             Vec::with_capacity(self.bindings.len() + self.returns.len());
         for raw in std::mem::take(&mut self.bindings) {
@@ -2616,15 +2607,7 @@ impl<'a> Skim<'a> {
                 declared: true,
             });
         }
-        bindings.sort_by(|a, b| {
-            (a.line, &a.name, &a.type_name, a.scope, a.value_byte).cmp(&(
-                b.line,
-                &b.name,
-                &b.type_name,
-                b.scope,
-                b.value_byte,
-            ))
-        });
+        bindings.sort_by(crate::extract::order::binding_by_value);
         bindings.dedup();
         let fields = self.owned_fields(&symbols, scope_of);
         let mut envs: Vec<EnvRead> = std::mem::take(&mut self.envs)

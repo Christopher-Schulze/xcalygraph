@@ -3883,16 +3883,7 @@ impl<'a> Skim<'a> {
                 arity: raw.arity,
             })
             .collect();
-        refs.sort_by(|a, b| {
-            (a.line, &a.name, a.kind, &a.qualifier, a.scope, a.byte).cmp(&(
-                b.line,
-                &b.name,
-                b.kind,
-                &b.qualifier,
-                b.scope,
-                b.byte,
-            ))
-        });
+        refs.sort_by(crate::extract::order::reference);
         let mut bindings: Vec<Binding> = Vec::with_capacity(self.bindings.len());
         for raw in std::mem::take(&mut self.bindings) {
             if raw.type_name.is_empty() {
@@ -3922,24 +3913,7 @@ impl<'a> Skim<'a> {
                 declared: true,
             });
         }
-        bindings.sort_by(|a, b| {
-            (
-                a.line,
-                &a.name,
-                &a.type_name,
-                a.scope,
-                a.value_byte,
-                a.declared,
-            )
-                .cmp(&(
-                    b.line,
-                    &b.name,
-                    &b.type_name,
-                    b.scope,
-                    b.value_byte,
-                    b.declared,
-                ))
-        });
+        bindings.sort_by(crate::extract::order::binding_without_visibility);
         bindings.dedup();
         let mut raw_fields = std::mem::take(&mut self.fields);
         raw_fields.sort_by_key(|field| field.position);
@@ -3976,9 +3950,7 @@ impl<'a> Skim<'a> {
                 access: EnvAccess::Read,
             })
             .collect();
-        envs.sort_by(|a, b| {
-            (a.line, &a.name, a.scope, a.access).cmp(&(b.line, &b.name, b.scope, b.access))
-        });
+        envs.sort_by(crate::extract::order::environment);
         let mut imports = std::mem::take(&mut self.imports);
         engine::sort_imports(&mut imports);
         engine::mark_local_exports(&imports, &mut symbols);

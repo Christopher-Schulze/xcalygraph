@@ -1448,16 +1448,7 @@ impl<'a> Skim<'a> {
         });
         let facts_refs: Vec<Ref> = rows.into_iter().map(|(reference, _)| reference).collect();
         let mut imports = std::mem::take(&mut self.imports);
-        imports.sort_by(|a, b| {
-            (a.line, &a.spec, &a.names, &a.alias, a.reexport, a.type_only).cmp(&(
-                b.line,
-                &b.spec,
-                &b.names,
-                &b.alias,
-                b.reexport,
-                b.type_only,
-            ))
-        });
+        imports.sort_by(crate::extract::order::import);
         let mut facts_envs: Vec<EnvRead> = Vec::new();
         for env in &self.envs {
             if env.text.is_empty() {
@@ -1470,9 +1461,7 @@ impl<'a> Skim<'a> {
                 access: EnvAccess::Read,
             });
         }
-        facts_envs.sort_by(|a, b| {
-            (a.line, &a.name, a.scope, a.access).cmp(&(b.line, &b.name, b.scope, b.access))
-        });
+        facts_envs.sort_by(crate::extract::order::environment);
         let doc = self.file_doc();
         let mut spans = ranges;
         spans.sort_unstable();

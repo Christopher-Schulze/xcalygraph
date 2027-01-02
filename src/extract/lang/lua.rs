@@ -810,7 +810,7 @@ impl<'a> Scopes<'a> {
                 });
             }
         }
-        known.sort_by_key(|identity| (identity.kind, identity.index));
+        known.sort_by_key(crate::extract::order::identity_key);
         *identities = Some(known.into_boxed_slice());
     }
 

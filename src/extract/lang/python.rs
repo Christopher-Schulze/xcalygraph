@@ -681,7 +681,7 @@ pub(in crate::extract) fn post_parse(
         &context_attribute_writes,
         &mut identities,
     );
-    identities.sort_unstable_by_key(|identity| (identity.kind, identity.index));
+    identities.sort_unstable_by_key(crate::extract::order::identity_key);
     identities.dedup_by_key(|identity| (identity.kind, identity.index));
     parsed.facts.source_identities =
         (!identities.is_empty()).then(|| identities.into_boxed_slice());

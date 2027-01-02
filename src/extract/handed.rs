@@ -56,7 +56,7 @@ impl Handed {
             .unwrap_or_default()
             .into_vec();
         identities.push(identity);
-        identities.sort_by_key(|item| (item.kind, item.index));
+        identities.sort_by_key(crate::extract::order::identity_key);
         facts.source_identities = Some(identities.into_boxed_slice());
     }
 }

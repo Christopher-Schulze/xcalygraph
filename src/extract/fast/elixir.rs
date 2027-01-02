@@ -1364,16 +1364,7 @@ fn assemble(
             arity: raw.arity,
         });
     }
-    refs.sort_by(|a, b| {
-        (a.line, &a.name, a.kind, &a.qualifier, a.scope, a.byte).cmp(&(
-            b.line,
-            &b.name,
-            b.kind,
-            &b.qualifier,
-            b.scope,
-            b.byte,
-        ))
-    });
+    refs.sort_by(crate::extract::order::reference);
     let mut imports: Vec<Import> = read
         .imports
         .iter()
@@ -1401,9 +1392,7 @@ fn assemble(
         })
         .filter(|env| !env.name.is_empty())
         .collect();
-    envs.sort_by(|a, b| {
-        (a.line, &a.name, a.scope, a.access).cmp(&(b.line, &b.name, b.scope, b.access))
-    });
+    envs.sort_by(crate::extract::order::environment);
     Parsed {
         facts: Facts {
             doc: flat_tree::file_documentation(text, comments),

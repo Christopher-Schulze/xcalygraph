@@ -2356,16 +2356,7 @@ impl Skim<'_> {
                 ))
         });
         let facts_refs: Vec<Ref> = rows.into_iter().map(|(reference, _)| reference).collect();
-        self.imports.sort_by(|a, b| {
-            (a.line, &a.spec, &a.names, &a.alias, a.reexport, a.type_only).cmp(&(
-                b.line,
-                &b.spec,
-                &b.names,
-                &b.alias,
-                b.reexport,
-                b.type_only,
-            ))
-        });
+        self.imports.sort_by(crate::extract::order::import);
         let mut facts_bindings: Vec<Binding> =
             Vec::with_capacity(self.bindings.len() + self.returns.len());
         for (position, type_name) in &self.returns {
@@ -2406,26 +2397,7 @@ impl Skim<'_> {
                 declared: binding.declared,
             });
         }
-        facts_bindings.sort_by(|a, b| {
-            (
-                a.line,
-                &a.name,
-                &a.type_name,
-                a.scope,
-                a.visibility.as_ref().map(|range| (range.start, range.end)),
-                a.value_byte,
-                a.declared,
-            )
-                .cmp(&(
-                    b.line,
-                    &b.name,
-                    &b.type_name,
-                    b.scope,
-                    b.visibility.as_ref().map(|range| (range.start, range.end)),
-                    b.value_byte,
-                    b.declared,
-                ))
-        });
+        facts_bindings.sort_by(crate::extract::order::binding);
         facts_bindings.dedup();
         let mut grouped: Vec<Fields> = Vec::new();
         self.fields.sort_by_key(|field| field.position);
@@ -2468,9 +2440,7 @@ impl Skim<'_> {
                 access: EnvAccess::Read,
             });
         }
-        facts_envs.sort_by(|a, b| {
-            (a.line, &a.name, a.scope, a.access).cmp(&(b.line, &b.name, b.scope, b.access))
-        });
+        facts_envs.sort_by(crate::extract::order::environment);
         Parsed {
             facts: Facts {
                 doc,

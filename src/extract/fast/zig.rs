@@ -2001,16 +2001,7 @@ impl Skim<'_> {
                 arity: NO_ARITY,
             });
         }
-        refs.sort_by(|a, b| {
-            (a.line, &a.name, a.kind, &a.qualifier, a.scope, a.byte).cmp(&(
-                b.line,
-                &b.name,
-                b.kind,
-                &b.qualifier,
-                b.scope,
-                b.byte,
-            ))
-        });
+        refs.sort_by(crate::extract::order::reference);
         let mut bindings: Vec<Binding> = self
             .bindings
             .iter()
@@ -2029,24 +2020,7 @@ impl Skim<'_> {
                 declared: raw.declared,
             })
             .collect();
-        bindings.sort_by(|a, b| {
-            (
-                a.line,
-                &a.name,
-                &a.type_name,
-                a.scope,
-                a.value_byte,
-                a.declared,
-            )
-                .cmp(&(
-                    b.line,
-                    &b.name,
-                    &b.type_name,
-                    b.scope,
-                    b.value_byte,
-                    b.declared,
-                ))
-        });
+        bindings.sort_by(crate::extract::order::binding_without_visibility);
         bindings.dedup();
         self.fields.sort_by_key(|field| field.position);
         let mut fields: Vec<Fields> = Vec::new();

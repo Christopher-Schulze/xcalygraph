@@ -85,7 +85,7 @@ pub(super) fn add(text: &str, tokens: impl Iterator<Item = Token>, parsed: &mut 
             });
         }
     }
-    identities.sort_by_key(|identity| (identity.kind, identity.index));
+    identities.sort_by_key(crate::extract::order::identity_key);
     facts.source_identities = (!identities.is_empty()).then(|| identities.into_boxed_slice());
 }
 
@@ -387,7 +387,7 @@ pub(super) fn add_headers(text: &str, spans: &Spans, facts: &mut Facts) {
     let known = facts.source_identities.take();
     let mut identities = known.unwrap_or_default().into_vec();
     identities.extend(added);
-    identities.sort_by_key(|identity| (identity.kind, identity.index));
+    identities.sort_by_key(crate::extract::order::identity_key);
     facts.source_identities = Some(identities.into_boxed_slice());
 }
 

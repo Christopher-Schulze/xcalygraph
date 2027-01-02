@@ -2646,26 +2646,10 @@ impl<'t> Reader<'t> {
                 arity: raw.arity,
             });
         }
-        refs.sort_by(|a, b| {
-            (a.line, &a.name, a.kind, &a.qualifier, a.scope, a.byte).cmp(&(
-                b.line,
-                &b.name,
-                b.kind,
-                &b.qualifier,
-                b.scope,
-                b.byte,
-            ))
-        });
+        refs.sort_by(crate::extract::order::reference);
         refs.dedup_by(|a, b| a.byte == b.byte && a.kind == b.kind);
-        self.bindings.sort_by(|a, b| {
-            (a.line, &a.name, &a.type_name, a.scope, a.value_byte).cmp(&(
-                b.line,
-                &b.name,
-                &b.type_name,
-                b.scope,
-                b.value_byte,
-            ))
-        });
+        self.bindings
+            .sort_by(crate::extract::order::binding_by_value);
         self.bindings.dedup();
         let mut fields: Vec<Fields> = Vec::new();
         for (owner, name, written) in std::mem::take(&mut self.fields) {

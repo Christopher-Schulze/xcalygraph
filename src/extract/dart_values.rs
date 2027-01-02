@@ -159,7 +159,7 @@ impl<'t> Words<'t> {
             }
         }
         found.extend(facts.source_identities.take().map_or(Vec::new(), Vec::from));
-        found.sort_by_key(|identity| (identity.kind, identity.index));
+        found.sort_by_key(crate::extract::order::identity_key);
         facts.source_identities = (!found.is_empty()).then(|| found.into_boxed_slice());
     }
 

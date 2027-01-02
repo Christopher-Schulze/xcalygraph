@@ -87,7 +87,7 @@ pub fn add(source: &[u8], facts: &mut Facts) {
             });
         }
     }
-    all.sort_by_key(|identity| (identity.kind, identity.index));
+    all.sort_by_key(crate::extract::order::identity_key);
     facts.source_identities = (!all.is_empty()).then(|| all.into_boxed_slice());
 }
 

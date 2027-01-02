@@ -243,7 +243,7 @@ impl Parts {
                 identity: lines,
             }),
         }
-        stated.sort_unstable_by_key(|it| (it.kind, it.index));
+        stated.sort_unstable_by_key(crate::extract::order::identity_key);
         facts.source_identities = Some(stated.into_boxed_slice());
     }
 }

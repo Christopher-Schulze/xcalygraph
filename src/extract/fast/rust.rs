@@ -7519,7 +7519,7 @@ impl<'a> Parser<'a> {
             }
             refs.push(item.reference);
         }
-        source_identities.sort_by_key(|entry| (entry.kind, entry.index));
+        source_identities.sort_by_key(crate::extract::order::identity_key);
         // Imports.
         let mut imports: Vec<Import> = Vec::new();
         let expand = match &self.hooks.expand_import {
@@ -7541,16 +7541,7 @@ impl<'a> Parser<'a> {
                 (None, None) => {}
             }
         }
-        imports.sort_by(|a, b| {
-            (a.line, &a.spec, &a.names, &a.alias, a.reexport, a.type_only).cmp(&(
-                b.line,
-                &b.spec,
-                &b.names,
-                &b.alias,
-                b.reexport,
-                b.type_only,
-            ))
-        });
+        imports.sort_by(crate::extract::order::import);
         // `pub use ...::self` style empty-spec reexports export members.
         let mut exported_members: Vec<usize> = Vec::new();
         for import in &imports {
@@ -7659,26 +7650,7 @@ impl<'a> Parser<'a> {
                 });
             }
         }
-        bindings.sort_by(|a, b| {
-            (
-                a.line,
-                &a.name,
-                &a.type_name,
-                a.scope,
-                a.visibility.as_ref().map(|range| (range.start, range.end)),
-                a.value_byte,
-                a.declared,
-            )
-                .cmp(&(
-                    b.line,
-                    &b.name,
-                    &b.type_name,
-                    b.scope,
-                    b.visibility.as_ref().map(|range| (range.start, range.end)),
-                    b.value_byte,
-                    b.declared,
-                ))
-        });
+        bindings.sort_by(crate::extract::order::binding);
         bindings.dedup();
         // Fields grouped by owning type.
         let mut raw_fields = std::mem::take(&mut self.fields);
@@ -7748,7 +7720,7 @@ impl<'a> Parser<'a> {
                 access: EnvAccess::Read,
             });
         }
-        envs.sort_by_key(|env| (env.line, env.name.clone(), env.scope, env.access));
+        envs.sort_by(crate::extract::order::environment);
         let facts = crate::domain::facts::Facts {
             doc: self.file_doc(),
             symbols,

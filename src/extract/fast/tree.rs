@@ -798,16 +798,7 @@ pub fn assemble(tree: &Tree, path: &str, hooks: &Hooks, places: Places) -> Parse
             arity: raw.arity,
         });
     }
-    found.sort_by(|a, b| {
-        (a.line, &a.name, a.kind, &a.qualifier, a.scope, a.byte).cmp(&(
-            b.line,
-            &b.name,
-            b.kind,
-            &b.qualifier,
-            b.scope,
-            b.byte,
-        ))
-    });
+    found.sort_by(crate::extract::order::reference);
     let mut typed: Vec<Binding> = bindings
         .into_iter()
         .filter(|raw| !raw.type_name.is_empty())
@@ -821,15 +812,7 @@ pub fn assemble(tree: &Tree, path: &str, hooks: &Hooks, places: Places) -> Parse
             declared: true,
         })
         .collect();
-    typed.sort_by(|a, b| {
-        (a.line, &a.name, &a.type_name, a.scope, a.value_byte).cmp(&(
-            b.line,
-            &b.name,
-            &b.type_name,
-            b.scope,
-            b.value_byte,
-        ))
-    });
+    typed.sort_by(crate::extract::order::binding_by_value);
     typed.dedup();
     fields.sort_by_key(|field| start_of(field.node));
     let mut grouped: Vec<Fields> = Vec::new();

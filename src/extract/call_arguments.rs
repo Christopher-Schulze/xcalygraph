@@ -277,7 +277,7 @@ pub(super) fn push_all(facts: &mut Facts, added: Vec<SourceIdentity>) {
         .unwrap_or_default()
         .into_vec();
     identities.extend(added);
-    identities.sort_by_key(|identity| (identity.kind, identity.index));
+    identities.sort_by_key(crate::extract::order::identity_key);
     facts.source_identities = Some(identities.into_boxed_slice());
 }
 

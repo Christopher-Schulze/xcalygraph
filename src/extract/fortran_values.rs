@@ -80,7 +80,7 @@ pub(super) fn add(path: &str, source: &str, facts: &mut Facts) {
             });
         }
     }
-    identities.sort_by_key(|identity| (identity.kind, identity.index));
+    identities.sort_by_key(crate::extract::order::identity_key);
     if !identities.is_empty() {
         facts.source_identities = Some(identities.into_boxed_slice());
     }

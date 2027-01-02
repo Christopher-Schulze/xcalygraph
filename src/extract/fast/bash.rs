@@ -1311,9 +1311,7 @@ fn assemble(shell: &Shell<'_>, hooks: &Hooks) -> Parsed {
             });
         }
     }
-    envs.sort_by(|a, b| {
-        (a.line, &a.name, a.scope, a.access).cmp(&(b.line, &b.name, b.scope, b.access))
-    });
+    envs.sort_by(crate::extract::order::environment);
     Parsed {
         facts: Facts {
             doc: file_doc(shell),
