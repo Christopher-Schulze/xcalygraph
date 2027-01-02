@@ -76,13 +76,28 @@ fi
 bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile debug
 # Two large test links at once can exceed the compiler job budget on macOS.
 # Serialize preparation only. The test harness keeps its own thread count.
-step "build tests" cargo test --locked --no-run --jobs 1
+# The integration tests require the ordinary debug executable. Use that exact build for scaling.
+build_tests() {
+  binary="$(cargo test --locked --no-run --jobs 1 --message-format=json \
+    | bash "${REPO_ROOT}/scripts/utils/cargo-artifact.sh")"
+}
+step "build tests" build_tests
 if [[ -z "${CI-}" ]]; then reserve_gate_space 0; fi
 # Limit nested work only for correctness checks. Explicit worker-count tests
 # configure their own pools and the performance commands keep their own controls.
 export RAYON_NUM_THREADS=1
+# Resolve Apple's launcher once. Keep custom Git installations and all other tools on PATH.
+test_path="${PATH}"
+if [[ "${OSTYPE}" == darwin* && "${work}" != *:* && "$(command -v git)" == /usr/bin/git ]] &&
+   git_binary="$(/usr/bin/xcrun --find git 2>/dev/null)" && [[ -x "${git_binary}" ]] &&
+   version="$("${git_binary}" --version)" && helpers="$("${git_binary}" --exec-path)" &&
+   [[ -n "${version}" && -n "${helpers}" && "${version}" == "$(git --version)" && "${helpers}" == "$(git --exec-path)" ]]; then
+  mkdir "${work}/bin"
+  ln -s "${git_binary}" "${work}/bin/git"
+  test_path="${work}/bin:${PATH}"
+fi
 # A walk that never ends in one test must not take the machine down.
-limited() { TMPDIR="${work}/temporary" bash "${REPO_ROOT}/scripts/utils/run-limited.sh" 4096 2400 "$@"; }
+limited() { PATH="${test_path}" TMPDIR="${work}/temporary" bash "${REPO_ROOT}/scripts/utils/run-limited.sh" 4096 2400 "$@"; }
 SILPHSCOPE_REUSE_STRESS="$((1 - complete))" step tests limited cargo test --locked --no-fail-fast
 if [[ -d "${REPO_ROOT}/.cache/corpus-snapshots" ]]; then
   step "corpus samples" limited cargo test --locked --bin silphscope corpus_sample_matches_engine -- --ignored
@@ -90,22 +105,6 @@ else
   echo "test-execution.sh: no local corpus snapshots; corpus samples unchecked" >&2
 fi
 unset RAYON_NUM_THREADS
-bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile debug
-cargo build --locked --bin silphscope --message-format=json > "${work}/build.jsonl"
-binary="$(python3 -I - "${work}/build.jsonl" <<'PYTHON'
-import json
-import sys
-
-artifacts = [json.loads(line) for line in open(sys.argv[1])]
-executables = [item["executable"] for item in artifacts
-               if item.get("reason") == "compiler-artifact"
-               and item["target"]["name"] == "silphscope"
-               and "bin" in item["target"]["kind"] and item.get("executable")]
-if len(executables) != 1:
-    raise SystemExit("test.sh: Cargo did not report exactly one silphscope binary")
-print(executables[0])
-PYTHON
-)"
 # Do not overlap the debug scaling check with the tuning build.
 TMPDIR="${work}/temporary" step scaling bash "${REPO_ROOT}/scripts/benchmarks/check-scaling.sh" "${binary}"
 if [[ ! -f "${REPO_ROOT}/.cache/instruction-baseline.tsv" ]]; then
@@ -118,24 +117,10 @@ else
   fi
   bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile tuning
   tuning_build() {
-    cargo build --profile tuning --locked --bin silphscope --message-format=json \
-      > "${work}/tuning-build.jsonl"
+    instruction_binary="$(cargo build --profile tuning --locked --bin silphscope --message-format=json \
+      | bash "${REPO_ROOT}/scripts/utils/cargo-artifact.sh")"
   }
   step "tuning build" tuning_build
-  instruction_binary="$(python3 -I - "${work}/tuning-build.jsonl" <<'PYTHON'
-import json
-import sys
-
-artifacts = [json.loads(line) for line in open(sys.argv[1])]
-executables = [item["executable"] for item in artifacts
-               if item.get("reason") == "compiler-artifact"
-               and item["target"]["name"] == "silphscope"
-               and "bin" in item["target"]["kind"] and item.get("executable")]
-if len(executables) != 1:
-    raise SystemExit("test.sh: Cargo did not report exactly one tuning silphscope binary")
-print(executables[0])
-PYTHON
-)"
   TMPDIR="${work}/temporary" step instructions bash "${REPO_ROOT}/scripts/benchmarks/check-instructions.sh" "${instruction_binary}"
 fi
 [[ "${mode}" == all ]] || exit 0
