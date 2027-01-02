@@ -256,7 +256,12 @@ def python_declarations(path):
     except (OSError, SyntaxError, ValueError):
         return {}, set(), set()
     functions, aliases, imports = {}, set(), set()
-    for node in ast.walk(tree):
+    # Functions and imports can only occur in statement lists. Stay out
+    # of expressions, annotations, patterns and decorator arguments.
+    statements = list(tree.body)
+    for node in statements:
+        for field in ("body", "handlers", "orelse", "finalbody", "cases"):
+            statements.extend(getattr(node, field, ()))
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             functions[node.lineno - 1, node.name] = node
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -544,16 +549,35 @@ def script_imports(path):
             inside = not closed
     return imports
 
+# Recall: compiler references from the corpus to in-repo callables and types, against edges on
+# the same source file to the same target (any kind, any confidence).
+edge_targets = collections.defaultdict(set)
+# `const server: Handler = { open() {} }`: a call of `server.open()` reaches the function that runs,
+# and the edge from there to the declared member says what it implements.
+contracts = collections.defaultdict(set)
+with open(edges_path, encoding="utf-8") as edges:
+    for row in edges:
+        if row.startswith("implements\t"):
+            _, _, source, line, target, target_line, name = row.rstrip("\n").split("\t")[:7]
+            contracts[(source, line, name)].update(targets_of(target, name, int(target_line)))
+
 stats = collections.Counter()
 with open(verdicts_path, "w") as verdicts:
     for row in open(edges_path, encoding="utf-8"):
         fields = row.rstrip("\n").split("\t")
         kind, confidence, source, line, target, target_line, name = fields[:7]
+        # Record recall before restricting precision to indexed source files.
+        expected = targets_of(target, name, int(target_line))
+        reached = edge_targets[source]
+        if contracts:
+            reached.update(contracts.get((target, target_line, name), ()))
+        for symbol in expected:
+            reached.add(symbol)
+            reached.update(implements.get(symbol, ()))
         # Only edges from files the compiler indexed (the corpus language) can be judged.
         if kind not in ("calls", "uses", "tests", "inherits", "implements") or source not in indexed:
             continue
         confidence = "exact" if confidence == "1" else "inferred"
-        expected = targets_of(target, name, int(target_line))
         caller_known = False
         wrong_owner = False
         caller = None
@@ -661,21 +685,6 @@ for kind, confidence in sorted({(k, c) for k, c, _ in stats}):
     agreement = f"{100 * (correct + target) / (judged + target):.1f}" if judged + target else "-"
     print(f"{corpus}\t{language}\t{kind}\t{confidence}\t{correct + incorrect + unknown + target}\t{correct}\t{incorrect}\t{unknown}\t{precision}\t{target}\t{agreement}")
 
-# Recall: compiler references from the corpus to in-repo callables and types, against edges on
-# the same source file to the same target (any kind, any confidence).
-edge_targets = collections.defaultdict(set)
-edge_rows = [row.rstrip("\n").split("\t")[:7] for row in open(edges_path, encoding="utf-8")]
-# `const server: Handler = { open() {} }`: a call of `server.open()` reaches the function that runs,
-# and the edge from there to the declared member says what it implements.
-contracts = collections.defaultdict(set)
-for kind, confidence, source, line, target, target_line, name in edge_rows:
-    if kind == "implements":
-        contracts[(source, line, name)].update(targets_of(target, name, int(target_line)))
-for kind, confidence, source, line, target, target_line, name in edge_rows:
-    edge_targets[source].update(contracts.get((target, target_line, name), ()))
-    for symbol in targets_of(target, name, int(target_line)):
-        edge_targets[source].add(symbol)
-        edge_targets[source].update(implements.get(symbol, ()))
 pairs = set()
 missed_lines = collections.defaultdict(set)
 for (path, line), symbols in references.items():
@@ -933,12 +942,20 @@ def python_sites(binary, repo):
             continue
         data = (root / path).read_bytes()
         tree = ast.parse(data, filename=path)
-        parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+        # Insert children in breadth-first order, the same order as ast.walk.
+        # The parent map then also enumerates every call in that order.
+        parents = {}
+        pending = collections.deque([tree])
+        while pending:
+            node = pending.popleft()
+            for child in ast.iter_child_nodes(node):
+                parents[child] = node
+                pending.append(child)
         lines = data.split(b"\n")
         test = ("tests" in Path(path).parts or Path(path).name.startswith("test_")
                 or path.endswith("_test.py"))
         kind = "tests" if test else "calls"
-        for call in ast.walk(tree):
+        for call in parents:
             if not isinstance(call, ast.Call):
                 continue
             line = call.func.end_lineno
