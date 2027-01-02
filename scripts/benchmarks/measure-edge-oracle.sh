@@ -46,9 +46,9 @@ for tool in cargo git python3 scip; do
   command -v "${tool}" >/dev/null || { echo "measure-edge-oracle.sh: ${tool} is required" >&2; exit 1; }
 done
 # A caller that built the test program passes it on; without it the guard builds one.
-dump=(cargo test -q --locked --bin silphscope --)
+dumper=""
 if [[ -x "${SILPHSCOPE_EDGE_DUMPER:-}" && "$1" != --sites ]]; then
-  dump=("${SILPHSCOPE_EDGE_DUMPER}")
+  dumper="${SILPHSCOPE_EDGE_DUMPER}"
 elif ! bash "${REPO_ROOT}/scripts/utils/verification-lock.sh"; then
   exec bash "${REPO_ROOT}/scripts/utils/guard-benchmark.sh" \
     bash "${REPO_ROOT}/scripts/benchmarks/measure-edge-oracle.sh" "$@"
@@ -125,7 +125,8 @@ WORK="$(mktemp -d "${REPO_ROOT}/.cache/edge-oracle/run.XXXXXXXX")"
 readonly WORK
 echo "evidence: ${WORK}" >&2
 printf 'corpus\tlanguage\tkind\tconfidence\tedges\tcorrect\tincorrect\tunknown\tprecision\ttarget\tagreement\n' > "${WORK}/summary.tsv"
-bash "${REPO_ROOT}/scripts/utils/check-build-space.sh"
+copy_index=(cp)
+if [[ "${OSTYPE}" == darwin* ]]; then copy_index+=(-c); fi
 for corpus in "$@"; do
   language="$(language_of "${corpus}")"
   [[ -n "${language}" ]] || { echo "measure-edge-oracle.sh: unknown corpus ${corpus}" >&2; exit 1; }
@@ -133,6 +134,14 @@ for corpus in "$@"; do
   [[ "${corpus}" != silphscope ]] || source_root="${REPO_ROOT}"
   [[ "${corpus}" != graphify ]] || source_root="${REPO_ROOT}/research/upstream/graphify"
   [[ -d "${source_root}" ]] || { echo "measure-edge-oracle.sh: missing ${source_root}" >&2; exit 1; }
+  # Only the first corpus needs Cargo. Still check the evidence filesystem on every iteration.
+  if [[ -z "${dumper}" ]]; then
+    dumper="$(bash "${REPO_ROOT}/scripts/utils/build-edge-dumper.sh")"
+  fi
+  df -Pk "${WORK}" | awk 'NR == 2 { enough = $4 >= 5 * 1024 * 1024 } END { exit !enough }' || {
+    echo "measure-edge-oracle.sh: insufficient space for ${corpus} evidence" >&2
+    exit 1
+  }
   # Both tools read the same committed tree.
   copy="${WORK}/${corpus}"
   mkdir "${copy}"
@@ -140,7 +149,6 @@ for corpus in "$@"; do
   git -C "${source_root}" archive --format=tar "${revision}" | tar -x -C "${copy}"
   printf '%s\n' "${revision}" > "${WORK}/${corpus}.revision"
   # Dump before installing compiler dependencies, so dependency directories never enter our graph.
-  bash "${REPO_ROOT}/scripts/utils/check-build-space.sh"
   (
     cd "${REPO_ROOT}"
     if [[ -n "${site_binary}" ]]; then
@@ -148,14 +156,14 @@ for corpus in "$@"; do
     fi
     export SILPHSCOPE_DUMP_RESOLVED="${WORK}/${corpus}.resolved.tsv"
     SILPHSCOPE_DUMP_ROOT="${copy}" SILPHSCOPE_DUMP_FILE="${WORK}/${corpus}.edges.tsv" \
-      "${dump[@]}" --ignored --exact resolve::tests::precision_tools::dump_edges >/dev/null
+      "${dumper}" --ignored --exact resolve::tests::precision_tools::dump_edges >/dev/null
   )
   # The compiler index depends on the revision and the rules of index_corpus alone.
   kept="${REPO_ROOT}/.cache/references/compiler/${corpus}"
   key="$({ printf '%s %s\n' "${revision}" "${site_binary:+sites}"
     sed -n '/^index_corpus() {/,/^}/p' "${BASH_SOURCE[0]}"; } | shasum -a 256 | cut -d' ' -f1)"
   if [[ "$(cat "${kept}.key" 2>/dev/null)" == "${key}" ]]; then
-    cp "${kept}.scip" "${WORK}/"
+    "${copy_index[@]}" "${kept}.scip" "${WORK}/"
     [[ ! -f "${kept}.projects" ]] || cp "${kept}.projects" "${WORK}/"
   else
     index_corpus "${language}" "${copy}" "${WORK}/${corpus}.scip" > "${WORK}/${corpus}.index.log" 2>&1 || {
