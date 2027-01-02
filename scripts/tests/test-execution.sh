@@ -86,15 +86,14 @@ if [[ -z "${CI-}" ]]; then reserve_gate_space 0; fi
 # Limit nested work only for correctness checks. Explicit worker-count tests
 # configure their own pools and the performance commands keep their own controls.
 export RAYON_NUM_THREADS=1
-# Resolve Apple's launcher once. Keep custom Git installations and all other tools on PATH.
+# Resolve Apple's launcher once. Git finds templates and helpers relative to its invocation path.
 test_path="${PATH}"
-if [[ "${OSTYPE}" == darwin* && "${work}" != *:* && "$(command -v git)" == /usr/bin/git ]] &&
+if [[ "${OSTYPE}" == darwin* && "$(command -v git)" == /usr/bin/git ]] &&
    git_binary="$(/usr/bin/xcrun --find git 2>/dev/null)" && [[ -x "${git_binary}" ]] &&
-   version="$("${git_binary}" --version)" && helpers="$("${git_binary}" --exec-path)" &&
-   [[ -n "${version}" && -n "${helpers}" && "${version}" == "$(git --version)" && "${helpers}" == "$(git --exec-path)" ]]; then
-  mkdir "${work}/bin"
-  ln -s "${git_binary}" "${work}/bin/git"
-  test_path="${work}/bin:${PATH}"
+   helpers="$(git --exec-path)" && [[ "${helpers}" == /*/git-core && "${helpers}" != *:* ]] &&
+   [[ "${helpers}/git" -ef "${git_binary}" ]] && version="$(git --version)" &&
+   [[ -n "${version}" && "${version}" == "$("${helpers}/git" --version)" && "${helpers}" == "$("${helpers}/git" --exec-path)" ]]; then
+  test_path="${helpers}:${PATH}"
 fi
 # A walk that never ends in one test must not take the machine down.
 limited() { PATH="${test_path}" TMPDIR="${work}/temporary" bash "${REPO_ROOT}/scripts/utils/run-limited.sh" 4096 2400 "$@"; }
