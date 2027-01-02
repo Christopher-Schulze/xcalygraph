@@ -201,6 +201,11 @@ if site_binary:
     scip_sha256 = hashlib.sha256(rendered).hexdigest()
 text = rendered.decode("utf-8")
 del rendered
+# In this single-corpus process the JSON and lookup tables are acyclic.
+# Reference counting releases each document without rescanning all previous ones.
+if not site_binary:
+    import gc
+    gc.disable()
 index = json.loads(text)
 del text
 # Several compiler projects may share a package name, so one symbol string would name a definition
@@ -229,13 +234,17 @@ def start_line(occurrence):
             return value.get("line", value.get("start_line", 0))
     return 0
 
+# Read the optional terminator and call suffix from the right. Searching from the
+# left retries long package and version prefixes at every character.
+REVERSED_DESCRIPTOR = re.compile(r"[.#/:!]?(?:\)[^()]*\()?(`[^`]*`|[^\s#/.:`\[\]()!]+)")
+
 @functools.cache
 def descriptor_name(symbol):
     # Last descriptor of a SCIP symbol: `pkg`/Type#method(). -> method
     # rust-analyzer: crate/impl#[`Index<'a>`]method(). ; scip-go: `pkg`/Type#Method().
-    match = re.search(r"(`[^`]*`|[^\s#/.:`\[\]()!]+)(?:\([^()]*\))?[.#/:!]?$", symbol)
+    match = REVERSED_DESCRIPTOR.match(symbol.removesuffix("\n")[::-1])
     # TypeScript keeps the quotes of a method named by a string: `"~request"`().
-    return match.group(1).strip("`").strip("\"'") if match else ""
+    return match.group(1)[::-1].strip("`").strip("\"'") if match else ""
 
 # Generated files outside the corpus (Go build cache test mains) are not corpus source.
 index["documents"] = [d for d in index["documents"] if not d["relative_path"].startswith("..")]
@@ -373,8 +382,10 @@ reference_positions = collections.defaultdict(list)
 # Every place that the compiler says anything about, names of other packages and locals included.
 named_columns = collections.defaultdict(list)
 symbol_columns = collections.defaultdict(set)
+indexed = set()
 for document in index["documents"]:
     path = document["relative_path"]
+    indexed.add(path)
     scopes = []
     document_kinds = {info["symbol"]: info.get("kind", 0) for info in document.get("symbols") or []}
     for occurrence in document["occurrences"] or []:
@@ -438,6 +449,8 @@ for document in index["documents"]:
         owned_references[(*location, enclosing)].update(values)
         reference_owners[location].append((values, enclosing))
         reference_positions[location].append(point)
+    if not site_binary:
+        document.clear()
 
 def generated_owner(path, line, expected):
     owners = [owner for values, owner in reference_owners.get((path, line), ())
@@ -531,7 +544,6 @@ def script_imports(path):
             inside = not closed
     return imports
 
-indexed = {document["relative_path"] for document in index["documents"]}
 stats = collections.Counter()
 with open(verdicts_path, "w") as verdicts:
     for row in open(edges_path, encoding="utf-8"):
