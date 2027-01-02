@@ -394,5 +394,8 @@ done.touch()
                                         cwd=collision, env=collision_env, capture_output=True, text=True)
     assert registry_collision.returncode != 0 and "ambiguous local Cargo" in registry_collision.stderr
     assert [(path.stat().st_ino, path.read_bytes()) for path in registry_artifacts] == registry_identities
+    # A daemon started here would keep this fixture's HOME and TMPDIR after teardown.
+    for cache in (home / "Library/Caches/Mozilla.sccache", home / ".cache/sccache"):
+        assert not cache.exists(), f"compiler cache started in disposable home: {cache}"
     print("PASS: real Cargo freshness, local dependencies, reuse, interrupted recovery, locking, Git context isolation and foreign state")
 PYTHON

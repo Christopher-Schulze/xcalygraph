@@ -276,6 +276,22 @@ with tempfile.TemporaryDirectory(prefix="verification-target.", dir=repo / ".cac
         subprocess.run([*reserve, near_floor, "finished"], env=second_env, check=True)
         assert not check_unit.exists() and current.is_file()
 
+        # A guarded build must not lose the entire target to a late drop below
+        # the reserve. Exercise its final sweep with a real growth reservation.
+        with (second_target / "debug/.cargo-lock").open("r+b") as cargo_lock:
+            fcntl.flock(cargo_lock, fcntl.LOCK_EX)
+            subprocess.run([*reserve, impossible, "benchmark"], env=second_env, check=True)
+            assert current.is_file()
+        subprocess.run([*reserve, "0", "benchmark"], env=second_env, check=True)
+        assert current.is_file()
+        subprocess.run([*reserve, impossible, "benchmark"], env=second_env, check=True)
+        assert not current.exists()
+        subprocess.run(["df", "-h", "/"], check=True, stdout=subprocess.DEVNULL)
+        reused = subprocess.run(build, cwd=second, env=second_env, capture_output=True, text=True, check=True)
+        assert "Compiling checkout-fixture" not in reused.stderr, reused.stderr
+        assert subprocess.check_output([second_target / "debug/checkout-fixture"], env=second_env,
+                                       text=True).strip() == "latest"
+
     # Without another target the checkout's own one serves, also when an ordinary build made it.
     own_environment = {key: value for key, value in environment.items()
                        if key not in ("CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR")}

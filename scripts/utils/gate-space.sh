@@ -17,7 +17,7 @@ reserve_gate_space() {
     extra_kib=$((growth_kib > margin_kib ? growth_kib - margin_kib : 0))
   fi
   # Retire superseded generations at completion even if space is ample.
-  if [[ "${2-}" != finished && "${2-}" != obsolete ]]; then
+  if [[ "${2-}" != finished && "${2-}" != benchmark ]]; then
     gate_has_space "${extra_kib}" && return 0
   fi
   [[ ! -L "${CARGO_TARGET_DIR}" && -f "${CARGO_TARGET_DIR}/.silphscope-verification-owner" ]] || exit 1
@@ -102,8 +102,7 @@ def prune_debug_objects(debug):
 target = Path(sys.argv[1])
 needed = int(sys.argv[2]) * 1024
 finished = sys.argv[3] == "finished"
-obsolete_only = sys.argv[3] == "obsolete"
-retire = finished or obsolete_only
+retire = finished or sys.argv[3] == "benchmark"
 # Free space can fall again between completion and the next disk check.
 # Only metadata-only debug units may pay for this optional margin.
 metadata_goal = needed + (256 * 1024**2 if finished else 0)
@@ -130,7 +129,7 @@ for profile in ("debug", "tuning", "release", "x86_64-unknown-linux-gnu/debug"):
     prune_archived_objects(cache.parent / "build")
     if profile == "release":
         continue
-    pressure = not obsolete_only and shutil.disk_usage(target).free < metadata_goal
+    pressure = shutil.disk_usage(target).free < metadata_goal
     if not cache.is_dir() or not (pressure or retire):
         continue
     for unit in cache.iterdir():
@@ -153,7 +152,7 @@ for profile in ("debug", "tuning", "release", "x86_64-unknown-linux-gnu/debug"):
         for stamp, session in sessions:
             if stamp != newest:
                 rank = 0
-            elif not pressure or (profile == "tuning" and not finished):
+            elif not pressure or (profile == "tuning" and not retire):
                 continue
             else:
                 compiled = any(item.suffix in (".o", ".obj") for item in session.iterdir())
@@ -202,7 +201,8 @@ for rank, _, session in sorted(candidates):
 for descriptor in profile_locks:
     os.close(descriptor)
 PYTHON
-  [[ "${2-}" != obsolete ]] || return 0
+  # A benchmark may still need its executable. Leave any full cleanup to the caller.
+  [[ "${2-}" != benchmark ]] || return 0
   gate_has_space "${extra_kib}" && return 0
   # Never discard the tuning inputs used by the estimate. The live gate can
   # spend the cleanup margin, but never the 5 GiB stop reserve.

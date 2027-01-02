@@ -5,11 +5,19 @@ set -eu
 if ! command -v sccache >/dev/null 2>&1; then
   exec "$@"
 fi
+# Nested Cargo fixtures inherit this wrapper. A shared server would keep
+# their cache and temporary paths even after the fixtures disappear.
+root="${0%/scripts/utils/sccache.sh}"
+for directory in "${TMPDIR-}" "${SCCACHE_DIR:-${XDG_CACHE_HOME:-${HOME-}}}"; do
+  case "$directory/" in
+    "$root/.cache/"*) exec "$@" ;;
+  esac
+done
 export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-2G}"
 case "${1##*/}" in
   rustc)
     # Linking and incremental units cannot be shared. Keep them in Cargo's jobserver.
-    target="${0%/scripts/utils/sccache.sh}/target"
+    target="$root/target"
     previous=""
     for argument do
       case "$previous:$argument" in

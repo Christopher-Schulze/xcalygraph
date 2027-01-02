@@ -258,9 +258,9 @@ with os.fdopen(descriptor, "r+b") as state:
             raise ValueError("verification inputs changed during the gate")
         after = fingerprints(current["root"])
         # A guarded benchmark can compile several programs without running the gate.
-        # Retire superseded artifacts under the same lock only when Cargo wrote a unit.
+        # Recover space under the same lock only when Cargo wrote a unit.
         if export_lock and any(record != before.get(name) for name, record in after.items()):
-            subprocess.run(["bash", "-euo", "pipefail", "-c", 'source "$1"; reserve_gate_space 0 obsolete',
+            subprocess.run(["bash", "-euo", "pipefail", "-c", 'source "$1"; reserve_gate_space 0 benchmark',
                             "benchmark", root / "scripts/utils/gate-space.sh"],
                            cwd=root, env=source_environment(), check=True, pass_fds=(state.fileno(),))
         artifacts_path.unlink(missing_ok=True)
