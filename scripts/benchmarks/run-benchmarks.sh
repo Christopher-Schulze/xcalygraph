@@ -332,6 +332,8 @@ PYTHON
   fresh_command="$(hyperfine_command "${BINARY}" index -C "${path}" --index-dir "${index}")"
   fresh_ms="$(mean_ms "${fresh_command}")"
   index_kb="$(directory_kb "${index}")"
+  # Refresh uses an independent copy. Keep the timing and size, release the full index.
+  rm -r -- "${index:?}"
   change_ms="-"
   write_kb="-"
   upstream_line=""

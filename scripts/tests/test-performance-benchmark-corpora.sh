@@ -196,6 +196,8 @@ with tempfile.TemporaryDirectory(prefix="performance-corpora.", dir=repo / ".cac
             assert (snapshot / "main.rs").read_text() == content
         assert len(list(identity.parent.glob("*.full.time"))) == 4
         assert len(list(evidence_dir.glob("timing-*.json.????????"))) == 8
+        assert not list(evidence_dir.glob("index-*"))
+        assert len(list(evidence_dir.glob("snapshot-*.json.after"))) == 4
     git_tools = work / "git-tools"
     git_tools.mkdir()
     git_probe = work / "graphify-git-context.tsv"

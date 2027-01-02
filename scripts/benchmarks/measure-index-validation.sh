@@ -23,7 +23,8 @@ fi
 mkdir -p "${REPO_ROOT}/.cache/benchmarks"
 WORK="$(mktemp -d "${REPO_ROOT}/.cache/benchmarks/index-validation.XXXXXXXX")"
 readonly WORK
-mkdir "${WORK}/home" "${WORK}/tmp"
+mkdir -m 700 "${WORK}/home" "${WORK}/tmp"
+trap 'rm -r -- "${WORK:?}/tmp"' EXIT
 echo "evidence: ${WORK}"
 env HOME="${WORK}/home" bash "${REPO_ROOT}/scripts/utils/prepare-corpus.sh" --verify "$1" >/dev/null
 python3 -I - "$1" "$2" "$3" "${RUNS}" "${WORK}" "${MODE}" <<'PYTHON'
@@ -39,8 +40,9 @@ import time
 
 source, before, after = (Path(name).resolve(strict=True) for name in sys.argv[1:4])
 runs, work, mode = int(sys.argv[4]), Path(sys.argv[5]), sys.argv[6]
-index = work / "tmp/silphscope-silphscope-benchmark" if mode == "--default-index" else work / "index"
-environment = dict(os.environ, HOME=str(work / "home"), TMPDIR=str(work / "tmp"),
+temporary = work / "tmp"
+index = temporary / ("silphscope/graphs" if mode == "--default-index" else "index")
+environment = dict(os.environ, HOME=str(work / "home"), TMPDIR=str(temporary), SILPHSCOPE_TEMP_DIR=str(temporary),
                    XDG_CONFIG_HOME=str(work / "home/config"), USER="silphscope-benchmark",
                    GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
 environment.pop("SILPHSCOPE_INDEX_DIR", None)
@@ -72,9 +74,13 @@ def snapshot():
         entries[str(path.relative_to(index))] = {
             "inode": info.st_ino, "mtime_ns": info.st_mtime_ns,
             "sha256": digest(path) if path.is_file() else None}
+    if not any(path.endswith("/meta") and row["sha256"] for path, row in entries.items()):
+        raise ValueError("missing index metadata")
     return entries
 
 invoke(before)  # Build the isolated index once.
+if not any(index.glob("*/meta")):
+    raise ValueError("missing index metadata after initial build")
 baseline = invoke(before)[:2]
 if invoke(after)[:2] != baseline or invoke(before)[:2] != baseline:
     raise ValueError("unchanged index output differs between binaries")

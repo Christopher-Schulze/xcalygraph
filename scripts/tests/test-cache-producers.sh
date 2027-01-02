@@ -69,6 +69,21 @@ with tempfile.TemporaryDirectory(prefix="cache-producers.", dir=repo / ".cache")
     protected = evidence(first)
     assert (protected / ".silphscope-disposable").read_bytes() == b"silphscope-cache-v1\n"
     assert json.loads((protected / "results.json").read_text())["index_unchanged"]
+    # Even a caller with an existing managed base must get a fresh, isolated measurement.
+    caller_base = work / "caller-base"
+    caller_base.mkdir(mode=0o700)
+    managed = subprocess.run(["bash", str(producer), str(snapshot), str(binary), str(binary), "1", "--default-index"],
+                             env=dict(environment, SILPHSCOPE_TEMP_DIR=str(caller_base)),
+                             capture_output=True, text=True)
+    assert managed.returncode == 0, managed.stderr + managed.stdout
+    measured = evidence(managed)
+    for directory in (protected, measured):
+        initial = json.loads((directory / "index-before.json").read_text())
+        final = json.loads((directory / "index-after.json").read_text())
+        assert initial == final and any(name.endswith("/meta") and row["sha256"] for name, row in initial.items()), initial
+    assert not list(caller_base.iterdir()), "benchmark wrote to the caller's managed base"
+    for directory in (protected, measured):
+        assert not (directory / "index").exists() and not (directory / "tmp").exists()
     (protected / ".keep").touch(exist_ok=False)
     second = run(binary)
     assert second.returncode == 0, second.stderr + second.stdout
@@ -79,6 +94,9 @@ with tempfile.TemporaryDirectory(prefix="cache-producers.", dir=repo / ".cache")
     assert failure.returncode != 0
     failed, = set(benchmark_dir.glob("index-validation.*")) - prior
     assert not (failed / ".silphscope-disposable").exists()
+    empty = subprocess.run(["bash", str(producer), str(snapshot), "/usr/bin/true", "/usr/bin/true", "1"],
+                           env=environment, capture_output=True, text=True)
+    assert empty.returncode != 0 and "missing index metadata" in empty.stderr, empty.stderr + empty.stdout
     questions = work / "questions.tsv"
     questions.write_text("Create\tmain.go::Create\n")
     (root / "Cargo.toml").write_text('[package]\nname = "no-target"\nversion = "0.0.0"\nedition = "2021"\n')
