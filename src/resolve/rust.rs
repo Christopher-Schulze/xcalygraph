@@ -859,7 +859,7 @@ impl<'a> Index<'a> {
     /// other crates included.
     pub(super) fn rust_implementing(&self, bound: u32, name: &str) -> impl Iterator<Item = u32> {
         let wanted = self.symbols[bound as usize].name;
-        let known = self.by_name.get(name).into_iter().flatten().copied();
+        let known = self.ids_named(name).iter().copied();
         known.filter(move |&method| {
             self.symbols[method as usize].kind.is_callable()
                 && self.rust_trait_of(method) == Some(wanted.as_str())

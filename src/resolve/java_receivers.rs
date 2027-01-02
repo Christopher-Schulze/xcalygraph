@@ -46,10 +46,8 @@ impl Index<'_> {
                 return None;
             }
             let members: Vec<u32> = self
-                .by_name
-                .get(reference.name.as_str())
-                .into_iter()
-                .flatten()
+                .ids_named(reference.name.as_str())
+                .iter()
                 .copied()
                 .filter(|&member| {
                     let symbol = &self.symbols[member as usize];

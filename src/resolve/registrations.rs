@@ -561,7 +561,7 @@ impl<'a> Index<'a> {
         let own = self.file_type(file);
         let class = class.replace('.', "::");
         let last = class.rsplit("::").next().unwrap_or(&class);
-        let known = self.by_name.get(last).into_iter().flatten().copied();
+        let known = self.ids_named(last).iter().copied();
         let found = known.filter(|&it| {
             let it = &self.symbols[it as usize];
             let other = self.file_type(it.file);
@@ -928,7 +928,7 @@ impl<'a> Index<'a> {
         }
         // `api.MapOrders()` of C#: a method that extends the router.
         if self.file_type(file) == Some(FileType::CSharp) && !path.contains('.') {
-            let named = self.by_name.get(path).into_iter().flatten().copied();
+            let named = self.ids_named(path).iter().copied();
             let own = |symbol: &u32| {
                 let other = self.symbols[*symbol as usize].file;
                 self.dotnet_projects.same(file, other)

@@ -41,10 +41,8 @@ impl Index<'_> {
             facts::LISP_DISPATCH => {
                 let module = self.module_of(file);
                 let methods: smallvec::SmallVec<[(u32, Confidence); 4]> = self
-                    .by_name
-                    .get(reference.name.as_str())
-                    .into_iter()
-                    .flatten()
+                    .ids_named(reference.name.as_str())
+                    .iter()
                     .filter(|&&candidate| {
                         let symbol = &self.symbols[candidate as usize];
                         symbol.kind.is_callable()
@@ -73,20 +71,13 @@ impl Index<'_> {
         reference: &Ref,
     ) -> Option<Outcome> {
         let module = self.module_of(file);
-        let accessors: Ids = self
-            .by_name
-            .get(reference.name.as_str())
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|&candidate| {
-                let symbol = &self.symbols[candidate as usize];
-                let home = self.module_of(symbol.file);
-                symbol.kind == SymKind::Method
-                    && self.file_type(symbol.file) == Some(FileType::Lisp)
-                    && (home == module || imports.globs.contains(&home))
-            })
-            .collect();
+        let accessors: Ids = self.matching_ids(reference.name.as_str(), |candidate| {
+            let symbol = &self.symbols[candidate as usize];
+            let home = self.module_of(symbol.file);
+            symbol.kind == SymKind::Method
+                && self.file_type(symbol.file) == Some(FileType::Lisp)
+                && (home == module || imports.globs.contains(&home))
+        });
         match accessors.as_slice() {
             [] => {}
             // Several classes with an accessor of one name: the object decides.

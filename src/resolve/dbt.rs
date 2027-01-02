@@ -54,10 +54,9 @@ impl<'a> Index<'a> {
             )
         };
         let kinds = |kind: SymKind| -> Ids {
-            let named = self.by_name.get(name).into_iter().flatten().copied();
-            named
-                .filter(|id| sql(id) && self.symbols[*id as usize].kind == kind)
-                .collect()
+            self.matching_ids(name, |id| {
+                sql(&id) && self.symbols[id as usize].kind == kind
+            })
         };
         match form {
             "ref" => {
@@ -118,15 +117,12 @@ impl<'a> Index<'a> {
                 if macros.is_empty()
                     && let Some(test) = name.strip_prefix("test_")
                 {
-                    let named = self.by_name.get(test).into_iter().flatten().copied();
-                    macros = named
-                        .filter(|id| {
-                            let signature = &self.symbols[*id as usize].signature;
-                            sql(id)
-                                && (signature.starts_with("test ")
-                                    || signature.starts_with("data_test "))
-                        })
-                        .collect();
+                    macros = self.matching_ids(test, |id| {
+                        let signature = &self.symbols[id as usize].signature;
+                        sql(&id)
+                            && (signature.starts_with("test ")
+                                || signature.starts_with("data_test "))
+                    });
                 }
                 self.dbt_chosen(own, group, macros.into_iter())
             }

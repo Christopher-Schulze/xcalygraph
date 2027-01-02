@@ -259,16 +259,10 @@ impl<'a> Index<'a> {
     }
 
     fn jinja_symbols(&self, file: u32, name: &str, kind: impl Fn(SymKind) -> bool) -> Ids {
-        self.by_name
-            .get(name)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|&symbol| {
-                let symbol = &self.symbols[symbol as usize];
-                symbol.file == file && kind(symbol.kind)
-            })
-            .collect()
+        self.matching_ids(name, |symbol| {
+            let symbol = &self.symbols[symbol as usize];
+            symbol.file == file && kind(symbol.kind)
+        })
     }
 
     /// A macro or an exported name of a template.
@@ -437,7 +431,7 @@ impl<'a> Index<'a> {
         };
         let mut found = Ids::new();
         let mut certain = true;
-        for &symbol in self.by_name.get(name).into_iter().flatten() {
+        for &symbol in self.ids_named(name) {
             let named = &self.symbols[symbol as usize];
             if named.kind != SymKind::Var || self.file_type(named.file) != Some(FileType::Yaml) {
                 continue;
@@ -538,20 +532,13 @@ impl<'a> Index<'a> {
                 if OF_PYTHON.contains(&name) {
                     return Outcome::External;
                 }
-                let mut found: Ids = self
-                    .by_name
-                    .get(name)
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .filter(|&symbol| {
-                        let symbol = &self.symbols[symbol as usize];
-                        // `h.is_field_error()`: a module that the context holds.
-                        let function = symbol.kind == SymKind::Fn && name.contains('_');
-                        (symbol.kind == SymKind::Method || function)
-                            && self.file_type(symbol.file) == Some(FileType::Python)
-                    })
-                    .collect();
+                let mut found: Ids = self.matching_ids(name, |symbol| {
+                    let symbol = &self.symbols[symbol as usize];
+                    // `h.is_field_error()`: a module that the context holds.
+                    let function = symbol.kind == SymKind::Fn && name.contains('_');
+                    (symbol.kind == SymKind::Method || function)
+                        && self.file_type(symbol.file) == Some(FileType::Python)
+                });
                 self.retain_nearest(file, &mut found);
                 if found.len() == 1 {
                     inferred(found)

@@ -615,7 +615,7 @@ impl<'a> Index<'a> {
                                 Some(FileType::C | FileType::Cpp)
                             )
                     };
-                    let known = self.by_name.get(name).into_iter().flatten().copied();
+                    let known = self.ids_named(name).iter().copied();
                     found.extend(known.filter(foreign));
                 }
                 outcome(found)

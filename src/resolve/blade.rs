@@ -573,7 +573,7 @@ impl<'a> Index<'a> {
         let node = |view: u32| self.symbols.len() as u32 + view;
         let blade = self.blade();
         let named = |name: &str| {
-            let known = self.by_name.get(name).into_iter().flatten().copied();
+            let known = self.ids_named(name).iter().copied();
             known.filter(|&symbol| self.same_application(blade, file, symbol))
         };
         // `[OrderController::class, 'show']`, a class alone is called itself.

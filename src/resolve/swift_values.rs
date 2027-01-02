@@ -47,21 +47,14 @@ impl Index<'_> {
         if name == "init" {
             return Outcome::Unresolved;
         }
-        let mut found: Ids = self
-            .by_name
-            .get(name)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|&symbol| {
-                let record = &self.symbols[symbol as usize];
-                self.file_type(record.file) == Some(FileType::Swift)
-                    && (record.kind == SymKind::Const
-                        && record.parent != NONE
-                        && self.symbols[record.parent as usize].kind == SymKind::Enum
-                        || record.signature.contains("static "))
-            })
-            .collect();
+        let mut found: Ids = self.matching_ids(name, |symbol| {
+            let record = &self.symbols[symbol as usize];
+            self.file_type(record.file) == Some(FileType::Swift)
+                && (record.kind == SymKind::Const
+                    && record.parent != NONE
+                    && self.symbols[record.parent as usize].kind == SymKind::Enum
+                    || record.signature.contains("static "))
+        });
         self.retain_payload(reference, &mut found);
         retain_labeled(&mut found);
         if found.len() > 1 {
@@ -133,22 +126,15 @@ impl Index<'_> {
         }
         // The type of the project around the call, else the name of the extended one.
         let own = self.owner_type(file, reference.scope);
-        let found: Ids = self
-            .by_name
-            .get(reference.name.as_str())
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|&method| {
-                let symbol = &self.symbols[method as usize];
-                symbol.kind == SymKind::Method
-                    && self.module_of(symbol.file) == self.module_of(file)
-                    && match &own {
-                        Some(own) => own.iter().any(|&class| self.swift_member_of(class, method)),
-                        None => self.owner_name(method) == owner,
-                    }
-            })
-            .collect();
+        let found: Ids = self.matching_ids(reference.name.as_str(), |method| {
+            let symbol = &self.symbols[method as usize];
+            symbol.kind == SymKind::Method
+                && self.module_of(symbol.file) == self.module_of(file)
+                && match &own {
+                    Some(own) => own.iter().any(|&class| self.swift_member_of(class, method)),
+                    None => self.owner_name(method) == owner,
+                }
+        });
         (!found.is_empty())
             .then(|| super::pick_members(self, found, Confidence::Exact, reference.arity))
     }
@@ -289,17 +275,10 @@ impl Index<'_> {
             })
             .collect();
         let mut found = self.members_of(&types, name);
-        found.extend(
-            self.by_name
-                .get(name)
-                .into_iter()
-                .flatten()
-                .copied()
-                .filter(|&symbol| {
-                    let record = &self.symbols[symbol as usize];
-                    record.kind == SymKind::Const && types.contains(&record.parent)
-                }),
-        );
+        found.extend(self.ids_named(name).iter().copied().filter(|&symbol| {
+            let record = &self.symbols[symbol as usize];
+            record.kind == SymKind::Const && types.contains(&record.parent)
+        }));
         // The case of a nested enum has the outer type for an owner; what an extension adds has
         // no parent.
         found.retain(|&mut symbol| {

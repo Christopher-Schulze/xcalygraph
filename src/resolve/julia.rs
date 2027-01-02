@@ -150,12 +150,7 @@ impl<'a> Index<'a> {
 
         let marker = format!("{JULIA_BASE_MODULE}.{}(", reference.name);
         let mut targets = Vec::new();
-        for &candidate in self
-            .by_name
-            .get(reference.name.as_str())
-            .into_iter()
-            .flatten()
-        {
+        for &candidate in self.ids_named(reference.name.as_str()) {
             let symbol = &self.symbols[candidate as usize];
             if !symbol.kind.is_callable()
                 || self.file_type(symbol.file) != Some(FileType::Julia)

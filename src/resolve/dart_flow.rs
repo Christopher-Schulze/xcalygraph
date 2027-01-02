@@ -388,7 +388,7 @@ impl Index<'_> {
 
     /// Whether the project has a function or type of a name, which can give a value of its own.
     fn dart_function(&self, name: &str) -> bool {
-        let named = self.by_name.get(name).into_iter().flatten();
+        let named = self.ids_named(name).iter();
         named.into_iter().any(|&symbol| {
             let record = &self.symbols[symbol as usize];
             self.file_type(record.file) == Some(FileType::Dart)

@@ -164,7 +164,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 364;
+pub const RESOLVE_VERSION: u32 = 365;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -1813,18 +1813,31 @@ impl<'a> Index<'a> {
         }
     }
 
+    /// Borrow every candidate in index order, including duplicates.
+    fn ids_named(&self, name: &str) -> &[u32] {
+        self.by_name.get(name).map_or(&[], Ids::as_slice)
+    }
+
+    fn type_ids_named(&self, name: &str) -> &[u32] {
+        self.types_by_name.get(name).map_or(&[], Ids::as_slice)
+    }
+
+    fn matching_ids(&self, name: &str, keep: impl Fn(u32) -> bool) -> Ids {
+        let mut found = Ids::new();
+        for &id in self.ids_named(name) {
+            if keep(id) {
+                found.push(id);
+            }
+        }
+        found
+    }
+
     /// `module` symbols of a language named `name` (Julia, OCaml nested modules).
     fn module_symbols(&self, name: &str, file_type: FileType) -> Ids {
-        self.by_name
-            .get(name)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|&symbol| {
-                let symbol = &self.symbols[symbol as usize];
-                symbol.kind == SymKind::Mod && self.file_type(symbol.file) == Some(file_type)
-            })
-            .collect()
+        self.matching_ids(name, |symbol| {
+            let symbol = &self.symbols[symbol as usize];
+            symbol.kind == SymKind::Mod && self.file_type(symbol.file) == Some(file_type)
+        })
     }
 
     /// Julia `Util.check`, OCaml `Store.find` and `Repo.find` (file or nested module), R
@@ -1865,10 +1878,8 @@ impl<'a> Index<'a> {
             .module_symbols(last, file_type)
             .iter()
             .flat_map(|&module| {
-                self.by_name
-                    .get(name)
-                    .into_iter()
-                    .flatten()
+                self.ids_named(name)
+                    .iter()
                     .copied()
                     .filter(move |&member| self.symbols[member as usize].parent == module)
             })
@@ -2395,14 +2406,9 @@ impl<'a> Index<'a> {
         let symbol = &self.symbols[type_symbol as usize];
         if symbol.kind == SymKind::Mod {
             // Module blocks (Julia, OCaml): every symbol declared in the body.
-            return self
-                .by_name
-                .get(name)
-                .into_iter()
-                .flatten()
-                .copied()
-                .filter(|&member| self.symbols[member as usize].parent == type_symbol)
-                .collect();
+            return self.matching_ids(name, |member| {
+                self.symbols[member as usize].parent == type_symbol
+            });
         }
         if jvm::is_jvm(self.file_type(symbol.file))
             || self.file_type(symbol.file) == Some(FileType::Python)
@@ -2542,20 +2548,14 @@ impl<'a> Index<'a> {
     /// Nested classes can share a simple name. Keep the declaring identity through
     /// constructor and method lookup, including Python's `self.Inner().method()`.
     fn declared_members(&self, type_symbol: u32, name: &str) -> Ids {
-        self.by_name
-            .get(name)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|&member| {
-                let symbol = &self.symbols[member as usize];
-                symbol.parent == type_symbol
-                    && (symbol.kind.is_callable()
-                        || matches!(symbol.kind, SymKind::Const | SymKind::Var)
-                        || (symbol.kind == SymKind::Class
-                            && self.file_type(symbol.file) == Some(FileType::Python)))
-            })
-            .collect()
+        self.matching_ids(name, |member| {
+            let symbol = &self.symbols[member as usize];
+            symbol.parent == type_symbol
+                && (symbol.kind.is_callable()
+                    || matches!(symbol.kind, SymKind::Const | SymKind::Var)
+                    || (symbol.kind == SymKind::Class
+                        && self.file_type(symbol.file) == Some(FileType::Python)))
+        })
     }
 
     /// Resolves a type name as written in `file` (`T`, `pkg.T`, `a::b::T`, `Self`). A file asks
@@ -3088,10 +3088,8 @@ impl<'a> Index<'a> {
             return None;
         }
         let candidates: Ids = self
-            .types_by_name
-            .get(name)
-            .into_iter()
-            .flatten()
+            .type_ids_named(name)
+            .iter()
             .copied()
             .filter(|&s| nested_visible(s))
             .filter(|&s| !swift || !self.swift_hidden(file, s))
@@ -3391,18 +3389,11 @@ impl<'a> Index<'a> {
         let mut parts: Ids = Ids::from_slice(types);
         for &type_symbol in types {
             let name = self.symbols[type_symbol as usize].name.as_str();
-            parts.extend(
-                self.by_name
-                    .get(name)
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .filter(|&part| {
-                        let symbol = &self.symbols[part as usize];
-                        matches!(symbol.kind, SymKind::Class | SymKind::Iface)
-                            && self.file_type(symbol.file) == Some(FileType::ObjC)
-                    }),
-            );
+            parts.extend(self.ids_named(name).iter().copied().filter(|&part| {
+                let symbol = &self.symbols[part as usize];
+                matches!(symbol.kind, SymKind::Class | SymKind::Iface)
+                    && self.file_type(symbol.file) == Some(FileType::ObjC)
+            }));
         }
         parts.sort_unstable();
         parts.dedup();
@@ -3427,10 +3418,8 @@ impl<'a> Index<'a> {
         };
         let enclosing = parent(class);
         parts.extend(
-            self.types_by_name
-                .get(owner.name.as_str())
-                .into_iter()
-                .flatten()
+            self.type_ids_named(owner.name.as_str())
+                .iter()
                 .copied()
                 .filter(|&part| {
                     let symbol = &self.symbols[part as usize];
@@ -5722,14 +5711,9 @@ impl<'a> Index<'a> {
                 let other = &self.input.files[self.symbols[symbol as usize].file as usize].path;
                 modules::parent_dir(other)
             };
-            let units: Ids = self
-                .by_name
-                .get(name)
-                .into_iter()
-                .flatten()
-                .copied()
-                .filter(|&symbol| self.symbols[symbol as usize].kind == SymKind::Svc)
-                .collect();
+            let units: Ids = self.matching_ids(name, |symbol| {
+                self.symbols[symbol as usize].kind == SymKind::Svc
+            });
             // The own folder, or the one above a drop-in, before other places.
             let own = modules::parent_dir(path);
             let near = units
@@ -5802,24 +5786,17 @@ impl<'a> Index<'a> {
                 } else {
                     "package.json"
                 };
-                let candidates: Ids = self
-                    .by_name
-                    .get(name)
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .filter(|&symbol| {
-                        task_kind(symbol)
-                            && self.input.files[self.symbols[symbol as usize].file as usize]
-                                .path
-                                .rsplit('/')
-                                .next()
-                                .is_some_and(|file_name| {
-                                    file_name == manifest
-                                        || (runner == "make" && file_name.ends_with(".mk"))
-                                })
-                    })
-                    .collect();
+                let candidates: Ids = self.matching_ids(name, |symbol| {
+                    task_kind(symbol)
+                        && self.input.files[self.symbols[symbol as usize].file as usize]
+                            .path
+                            .rsplit('/')
+                            .next()
+                            .is_some_and(|file_name| {
+                                file_name == manifest
+                                    || (runner == "make" && file_name.ends_with(".mk"))
+                            })
+                });
                 let dir = modules::parent_dir(&self.input.files[file as usize].path);
                 let nearest = candidates.iter().copied().max_by_key(|&symbol| {
                     let other = modules::parent_dir(
@@ -6112,30 +6089,23 @@ impl<'a> Index<'a> {
         if normalized.contains('.')
             && let Some(name) = normalized.rsplit('.').next()
         {
-            let exact: Ids = self
-                .by_name
-                .get(name)
-                .into_iter()
-                .flatten()
-                .copied()
-                .filter(|&symbol| {
-                    let qualified = &self.symbols[symbol as usize].qualified;
-                    let mut rest = normalized.as_str();
-                    // The same name with `.` for each `::`, without a copy per candidate.
-                    qualified.len() >= rest.len()
-                        && qualified.split("::").enumerate().all(|(at, part)| {
-                            let inner = if at == 0 {
-                                Some(rest)
-                            } else {
-                                rest.strip_prefix('.')
-                            };
-                            let behind = inner.and_then(|inner| inner.strip_prefix(part));
-                            rest = behind.unwrap_or("");
-                            behind.is_some()
-                        })
-                        && rest.is_empty()
-                })
-                .collect();
+            let exact: Ids = self.matching_ids(name, |symbol| {
+                let qualified = &self.symbols[symbol as usize].qualified;
+                let mut rest = normalized.as_str();
+                // The same name with `.` for each `::`, without a copy per candidate.
+                qualified.len() >= rest.len()
+                    && qualified.split("::").enumerate().all(|(at, part)| {
+                        let inner = if at == 0 {
+                            Some(rest)
+                        } else {
+                            rest.strip_prefix('.')
+                        };
+                        let behind = inner.and_then(|inner| inner.strip_prefix(part));
+                        rest = behind.unwrap_or("");
+                        behind.is_some()
+                    })
+                    && rest.is_empty()
+            });
             if let [only] = exact.as_slice() {
                 return Outcome::Targets(
                     smallvec::smallvec![(*only, Confidence::Exact)],
@@ -6191,25 +6161,14 @@ impl<'a> Index<'a> {
         let name = normalized.rsplit('.').next().unwrap_or(&normalized);
         let unqualified = normalized == name;
         let plain_word = name.bytes().all(|byte| byte.is_ascii_lowercase());
-        let mut candidates: Ids = self
-            .by_name
-            .get(name)
-            .into_iter()
-            .flatten()
-            .copied()
-            .collect();
+        let mut candidates: Ids = Ids::from_slice(self.ids_named(name));
         if unqualified && normalized.bytes().any(|byte| byte.is_ascii_uppercase()) {
             normalized.make_ascii_lowercase();
-            candidates.extend(
-                self.by_name
-                    .get(normalized.as_str())
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .filter(|&symbol| {
-                        self.file_type(self.symbols[symbol as usize].file) == Some(FileType::Lisp)
-                    }),
-            );
+            candidates.extend(self.ids_named(normalized.as_str()).iter().copied().filter(
+                |&symbol| {
+                    self.file_type(self.symbols[symbol as usize].file) == Some(FileType::Lisp)
+                },
+            ));
         }
         candidates.retain(|&mut symbol| {
             let record = &self.symbols[symbol as usize];
@@ -6422,10 +6381,7 @@ impl<'a> Index<'a> {
                 name
             });
         let rules = |name: &str| -> Ids {
-            let named = self.by_name.get(name).into_iter().flatten().copied();
-            named
-                .filter(|&symbol| self.symbols[symbol as usize].file == sheet)
-                .collect()
+            self.matching_ids(name, |symbol| self.symbols[symbol as usize].file == sheet)
         };
         let mut found = rules(&written);
         if found.is_empty() {
@@ -6455,16 +6411,9 @@ impl<'a> Index<'a> {
     /// the same directory or package win over unrelated apps; tied candidates stay ambiguous
     /// and produce no edge.
     fn resolve_css_selector(&self, file: u32, mention: &str) -> Outcome {
-        let candidates: Ids = self
-            .by_name
-            .get(mention)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|&symbol| {
-                self.file_type(self.symbols[symbol as usize].file) == Some(FileType::Css)
-            })
-            .collect();
+        let candidates: Ids = self.matching_ids(mention, |symbol| {
+            self.file_type(self.symbols[symbol as usize].file) == Some(FileType::Css)
+        });
         if candidates.is_empty() {
             return Outcome::Unresolved;
         }
@@ -6585,14 +6534,8 @@ impl<'a> Index<'a> {
                 // Stale only when the head names a type of the root that has neither a member
                 // nor a field of that name.
                 let member = last.split('.').next().unwrap_or(last);
-                let types: Ids = self
-                    .by_name
-                    .get(head)
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .filter(|&symbol| self.symbols[symbol as usize].kind.is_type())
-                    .collect();
+                let types: Ids =
+                    self.matching_ids(head, |symbol| self.symbols[symbol as usize].kind.is_type());
                 !types.is_empty()
                     && types.iter().all(|&type_symbol| {
                         self.members(type_symbol, member).is_empty()
@@ -7002,12 +6945,7 @@ impl<'a> Index<'a> {
                     }
                     SymKind::Method | SymKind::Fn => {
                         let qualified = candidate.qualified.as_str();
-                        for &class_symbol in self
-                            .by_name
-                            .get(reference.name.as_str())
-                            .into_iter()
-                            .flatten()
-                        {
+                        for &class_symbol in self.ids_named(reference.name.as_str()) {
                             let class = &self.symbols[class_symbol as usize];
                             if matches!(class.kind, SymKind::Class | SymKind::Struct)
                                 && qualified
@@ -7097,7 +7035,7 @@ impl<'a> Index<'a> {
                 return outcome;
             }
             // Nothing is known about the owner, so the call reaches the declared name.
-            let named = self.by_name.get(name).into_iter().flatten();
+            let named = self.ids_named(name).iter();
             let declared = named.copied().find(|&id| {
                 let symbol = &self.symbols[id as usize];
                 symbol.file == file && symbol.parent == u32::MAX && symbol.kind == SymKind::Const
@@ -8019,21 +7957,14 @@ impl<'a> Index<'a> {
                         self.lua_imported_member(file, Some(qualifier), member, reference)
                     })
             } else if is_identifier(alias) && alias != reference.name.as_str() {
-                let candidates: Ids = self
-                    .by_name
-                    .get(alias)
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .filter(|&id| {
-                        let s = &self.symbols[id as usize];
-                        s.exported
-                            && s.parent == NONE
-                            && s.kind.is_callable()
-                            && self.file_type(s.file) == Some(FileType::Lua)
-                            && lua_owner(&s.signature, &s.name).is_none()
-                    })
-                    .collect();
+                let candidates: Ids = self.matching_ids(alias, |id| {
+                    let s = &self.symbols[id as usize];
+                    s.exported
+                        && s.parent == NONE
+                        && s.kind.is_callable()
+                        && self.file_type(s.file) == Some(FileType::Lua)
+                        && lua_owner(&s.signature, &s.name).is_none()
+                });
                 pick(&candidates, Confidence::Inferred)
             } else {
                 continue;
@@ -8980,16 +8911,13 @@ impl<'a> Index<'a> {
                 .resolve_type(file, Some(imports), reference.scope, qualifier)
                 .is_none()
         {
-            let named = self.by_name.get(name).into_iter().flatten().copied();
-            let functions: Ids = named
-                .filter(|&symbol| {
-                    let record = &self.symbols[symbol as usize];
-                    record.parent == NONE
-                        && record.kind.is_callable()
-                        && self.owner_name(symbol).is_empty()
-                        && self.module_of(record.file) == module
-                })
-                .collect();
+            let functions: Ids = self.matching_ids(name, |symbol| {
+                let record = &self.symbols[symbol as usize];
+                record.parent == NONE
+                    && record.kind.is_callable()
+                    && self.owner_name(symbol).is_empty()
+                    && self.module_of(record.file) == module
+            });
             if !functions.is_empty() {
                 let confidence = if functions.len() == 1 {
                     Confidence::Exact
@@ -9137,7 +9065,7 @@ impl<'a> Index<'a> {
             let mut members = self.members_of(&classes, name);
             if members.is_empty() {
                 // `new com.shop.Store.Row()`
-                let named = self.types_by_name.get(name).into_iter().flatten();
+                let named = self.type_ids_named(name).iter();
                 members = named
                     .copied()
                     .filter(|&id| classes.contains(&self.symbols[id as usize].parent))
@@ -9678,22 +9606,15 @@ impl<'a> Index<'a> {
                 if self.file_type(file) == Some(FileType::Cpp)
                     && matches!(name, "operator==" | "operator!=")
                 {
-                    let free: Ids = self
-                        .by_name
-                        .get(name)
-                        .into_iter()
-                        .flatten()
-                        .copied()
-                        .filter(|&member| {
-                            let symbol = &self.symbols[member as usize];
-                            symbol.kind == SymKind::Fn
-                                && types.iter().any(|&type_symbol| {
-                                    symbol
-                                        .signature
-                                        .contains(self.symbols[type_symbol as usize].name.as_str())
-                                })
-                        })
-                        .collect();
+                    let free: Ids = self.matching_ids(name, |member| {
+                        let symbol = &self.symbols[member as usize];
+                        symbol.kind == SymKind::Fn
+                            && types.iter().any(|&type_symbol| {
+                                symbol
+                                    .signature
+                                    .contains(self.symbols[type_symbol as usize].name.as_str())
+                            })
+                    });
                     if let [only] = free.as_slice() {
                         return exact(*only);
                     }
@@ -11519,7 +11440,7 @@ impl<'a> Index<'a> {
             .collect();
         let fields = self.field_owners.get(name).map_or(&[][..], |ids| ids);
         let mut owners = self.in_modules(fields, &modules);
-        let named = self.by_name.get(name).map_or(&[][..], |ids| ids);
+        let named = self.ids_named(name);
         owners.extend(
             self.in_modules(named, &modules)
                 .into_iter()
@@ -11582,7 +11503,7 @@ impl<'a> Index<'a> {
                 parent == NONE || self.symbols[parent as usize].kind.is_type()
             }
         };
-        let named = self.by_name.get(name).map_or(&[][..], |ids| ids.as_slice());
+        let named = self.ids_named(name);
         let own = match reach {
             Reach::Imported(module) => Some(module),
             Reach::Root => None,

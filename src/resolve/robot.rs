@@ -375,12 +375,7 @@ impl Index<'_> {
                         .strip_prefix(folder)
                         .is_some_and(|rest| rest.starts_with('/') && rest.ends_with(".py"))
                 };
-                let mut known = self
-                    .types_by_name
-                    .get(name)
-                    .into_iter()
-                    .flatten()
-                    .filter(inside);
+                let mut known = self.type_ids_named(name).iter().filter(inside);
                 if let (Some(&only), None) = (known.next(), known.next()) {
                     return self.robot_class(only);
                 }

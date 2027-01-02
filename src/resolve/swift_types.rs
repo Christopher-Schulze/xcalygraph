@@ -1064,7 +1064,7 @@ impl Index<'_> {
             return None;
         }
         let own = base(text);
-        let mut named = self.by_name.get(name).into_iter().flatten();
+        let mut named = self.ids_named(name).iter();
         Some(named.any(|&symbol| {
             let owner = self.owner_name(symbol);
             self.symbols[symbol as usize].parent == NONE
@@ -1084,16 +1084,13 @@ impl Index<'_> {
             None => {
                 let own = base(text);
                 let protocols = protocols(text);
-                let named = self.by_name.get(name).into_iter().flatten().copied();
-                named
-                    .filter(|&method| {
-                        let symbol = &self.symbols[method as usize];
-                        symbol.kind == SymKind::Method && symbol.parent == NONE && {
-                            let owner = self.owner_name(method);
-                            *owner == *own || protocols.contains(&&*owner)
-                        }
-                    })
-                    .collect()
+                self.matching_ids(name, |method| {
+                    let symbol = &self.symbols[method as usize];
+                    symbol.kind == SymKind::Method && symbol.parent == NONE && {
+                        let owner = self.owner_name(method);
+                        *owner == *own || protocols.contains(&&*owner)
+                    }
+                })
             }
         };
         found.sort_unstable();

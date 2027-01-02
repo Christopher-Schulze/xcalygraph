@@ -213,7 +213,7 @@ impl Index<'_> {
         name: &str,
         wanted: fn(SymKind) -> bool,
     ) -> impl Iterator<Item = u32> + 'n {
-        let named = self.by_name.get(name).into_iter().flatten().copied();
+        let named = self.ids_named(name).iter().copied();
         named.filter(move |&id| {
             let symbol = &self.symbols[id as usize];
             wanted(symbol.kind) && is_cfamily(self.file_type(symbol.file))

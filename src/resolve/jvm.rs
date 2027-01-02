@@ -480,7 +480,7 @@ impl Index<'_> {
 
     /// Whether a class or interface of Kotlin or Java has a method of the name.
     fn jvm_method_named(&self, name: &str) -> bool {
-        self.by_name.get(name).into_iter().flatten().any(|&method| {
+        self.ids_named(name).iter().any(|&method| {
             let symbol = &self.symbols[method as usize];
             symbol.kind == SymKind::Method
                 && is_jvm(self.file_type(symbol.file))

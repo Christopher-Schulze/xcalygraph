@@ -305,24 +305,17 @@ impl Index<'_> {
             return Ids::new();
         }
         let owner = Self::normalized_owner(&self.owner_name(declaration));
-        let definitions: Ids = self
-            .by_name
-            .get(symbol.name.as_str())
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|&candidate| {
-                let other = &self.symbols[candidate as usize];
-                other.flags & FLAG_DECLARATION == 0
-                    && if symbol.kind.is_callable() {
-                        matches!(other.kind, SymKind::Fn | SymKind::Method)
-                    } else {
-                        other.kind == symbol.kind
-                    }
-                    && is_cfamily(self.file_type(other.file))
-                    && Self::normalized_owner(&self.owner_name(candidate)) == owner
-            })
-            .collect();
+        let definitions: Ids = self.matching_ids(symbol.name.as_str(), |candidate| {
+            let other = &self.symbols[candidate as usize];
+            other.flags & FLAG_DECLARATION == 0
+                && if symbol.kind.is_callable() {
+                    matches!(other.kind, SymKind::Fn | SymKind::Method)
+                } else {
+                    other.kind == symbol.kind
+                }
+                && is_cfamily(self.file_type(other.file))
+                && Self::normalized_owner(&self.owner_name(candidate)) == owner
+        });
         match definitions.as_slice() {
             [] | [_] => definitions,
             // C has no overloads: every definition of the name is a form of the one function.
@@ -542,23 +535,16 @@ impl Index<'_> {
     /// the written one.
     pub(super) fn cpp_qualified(&self, qualifier: &str, name: &str) -> Option<Ids> {
         let written = format!("{}.{name}", qualifier.replace("::", "."));
-        let found: Ids = self
-            .by_name
-            .get(name)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|&candidate| {
-                let symbol = &self.symbols[candidate as usize];
-                matches!(
-                    self.file_type(symbol.file),
-                    Some(FileType::Cpp | FileType::Ruby)
-                ) && (symbol.parent != super::NONE
-                    || self.file_type(symbol.file) != Some(FileType::Ruby))
-                    && !self.is_local_class(symbol.parent)
-                    && has_qualified_suffix(&symbol.qualified.replace("::", "."), &written)
-            })
-            .collect();
+        let found: Ids = self.matching_ids(name, |candidate| {
+            let symbol = &self.symbols[candidate as usize];
+            matches!(
+                self.file_type(symbol.file),
+                Some(FileType::Cpp | FileType::Ruby)
+            ) && (symbol.parent != super::NONE
+                || self.file_type(symbol.file) != Some(FileType::Ruby))
+                && !self.is_local_class(symbol.parent)
+                && has_qualified_suffix(&symbol.qualified.replace("::", "."), &written)
+        });
         (!found.is_empty()).then_some(found)
     }
 }

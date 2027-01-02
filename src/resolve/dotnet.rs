@@ -677,7 +677,7 @@ impl Index<'_> {
         feature = "lang-dart"
     ))]
     pub(super) fn instance_method_named(&self, name: &str) -> bool {
-        self.by_name.get(name).into_iter().flatten().any(|&method| {
+        self.ids_named(name).iter().any(|&method| {
             let symbol = &self.symbols[method as usize];
             symbol.kind == SymKind::Method
                 && !symbol.signature.contains("(this ")
@@ -731,20 +731,12 @@ impl Index<'_> {
     /// line names.
     pub(super) fn module_method(&self, file: u32, name: &str) -> Option<Outcome> {
         let imported = self.static_usings(file);
-        let mut found: Ids = self
-            .by_name
-            .get(name)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|&method| {
-                let symbol = &self.symbols[method as usize];
-                symbol.kind == SymKind::Method
-                    && symbol.parent != super::NONE
-                    && (imported.contains(&symbol.parent)
-                        || self.vb_modules.contains(&symbol.parent))
-            })
-            .collect();
+        let mut found: Ids = self.matching_ids(name, |method| {
+            let symbol = &self.symbols[method as usize];
+            symbol.kind == SymKind::Method
+                && symbol.parent != super::NONE
+                && (imported.contains(&symbol.parent) || self.vb_modules.contains(&symbol.parent))
+        });
         if !self.retain_seen(file, &mut found) || found.is_empty() {
             return None;
         }
@@ -774,21 +766,15 @@ impl Index<'_> {
             }
             at += 1;
         }
-        self.by_name
-            .get(name)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|&method| {
-                let symbol = &self.symbols[method as usize];
-                symbol.kind == SymKind::Method
-                    && extended_type(&symbol.signature).is_some_and(|extended| {
-                        above
-                            .iter()
-                            .any(|&class| self.symbols[class as usize].name.as_str() == extended)
-                    })
-            })
-            .collect()
+        self.matching_ids(name, |method| {
+            let symbol = &self.symbols[method as usize];
+            symbol.kind == SymKind::Method
+                && extended_type(&symbol.signature).is_some_and(|extended| {
+                    above
+                        .iter()
+                        .any(|&class| self.symbols[class as usize].name.as_str() == extended)
+                })
+        })
     }
 
     /// The type of `row` in `foreach (var row in Model.Rows)`, where another file declares `Rows`.
@@ -1073,7 +1059,7 @@ impl Index<'_> {
             } else {
                 candidates.retain(|candidate| self.can_extend_type(file, *candidate, receiver));
             }
-        } else if self.by_name.get(name).into_iter().flatten().any(|&method| {
+        } else if self.ids_named(name).iter().any(|&method| {
             let symbol = &self.symbols[method as usize];
             let module = self.module_of(symbol.file);
             symbol.kind == SymKind::Method

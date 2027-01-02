@@ -810,7 +810,7 @@ impl<'x, 'a> RustFlow<'x, 'a> {
         let symbols = &self.index.symbols;
         let block = self.index.rust_trait_block(around)?;
         let owner = self.index.rust_owner(around)?;
-        let named = self.index.by_name.get(owner).into_iter().flatten();
+        let named = self.index.ids_named(owner).iter();
         if named.copied().any(|id| symbols[id as usize].kind.is_type())
             && !self.index.rust_owner_is_parameter(around, owner)
         {
@@ -937,7 +937,7 @@ impl<'x, 'a> RustFlow<'x, 'a> {
         let of_project = |&(target, _): &(u32, Confidence)| {
             let owner = self.index.rust_owner(target).unwrap_or_default();
             let kinds = |wanted: fn(SymKind) -> bool| {
-                let named = self.index.by_name.get(owner).into_iter().flatten();
+                let named = self.index.ids_named(owner).iter();
                 named
                     .copied()
                     .any(|id| wanted(self.index.symbols[id as usize].kind))
@@ -974,7 +974,7 @@ impl<'x, 'a> RustFlow<'x, 'a> {
 
     /// The callables `name` in the `impl` blocks of a type that the project does not declare.
     fn methods_of<'s>(&'s self, owner: &'s str, name: &str) -> impl Iterator<Item = u32> + 's {
-        let known = self.index.by_name.get(name).into_iter().flatten().copied();
+        let known = self.index.ids_named(name).iter().copied();
         // A type of the project that has the name is another one.
         let taken = self.index.by_name.get(owner).is_some_and(|named| {
             named
@@ -1201,7 +1201,7 @@ impl<'x, 'a> RustFlow<'x, 'a> {
 
     /// The methods `name` of `impl Shape for [Row]` for a list.
     fn methods_of_list<'s>(&'s self, value: &'s str, name: &str) -> impl Iterator<Item = u32> + 's {
-        let known = self.index.by_name.get(name).into_iter().flatten().copied();
+        let known = self.index.ids_named(name).iter().copied();
         known.filter(move |&method| {
             self.index.symbols[method as usize].kind.is_callable()
                 && self.index.rust_list_owner(method).is_some_and(|written| {
@@ -1898,16 +1898,10 @@ impl<'x, 'a> RustFlow<'x, 'a> {
             let facts = self.index.facts(self.file);
             scope = facts.and_then(|facts| facts.symbols.get(local as usize)?.parent);
         }
-        let stated = self
-            .index
-            .by_name
-            .get(name)
-            .into_iter()
-            .flatten()
-            .find(|&&alias| {
-                let record = &self.index.symbols[alias as usize];
-                record.kind == SymKind::Alias && record.parent == class
-            });
+        let stated = self.index.ids_named(name).iter().find(|&&alias| {
+            let record = &self.index.symbols[alias as usize];
+            record.kind == SymKind::Alias && record.parent == class
+        });
         let Some(&stated) = stated else {
             return unknown();
         };
@@ -3655,7 +3649,7 @@ impl<'x, 'a> RustFlow<'x, 'a> {
             let rooted = ["crate::", "self::", "super::"]
                 .iter()
                 .any(|root| head.starts_with(root));
-            let of_name = self.index.by_name.get(last).into_iter().flatten();
+            let of_name = self.index.ids_named(last).iter();
             let types =
                 of_name.filter(|&&symbol| self.index.symbols[symbol as usize].kind.is_type());
             if !rooted || types.take(2).count() != 1 {

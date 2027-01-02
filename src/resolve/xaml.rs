@@ -193,7 +193,7 @@ impl<'a> Index<'a> {
 
     /// The declaration of a name in a line of the page.
     fn xaml_own(&self, file: u32, name: &str, line: u32) -> Outcome {
-        let known = self.by_name.get(name).into_iter().flatten().copied();
+        let known = self.ids_named(name).iter().copied();
         let own = known.into_iter().find(|&symbol| {
             let symbol = &self.symbols[symbol as usize];
             symbol.file == file && symbol.line == line
@@ -302,7 +302,7 @@ impl<'a> Index<'a> {
             .filter(|path| path.ends_with("aml"))?;
         let page = *self.path_index.get(markup)?;
         let head = reference.name.as_str();
-        let known = self.by_name.get(head).into_iter().flatten().copied();
+        let known = self.ids_named(head).iter().copied();
         let element = known.into_iter().find(|&symbol| {
             let symbol = &self.symbols[symbol as usize];
             symbol.file == page && symbol.kind == SymKind::Var && symbol.exported

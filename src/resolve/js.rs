@@ -1657,7 +1657,7 @@ impl Index<'_> {
                 self.symbols[object as usize].kind,
                 SymKind::Const | SymKind::Var
             ) {
-                let members = self.by_name.get(name).into_iter().flatten().copied();
+                let members = self.ids_named(name).iter().copied();
                 found.extend(members.filter(|&member| {
                     let member = &self.symbols[member as usize];
                     member.parent == object && member.kind.is_callable()

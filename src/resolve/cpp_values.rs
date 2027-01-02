@@ -587,15 +587,12 @@ impl<'a> Index<'a> {
     /// that name, in a function or a namespace of its own, has none of them.
     fn cpp_methods(&self, target: u32, owner: &str) -> Ids {
         let name = self.symbols[target as usize].name.as_str();
-        let named = self.by_name.get(name).into_iter().flatten().copied();
-        let mut found: Ids = named
-            .filter(|&id| {
-                let symbol = &self.symbols[id as usize];
-                symbol.kind.is_callable()
-                    && self.file_type(symbol.file) == Some(FileType::Cpp)
-                    && Self::normalized_owner(&self.owner_name(id)) == owner
-            })
-            .collect();
+        let mut found: Ids = self.matching_ids(name, |id| {
+            let symbol = &self.symbols[id as usize];
+            symbol.kind.is_callable()
+                && self.file_type(symbol.file) == Some(FileType::Cpp)
+                && Self::normalized_owner(&self.owner_name(id)) == owner
+        });
         let inside = |id: u32| {
             let parent = self.symbols[id as usize].parent;
             let class = self.symbols.get(parent as usize)?.kind.is_type();
@@ -747,10 +744,8 @@ impl<'a> Index<'a> {
             let (owner, last) = name.rsplit_once("::").unwrap_or(("", name));
             let suffix = format!("{owner}::{last}");
             let mut candidates: Ids = self
-                .types_by_name
-                .get(last)
-                .into_iter()
-                .flatten()
+                .type_ids_named(last)
+                .iter()
                 .copied()
                 .filter(is_type)
                 .filter(|&id| {
@@ -934,7 +929,7 @@ impl Evaluator<'_, '_> {
     }
 
     fn is_macro(&self, name: &str) -> bool {
-        let named = self.index.by_name.get(name).into_iter().flatten();
+        let named = self.index.ids_named(name).iter();
         named
             .into_iter()
             .any(|&id| self.index.symbols[id as usize].kind == SymKind::Macro)

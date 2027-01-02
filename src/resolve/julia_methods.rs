@@ -705,15 +705,9 @@ impl<'a> Index<'a> {
         };
         let included =
             |other: u32| other == file || imports.files.iter().any(|&(_, target)| target == other);
-        let all: Ids = self
-            .by_name
-            .get(name)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|&candidate| {
-                let symbol = &self.symbols[candidate as usize];
-                self.file_type(symbol.file) == Some(FileType::Julia)
+        let all: Ids = self.matching_ids(name, |candidate| {
+            let symbol = &self.symbols[candidate as usize];
+            self.file_type(symbol.file) == Some(FileType::Julia)
                     && (symbol.kind.is_callable() || symbol.kind.is_type())
                     && symbol.kind != SymKind::Macro
                     && !self.julia_local(candidate)
@@ -722,8 +716,7 @@ impl<'a> Index<'a> {
                     // A method in a type is a constructor of it.
                     && (symbol.kind != SymKind::Method
                         || self.symbols[symbol.parent as usize].name == symbol.name)
-            })
-            .collect();
+        });
         // What a test file defines hides the function of the package.
         let own: Ids = all
             .iter()

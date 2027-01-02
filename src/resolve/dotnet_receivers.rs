@@ -154,18 +154,15 @@ impl Index<'_> {
     /// The extensions of a name that a file sees.
     pub(super) fn extensions_named(&self, file: u32, imports: &Imports, name: &str) -> Ids {
         let own = self.module_of(file);
-        let named = self.by_name.get(name).into_iter().flatten().copied();
-        named
-            .filter(|&candidate| {
-                let symbol = &self.symbols[candidate as usize];
-                let module = self.module_of(symbol.file);
-                symbol.kind == SymKind::Method
-                    && symbol.signature.contains("(this ")
-                    && (module == own
-                        || imports.globs.contains(&module)
-                        || imports.modules.contains(&module))
-            })
-            .collect()
+        self.matching_ids(name, |candidate| {
+            let symbol = &self.symbols[candidate as usize];
+            let module = self.module_of(symbol.file);
+            symbol.kind == SymKind::Method
+                && symbol.signature.contains("(this ")
+                && (module == own
+                    || imports.globs.contains(&module)
+                    || imports.modules.contains(&module))
+        })
     }
 
     /// The extensions of a call whose first parameter takes the value in front of the dot. Nothing

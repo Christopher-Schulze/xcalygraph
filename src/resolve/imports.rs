@@ -164,7 +164,7 @@ impl<'a> Index<'a> {
         let mut candidates: Ids = Ids::new();
         let mut suffix = name;
         loop {
-            candidates.extend(self.by_name.get(suffix).into_iter().flatten().copied());
+            candidates.extend(self.ids_named(suffix).iter().copied());
             match suffix.split_once('.') {
                 Some((_, rest)) => suffix = rest,
                 None => break,
@@ -366,14 +366,7 @@ impl<'a> Index<'a> {
             (symbol.kind.is_callable() && around.kind.is_callable() && around.parent != NONE)
                 .then_some((symbol.parent, around.parent))
         };
-        let mut written: Ids = self
-            .by_name
-            .get(name)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|&symbol| writer(symbol).is_some())
-            .collect();
+        let mut written: Ids = self.matching_ids(name, |symbol| writer(symbol).is_some());
         if written.is_empty() {
             return (written, Confidence::Exact);
         }
@@ -675,17 +668,10 @@ impl<'a> Index<'a> {
             at = match at {
                 Target::Module(module) => self.zig_module_member(module, step, depth)?,
                 Target::Symbols(types) => {
-                    let found: Ids = self
-                        .by_name
-                        .get(step)
-                        .into_iter()
-                        .flatten()
-                        .copied()
-                        .filter(|&symbol| {
-                            let symbol = &self.symbols[symbol as usize];
-                            symbol.kind.is_type() && types.contains(&symbol.parent)
-                        })
-                        .collect();
+                    let found: Ids = self.matching_ids(step, |symbol| {
+                        let symbol = &self.symbols[symbol as usize];
+                        symbol.kind.is_type() && types.contains(&symbol.parent)
+                    });
                     if found.is_empty() {
                         types.iter().find_map(|&class| {
                             let home = self.symbols.get(class as usize)?.file;

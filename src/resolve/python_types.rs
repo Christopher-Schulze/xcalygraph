@@ -1364,10 +1364,8 @@ impl<'a> Evaluator<'_, 'a> {
             let symbol = self.symbol(id);
             if own || !symbol.kind.is_type() {
                 let inner = index
-                    .by_name
-                    .get(name)
-                    .into_iter()
-                    .flatten()
+                    .ids_named(name)
+                    .iter()
                     .copied()
                     .rfind(|&inner| self.symbol(inner).parent == id);
                 if let Some(inner) = inner {

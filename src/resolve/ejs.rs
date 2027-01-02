@@ -86,7 +86,7 @@ impl<'a> Index<'a> {
                     "local" => {
                         let line = value.parse().unwrap_or(0);
                         let last = name.rsplit('.').next().unwrap_or(name);
-                        let named = self.by_name.get(last).into_iter().flatten();
+                        let named = self.ids_named(last).iter();
                         let found = named.copied().find(|&symbol| {
                             let symbol = &self.symbols[symbol as usize];
                             symbol.file == file && symbol.line == line

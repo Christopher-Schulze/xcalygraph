@@ -339,10 +339,8 @@ impl Index<'_> {
     /// Classes of a name that the project of the file sees.
     fn classes_named(&self, file: u32, name: &str, component: bool) -> Ids {
         let mut found: Ids = self
-            .types_by_name
-            .get(name)
-            .into_iter()
-            .flatten()
+            .type_ids_named(name)
+            .iter()
             .copied()
             .filter(|&class| {
                 let symbol = &self.symbols[class as usize];
@@ -572,13 +570,7 @@ impl Index<'_> {
         let Some(qualifier) = reference.qualifier.as_deref() else {
             // Top-level statements declare `Program` without writing it.
             return reference.name == *"Program" && {
-                let mut own: Ids = self
-                    .types_by_name
-                    .get("Program")
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .collect();
+                let mut own: Ids = Ids::from_slice(self.type_ids_named("Program"));
                 !self.retain_seen(file, &mut own)
             };
         };

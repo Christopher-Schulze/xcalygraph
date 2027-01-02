@@ -366,7 +366,7 @@ impl<'a> Index<'a> {
 
     /// Whether only scripts declare a class, `examples/row.rb`, which the file does not load.
     pub(super) fn ruby_of_scripts(&self, file: u32, name: &str) -> bool {
-        let named = self.by_name.get(name).into_iter().flatten();
+        let named = self.ids_named(name).iter();
         let mut files = named
             .map(|&id| &self.symbols[id as usize])
             .filter(|symbol| {
