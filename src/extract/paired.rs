@@ -82,6 +82,16 @@ impl<'t> Paired<'t> {
         })
     }
 
+    /// One-byte punctuation or a single letter, zero for longer or absent tokens.
+    pub(super) fn byte(&self, index: usize) -> u8 {
+        match self.tokens.get(index) {
+            Some(token) if token.end == token.start + 1 => {
+                self.text.as_bytes()[token.start as usize]
+            }
+            _ => 0,
+        }
+    }
+
     pub(super) fn is_word(&self, index: usize) -> bool {
         self.tokens
             .get(index)
@@ -137,7 +147,7 @@ impl<'t> Paired<'t> {
                 at = self.behind(at);
                 continue;
             }
-            if self.at(at) == "," {
+            if self.byte(at) == b',' {
                 parts.push(start..at);
                 start = at + 1;
             }

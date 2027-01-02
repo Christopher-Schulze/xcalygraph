@@ -1,6 +1,7 @@
 # Keep ordinary local builds and tests small. Explicit flags and environment variables win.
 [build]
 jobs = 2
+rustc-wrapper = "scripts/utils/sccache.sh"
 
 [env]
 RUST_TEST_THREADS = "2"

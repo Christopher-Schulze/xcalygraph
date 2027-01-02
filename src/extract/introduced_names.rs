@@ -55,11 +55,6 @@ const NO_TYPE: [&str; 36] = [
     "yield",
 ];
 
-/// Statements with a name of their own in the bracket behind the word.
-const OWN_BLOCK: [&str; 9] = [
-    "catch", "fixed", "for", "foreach", "lock", "switch", "try", "using", "while",
-];
-
 /// Tokens that one search passes, and brackets around a name that it leaves: longer code ends the
 /// name where the search ends, so that no text makes a pass over it for each of its names.
 const LONGEST_SEARCH: usize = 512;
@@ -502,19 +497,18 @@ impl<'t> Names<'t> {
             if self.code.at(sign) != "=" || self.inside[around] == around {
                 return None;
             }
-            let place = (around + 1..at)
-                .filter(|&at| self.inside[at] == around && self.code.at(at) == ",")
-                .take(16)
-                .count();
             let value = self.expression(sign + 1).or_else(|| {
                 let text = self
                     .code
                     .text
                     .get(self.code.start(sign + 1)..self.value_end(sign))?;
-                let text = facts::normalize_space(text);
-                let plain = text.len() <= 160 && !text.contains(['"', '\'', '{']);
-                plain.then(|| format!("{}{}", facts::TYPEOF_PREFIX, text.trim_end()))
+                let text = plain_source(text)?;
+                Some(format!("{}{}", facts::TYPEOF_PREFIX, text.trim_end()))
             })?;
+            let place = (around + 1..at)
+                .filter(|&at| self.inside[at] == around && self.code.at(at) == ",")
+                .take(16)
+                .count();
             return Some(format!("{value}.{}{place}", facts::STEP_PART));
         }
         // `from row in rows let page = row.Page select page`
@@ -541,16 +535,13 @@ impl<'t> Names<'t> {
                 .code
                 .text
                 .get(self.code.start(at + 2)..self.code.start(end))?;
-            let text = facts::normalize_space(text);
-            let plain = text.len() <= 160 && !text.contains(['"', '\'', '{']);
-            return plain.then(|| {
-                format!(
-                    "{}{}.{}",
-                    facts::TYPEOF_PREFIX,
-                    text.trim_end(),
-                    facts::STEP_ITEM
-                )
-            });
+            let text = plain_source(text)?;
+            return Some(format!(
+                "{}{}.{}",
+                facts::TYPEOF_PREFIX,
+                text.trim_end(),
+                facts::STEP_ITEM
+            ));
         }
         let mut steps = String::new();
         for _ in 0..8 {
@@ -892,14 +883,13 @@ impl<'t> Names<'t> {
             }
             first = before;
         }
-        let from = self.line_end(value);
         match head {
             // `case let row:` holds up to the next case.
             "case" => (self.behind(at), self.case_end(at)),
             "if" | "while" | "for" | "catch" => {
                 let open = self.body(value);
                 (
-                    from.min(self.code.start(open)),
+                    self.line_end(value).min(self.code.start(open)),
                     self.code.start(self.code.behind(open).saturating_sub(1)),
                 )
             }
@@ -910,7 +900,7 @@ impl<'t> Names<'t> {
                     self.block_end(at),
                 )
             }
-            _ => (from, self.block_end(at)),
+            _ => (self.line_end(value), self.block_end(at)),
         }
     }
 
@@ -1037,90 +1027,118 @@ impl<'t> Names<'t> {
 
     /// Behind the expression at `from`.
     fn expression_end(&self, from: usize) -> usize {
-        let limit = from + LONGEST_SEARCH;
-        let mut at = from;
-        while at < self.code.count()
-            && at < limit
-            && !matches!(self.code.at(at), "," | ";" | ")" | "]" | "}")
-        {
-            at = if self.code.opens(at) {
-                self.code.behind(at)
-            } else {
-                at + 1
-            };
-        }
-        self.code.start(at)
+        self.code.start(self.expression_limit(from, false))
     }
 
     /// Behind the value of a declaration that a line break ends.
     pub(super) fn line_end(&self, sign: usize) -> usize {
-        let limit = sign + LONGEST_SEARCH;
-        let mut at = sign;
-        while at < self.code.count() && at < limit {
-            let text = self.code.at(at);
-            if matches!(text, ";" | "," | ")" | "]" | "}") {
+        let end = self.expression_limit(sign, true);
+        if end >= self.code.count() {
+            self.code.text.len()
+        } else {
+            self.code.start(end)
+        }
+    }
+
+    /// Scan single-byte delimiters and jump over paired groups. Only a line
+    /// break needs the spelling of the surrounding tokens.
+    fn expression_limit(&self, from: usize, stop_at_line: bool) -> usize {
+        let tokens = self.code.tokens.as_ref();
+        let partner = self.code.partner.as_ref();
+        let bytes = self.code.text.as_bytes();
+        let limit = tokens.len().min(from + LONGEST_SEARCH);
+        let mut at = from;
+        while at < limit {
+            let token = &tokens[at];
+            if token.end == token.start + 1
+                && matches!(
+                    bytes[token.start as usize],
+                    b';' | b',' | b')' | b']' | b'}'
+                )
+            {
                 break;
             }
-            if at > sign && self.code.line(at) > self.code.line(at - 1) {
-                let goes_on = matches!(text, "." | "?" | ":" | "&" | "|" | "+" | "-" | "*" | "/")
-                    || matches!(
-                        self.code.at(at - 1),
-                        "=" | "+" | "-" | "&" | "|" | "?" | ":" | "." | "("
-                    );
+            if stop_at_line && at > from && token.line > tokens[at - 1].line {
+                let goes_on = matches!(
+                    self.code.at(at),
+                    "." | "?" | ":" | "&" | "|" | "+" | "-" | "*" | "/"
+                ) || matches!(
+                    self.code.at(at - 1),
+                    "=" | "+" | "-" | "&" | "|" | "?" | ":" | "." | "("
+                );
                 if !goes_on {
                     break;
                 }
             }
-            at = if self.code.opens(at) {
-                self.code.behind(at)
-            } else {
-                at + 1
-            };
+            let close = partner[at] as usize;
+            at = close.max(at) + 1;
         }
-        if at >= self.code.count() {
-            self.code.text.len()
-        } else {
-            self.code.start(at)
-        }
+        at.min(tokens.len())
     }
 
     /// Where the block around a name ends: that of the statement whose bracket holds it.
     pub(super) fn block_end(&self, at: usize) -> usize {
+        let tokens = self.code.tokens.as_ref();
+        let bytes = self.code.text.as_bytes();
         let mut current = at;
         for _ in 0..MOST_LEVELS {
             let open = self.inside[current];
             if open == current {
-                return self.code.text.len();
+                return bytes.len();
             }
-            let close = self.code.behind(open).saturating_sub(1);
-            if self.code.at(open) == "{" && !self.is_pattern(open) {
-                return self.code.start(close);
+            current = open;
+            let token = &tokens[open];
+            if token.end != token.start + 1 {
+                continue;
             }
-            let word = self.code.before(open, 1);
-            let own = OWN_BLOCK.contains(&word)
-                || word == "await"
-                || self.language == FileType::Java
-                    && word == "if"
-                    && !(open..at).any(|at| self.code.at(at) == "!");
-            if self.code.at(open) == "(" && own {
-                return self.statement_end(close + 1);
+            match bytes[token.start as usize] {
+                b'{' if self.language != FileType::CSharp || !self.is_pattern(open) => {
+                    return self.code.start(self.code.behind(open).saturating_sub(1));
+                }
+                b'(' if open > 0 => {}
+                _ => continue,
             }
-            if self.language == FileType::Cpp && self.code.at(open) == "(" {
+            let previous = &tokens[open - 1];
+            if previous.end == previous.start + 1
+                && (self.language != FileType::Cpp || bytes[previous.start as usize] != b']')
+            {
+                continue;
+            }
+            let word = self.code.at(open - 1);
+            if matches!(
+                word,
+                "catch"
+                    | "fixed"
+                    | "for"
+                    | "foreach"
+                    | "lock"
+                    | "switch"
+                    | "try"
+                    | "using"
+                    | "while"
+                    | "await"
+            ) || self.language == FileType::Java
+                && word == "if"
+                && !(open..at).any(|at| self.code.at(at) == "!")
+            {
+                return self.statement_end(self.code.behind(open));
+            }
+            if self.language == FileType::Cpp {
                 // `if (Dog* pet = find()) { .. } else { .. }`, `[](Dog& pet) { .. }`
                 if word == "if" {
-                    let mut end = self.statement_last(close + 1);
+                    let mut end = self.statement_last(self.code.behind(open));
                     while self.code.at(end + 1) == "else" {
                         end = self.statement_last(end + 2);
                     }
                     return self.code.start(end);
                 }
                 if word == "]" {
+                    let close = self.code.behind(open).saturating_sub(1);
                     return self
                         .code
                         .start(self.code.behind(self.body(close)).saturating_sub(1));
                 }
             }
-            current = open;
         }
         self.code.start(current)
     }
@@ -1129,13 +1147,13 @@ impl<'t> Names<'t> {
     fn is_pattern(&self, open: usize) -> bool {
         let tests = |word: &str| matches!(word, "is" | "case" | "and" | "or" | "not" | ":");
         // `Square { Row: var row } => row.Open()` in a `switch`
+        if tests(self.code.before(open, 1))
+            || self.code.is_word(open.saturating_sub(1)) && tests(self.code.before(open, 2))
+        {
+            return true;
+        }
         let last = self.code.behind(open);
-        let arm = self.code.at(last) == "=" && self.code.at(last + 1) == ">"
-            || self.code.at(last) == "when";
-        self.language == FileType::CSharp
-            && (arm && self.code.at(open) == "{"
-                || tests(self.code.before(open, 1))
-                || self.code.is_word(open.saturating_sub(1)) && tests(self.code.before(open, 2)))
+        self.code.at(last) == "=" && self.code.at(last + 1) == ">" || self.code.at(last) == "when"
     }
 
     /// The end of the block or statement at `at`.
@@ -1162,6 +1180,23 @@ impl<'t> Names<'t> {
         }
         at
     }
+}
+
+/// A missing closing bracket can leave the rest of the file here. Every
+/// non-whitespace character costs at least one byte after normalization.
+fn plain_source(text: &str) -> Option<String> {
+    const LIMIT: usize = 160;
+    if text.len() > LIMIT
+        && text
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .nth(LIMIT)
+            .is_some()
+    {
+        return None;
+    }
+    let text = facts::normalize_space(text);
+    (text.len() <= LIMIT && !text.contains(['"', '\'', '{'])).then_some(text)
 }
 
 /// Whether a lambda can follow the word: `return row -> ..`.
@@ -1366,6 +1401,10 @@ mod tests {
     /// Cut, nested and repeated text ends, and no name makes a pass over the whole file.
     #[test]
     fn repeated_text_is_read_once() {
+        let proof = crate::extract::proven::Proof::for_gate_stress();
+        if proof.holds() {
+            return;
+        }
         let started = std::time::Instant::now();
         for part in [
             "row -> ",
@@ -1415,5 +1454,6 @@ mod tests {
             }
         }
         assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+        proof.keep();
     }
 }

@@ -83,7 +83,7 @@ if [[ -z "${CI-}" ]]; then reserve_gate_space 0; fi
 export RAYON_NUM_THREADS=1
 # A walk that never ends in one test must not take the machine down.
 limited() { TMPDIR="${work}/temporary" bash "${REPO_ROOT}/scripts/utils/run-limited.sh" 4096 2400 "$@"; }
-step tests limited cargo test --locked --no-fail-fast
+SILPHSCOPE_REUSE_STRESS="$((1 - complete))" step tests limited cargo test --locked --no-fail-fast
 if [[ -d "${REPO_ROOT}/.cache/corpus-snapshots" ]]; then
   step "corpus samples" limited cargo test --locked --bin silphscope corpus_sample_matches_engine -- --ignored
 else

@@ -23,10 +23,8 @@ if [[ -n "${SILPHSCOPE_BLESS+x}" ]]; then
 fi
 readonly TOOLCHAIN_HOME="${RUSTUP_HOME:-${HOME}/.rustup}"
 readonly PACKAGE_HOME="${CARGO_HOME:-${HOME}/.cargo}"
-# Dependencies come out of the compiler cache where one is installed: after `cargo clean` they cost
-# a copy instead of 1,300 processor seconds. All of them take 100 MB.
+# Keep the compiler cache outside the gate's temporary home.
 if command -v sccache >/dev/null; then
-  export RUSTC_WRAPPER="${RUSTC_WRAPPER:-sccache}" SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-2G}"
   compiler_cache="${HOME}/.cache/sccache"
   [[ ! -d "${HOME}/Library/Caches" ]] || compiler_cache="${HOME}/Library/Caches/Mozilla.sccache"
   export SCCACHE_DIR="${SCCACHE_DIR:-${compiler_cache}}"

@@ -16,6 +16,8 @@ const SOURCES: &[&str] = &[
     "build.rs",
     "Cargo.toml",
     "Cargo.lock",
+    ".cargo/config.toml",
+    "scripts/utils/sccache.sh",
     "rust-toolchain.toml",
 ];
 
@@ -28,6 +30,16 @@ pub(crate) struct Proof(Option<PathBuf>);
 impl Proof {
     pub(crate) fn of_this_test() -> Self {
         Proof(place())
+    }
+
+    /// Only the ordinary local gate reuses a completed stress check. A direct
+    /// request for the test must exercise the full input and its time bound.
+    pub(crate) fn for_gate_stress() -> Self {
+        if std::env::var("SILPHSCOPE_REUSE_STRESS").as_deref() == Ok("1") {
+            Self::of_this_test()
+        } else {
+            Proof(None)
+        }
     }
 
     /// The test passed before on the same sources.
@@ -93,6 +105,8 @@ fn proof_path(root: &Path, program: &Path, test: &str, hash: u64) -> Option<Path
         return None;
     }
     let name = test.replace("::", ".");
+    // Cargo gives different feature sets and compiler profiles different test artifacts.
+    let hash = xxhash_rust::xxh3::xxh3_64_with_seed(program.file_name()?.as_encoded_bytes(), hash);
     Some(folder.join(format!("{name}-{hash:0width$x}", width = HASH_DIGITS)))
 }
 
@@ -197,6 +211,7 @@ mod tests {
         std::fs::remove_dir_all(root.join("target"))?;
         std::fs::remove_dir_all(root.join("other"))?;
         assert!(proof(&local, 1).holds());
+        assert!(!proof(&root.join("target/debug/deps/other-features"), 1).holds());
         assert!(!proof(&other, 1).holds());
         assert!(!proof(&local, 2).holds());
         proof(&local, 2).keep();
