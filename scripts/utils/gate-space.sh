@@ -31,6 +31,7 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import time
 
 def prune_debug_objects(debug):
     deps = debug / "deps"
@@ -99,7 +100,13 @@ for profile in ("debug", "tuning", "x86_64-unknown-linux-gnu/debug"):
             continue
         sessions = []
         for session in unit.glob("s-*-*-*"):
-            if session.is_symlink() or not session.is_dir() or session.name.endswith("-working"):
+            if session.is_symlink() or not session.is_dir():
+                continue
+            if session.name.endswith("-working"):
+                # An interrupted compilation can leave a large partial graph in a
+                # rarely rebuilt unit. Never count it as a reusable generation.
+                if re.fullmatch(r"s-[a-z0-9]{10}-[a-z0-9]{7}-working", session.name):
+                    candidates.append((0, 0, session))
                 continue
             graph = session / "dep-graph.bin"
             if not graph.is_symlink() and graph.is_file():
@@ -135,10 +142,19 @@ for rank, _, session in sorted(candidates):
             continue
         if session.is_symlink() or not session.is_dir():
             continue
+        interrupted = session.name.endswith("-working")
+        if interrupted:
+            partial = session / "dep-graph.part.bin"
+            if partial.is_symlink() or not partial.is_file():
+                continue
+            # Keep recent sessions even when the writer has not taken its lock yet.
+            if max(os.fstat(descriptor).st_mtime, session.stat().st_mtime, partial.stat().st_mtime) > time.time() - 60:
+                continue
         shutil.rmtree(session)
         lock.unlink()
         if rank == 0:
-            print(f"gate: removed previous session {session}", file=sys.stderr)
+            kind = "interrupted" if interrupted else "previous"
+            print(f"gate: removed {kind} session {session}", file=sys.stderr)
         else:
             print(f"gate: reclaiming {unit}", file=sys.stderr)
         if not any(unit.iterdir()):

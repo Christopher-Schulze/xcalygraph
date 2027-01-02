@@ -196,6 +196,25 @@ with tempfile.TemporaryDirectory(prefix="verification-target.", dir=repo / ".cac
         assert other_graph.is_file()
         subprocess.run([*reserve, "0", "finished"], env=second_env, check=True)
         assert not other_graph.parent.exists() and current.is_file()
+        # Reuse the retired session prefix for an interrupted writer. No new Cargo build.
+        prefix = other_graph.parent.name.rsplit("-", 1)[0]
+        draft = current.parent.parent / (prefix + "-working")
+        draft_lock = draft.with_name(prefix + ".lock")
+        draft.mkdir()
+        draft_lock.touch(exist_ok=False)
+        partial = draft / "dep-graph.part.bin"
+        shutil.copyfile(current, partial)
+        finish = [*reserve, "0", "finished"]
+        subprocess.run(finish, env=second_env, check=True)
+        assert partial.is_file() and draft_lock.is_file()
+        for path in (draft_lock, partial, draft):
+            os.utime(path, (1, 1))
+        with draft_lock.open("r+b") as handle:
+            fcntl.lockf(handle, fcntl.LOCK_SH)
+            subprocess.run(finish, env=second_env, check=True)
+            assert partial.is_file() and draft_lock.is_file()
+        subprocess.run(finish, env=second_env, check=True)
+        assert not draft.exists() and not draft_lock.exists() and current.is_file()
         subprocess.run(["df", "-h", "/"], check=True, stdout=subprocess.DEVNULL)
         fresh = subprocess.run(build, cwd=second, env=second_env, capture_output=True, text=True, check=True)
         assert "Compiling checkout-fixture" not in fresh.stderr, fresh.stderr
