@@ -938,6 +938,7 @@ impl<'t> Words<'t> {
     /// The resolver tells overloads apart by them (`crate::resolve::swift_overloads`).
     fn arguments(&self, facts: &mut Facts) {
         let mut lines = String::new();
+        let mut last_unawaited = 0;
         for reference in &facts.refs {
             if reference.kind != RefKind::Call || reference.arity > ARGUMENTS {
                 continue;
@@ -949,9 +950,11 @@ impl<'t> Words<'t> {
             let forms = (reference.arity > 0)
                 .then(|| self.forms(name, usize::from(reference.arity)))
                 .flatten();
-            let forms = match (self.is_awaited(name), forms) {
-                (true, forms) => Some(format!("await,{}", forms.unwrap_or_default())),
-                (false, forms) => forms,
+            let forms = if self.is_awaited(name, last_unawaited) {
+                Some(format!("await,{}", forms.unwrap_or_default()))
+            } else {
+                last_unawaited = name;
+                forms
             };
             if let Some(forms) = forms {
                 lines.push_str(&format!("{}\t{forms}\n", reference.byte));
@@ -968,9 +971,15 @@ impl<'t> Words<'t> {
     }
 
     /// Whether `await` stands in front of the call, or `async let row =`.
-    fn is_awaited(&self, name: usize) -> bool {
+    fn is_awaited(&self, name: usize, last_unawaited: usize) -> bool {
         const LONGEST: usize = 128;
-        for at in (name.saturating_sub(LONGEST)..name).rev() {
+        // A later call's lookback starts no earlier. Its overlap with a negative
+        // search cannot add an await. References can also arrive out of order.
+        let mut start = name.saturating_sub(LONGEST);
+        if last_unawaited <= name {
+            start = start.max(last_unawaited);
+        }
+        for at in (start..name).rev() {
             match self.at(at) {
                 "await" => return true,
                 "{" | "}" | ";" => return false,
@@ -994,13 +1003,22 @@ impl<'t> Words<'t> {
         let mut forms: Vec<String> = Vec::with_capacity(arity);
         if self.at(at) == "(" && self.joined(at - 1) {
             let end = self.behind(at)?;
-            // `Disposables.create(with:)` names a function by its labels.
-            let named: Vec<usize> = (at + 1..end - 1).step_by(2).collect();
-            let label = |&at: &usize| self.is_word(at) && self.at(at + 1) == ":";
-            if !named.is_empty() && self.at(end - 2) == ":" && named.iter().all(label) {
-                let labels = named.iter().map(|&at| self.at(at).trim_matches('`'));
-                let forms: Vec<String> = labels.map(|label| format!("{label}:?")).collect();
-                return Some(forms.join(","));
+            // `Disposables.create(with:)` names a function by its labels. Reject ordinary
+            // calls before walking their contents, which can include deeply nested calls.
+            if self.at(end - 2) == ":" {
+                let labels = (at + 1..end - 1).step_by(2);
+                let label = |at| self.is_word(at) && self.at(at + 1) == ":";
+                if labels.clone().all(label) {
+                    let mut named = String::new();
+                    for at in labels {
+                        if !named.is_empty() {
+                            named.push(',');
+                        }
+                        named.push_str(self.at(at).trim_matches('`'));
+                        named.push_str(":?");
+                    }
+                    return Some(named);
+                }
             }
             let (mut from, mut index) = (at + 1, at + 1);
             while index < end {

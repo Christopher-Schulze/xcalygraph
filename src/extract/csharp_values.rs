@@ -228,16 +228,19 @@ pub(super) fn add(path: &str, source: &str, spans: &Spans, facts: &mut Facts) {
                 found.push(words.binding(&scopes, at + 1, element, false, None));
             }
             "=" if words.at(at + 1) == ">" && words.joined(at) => {
+                let Some((first, parameters)) = words.parameters(at) else {
+                    continue;
+                };
                 let object = open.last().map(|open| open.at);
                 let object = object.filter(|&object| words.at(object) == "{");
                 if let Some(Open {
                     callee: Some(callee),
                     argument,
                     ..
-                }) = words.lambda_call(at, &open)
+                }) = words.lambda_call(first, &open)
                 {
                     let body = words.body(at + 2);
-                    for (index, name) in words.parameters(at).into_iter().enumerate() {
+                    for (index, name) in parameters.enumerate() {
                         let steps = callee.replace('.', ",");
                         let type_name = format!(
                             "{}{steps},{}{argument}x{index}",
@@ -247,9 +250,9 @@ pub(super) fn add(path: &str, source: &str, spans: &Spans, facts: &mut Facts) {
                         let visible = Some(body.clone());
                         found.push(words.binding(&scopes, name, type_name, false, visible));
                     }
-                } else if let Some((callee, member)) = words.given_member(at, &open) {
+                } else if let Some((callee, member)) = words.given_member(first, &open) {
                     let body = words.body(at + 2);
-                    for (index, name) in words.parameters(at).into_iter().enumerate() {
+                    for (index, name) in parameters.enumerate() {
                         let type_name = format!(
                             "{}{callee},{}{member}x{index}",
                             facts::CHAIN_QUALIFIER_PREFIX,
@@ -258,9 +261,9 @@ pub(super) fn add(path: &str, source: &str, spans: &Spans, facts: &mut Facts) {
                         let visible = Some(body.clone());
                         found.push(words.binding(&scopes, name, type_name, false, visible));
                     }
-                } else if let Some(stated) = words.lambda_type(at, object) {
+                } else if let Some(stated) = words.lambda_type(first, object) {
                     let body = words.body(at + 2);
-                    for (index, name) in words.parameters(at).into_iter().enumerate() {
+                    for (index, name) in parameters.enumerate() {
                         let type_name = format!(
                             "{}={stated},{}0x{index}",
                             facts::CHAIN_QUALIFIER_PREFIX,
@@ -1078,12 +1081,8 @@ impl<'t> Words<'t> {
         (self.is_word(start) && !is_keyword(self.at(start))).then_some((start, end))
     }
 
-    /// The call that takes the lambda with its `=>` at `arrow`.
-    fn lambda_call<'o>(&self, arrow: usize, open: &'o [Open]) -> Option<&'o Open> {
-        let first = match self.at(arrow.checked_sub(1)?) {
-            ")" => self.before(arrow - 1)?,
-            _ => arrow - 1,
-        };
+    /// The call that takes the lambda whose parameters start at `first`.
+    fn lambda_call<'o>(&self, first: usize, open: &'o [Open]) -> Option<&'o Open> {
         let before = first.checked_sub(1)?;
         let before = if matches!(self.at(before), "async" | "static") {
             before.checked_sub(1)?
@@ -1096,11 +1095,7 @@ impl<'t> Words<'t> {
     /// What tells the type of a lambda that no call takes: `@options.Loaded` of
     /// `options.Loaded += (row, count) =>`, `Action<Row>` of `Action<Row> run = row =>`.
     /// `object` is the bracket of the initializer around the lambda.
-    fn lambda_type(&self, arrow: usize, object: Option<usize>) -> Option<String> {
-        let first = match self.at(arrow.checked_sub(1)?) {
-            ")" => self.before(arrow - 1)?,
-            _ => arrow - 1,
-        };
+    fn lambda_type(&self, first: usize, object: Option<usize>) -> Option<String> {
         let mut sign = first.checked_sub(1)?;
         if matches!(self.at(sign), "async" | "static") {
             sign = sign.checked_sub(1)?;
@@ -1171,7 +1166,7 @@ impl<'t> Words<'t> {
 
     /// The call in `Add(new() { Done = row => .. })` and the place of the object with the member that
     /// the lambda goes to: `0.Done`.
-    fn given_member(&self, arrow: usize, open: &[Open]) -> Option<(String, String)> {
+    fn given_member(&self, first: usize, open: &[Open]) -> Option<(String, String)> {
         let [.., call, object] = open else {
             return None;
         };
@@ -1184,10 +1179,6 @@ impl<'t> Words<'t> {
         {
             return None;
         }
-        let first = match self.at(arrow.checked_sub(1)?) {
-            ")" => self.before(arrow - 1)?,
-            _ => arrow - 1,
-        };
         let mut sign = first.checked_sub(1)?;
         if matches!(self.at(sign), "async" | "static") {
             sign = sign.checked_sub(1)?;
@@ -1202,23 +1193,18 @@ impl<'t> Words<'t> {
         })
     }
 
-    /// The parameters without a type of the lambda with its `=>` at `arrow`.
-    fn parameters(&self, arrow: usize) -> Vec<usize> {
-        if self.at(arrow - 1) != ")" {
-            return if self.is_word(arrow - 1) && self.at(arrow - 1) != "_" {
-                vec![arrow - 1]
-            } else {
-                Vec::new()
-            };
+    /// The first token and untyped parameter names. Find the opening bracket just once
+    /// across the call, initializer and declared-type paths.
+    fn parameters(&self, arrow: usize) -> Option<(usize, impl Iterator<Item = usize>)> {
+        let last = arrow.checked_sub(1)?;
+        if self.at(last) != ")" {
+            return (self.is_word(last) && self.at(last) != "_")
+                .then(|| (last, (last..arrow).step_by(2)));
         }
-        let Some(open) = self.before(arrow - 1) else {
-            return Vec::new();
-        };
-        let names: Vec<usize> = (open + 1..arrow - 1).step_by(2).collect();
-        let plain = names
-            .iter()
-            .all(|&name| self.is_word(name) && (name + 1 == arrow - 1 || self.at(name + 1) == ","));
-        if plain { names } else { Vec::new() }
+        let open = self.before(last)?;
+        let names = (open + 1..last).step_by(2);
+        let plain = |name| self.is_word(name) && (name + 1 == last || self.at(name + 1) == ",");
+        (open + 1 < last && names.clone().all(plain)).then_some((open, names))
     }
 
     /// The bytes of the lambda body that starts at `start`.
