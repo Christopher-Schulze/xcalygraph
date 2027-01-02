@@ -194,104 +194,122 @@ pub struct Link {
 /// Directed chains of at most [`CHAIN_DEPTH`] edges between `hits`, the ones joining most hits
 /// first, at most `limit`. Every link is an emitted edge; nothing connects by name or rank.
 pub fn chains(index: &Index, filter: &Filter, hits: &[u32], limit: usize) -> Vec<(u32, Vec<Link>)> {
-    let mut found: Vec<(u32, Vec<Link>)> = Vec::new();
-    let inferred = |links: &[Link]| links.iter().filter(|link| !link.exact).count();
+    #[derive(Clone, Copy)]
+    struct Visit {
+        site: u32,
+        exact: bool,
+        parent: usize,
+        guesses: usize,
+    }
+
+    let rank = |node: u32| {
+        hits.iter()
+            .position(|&hit| hit == node)
+            .unwrap_or(hits.len())
+    };
+    let mut found = Vec::new();
+    let mut queue = Vec::new();
+    // Same positions as the queue, kept contiguous for the membership test on every edge.
+    let mut seen = [0; CHAIN_VISITS];
     for &start in hits {
-        let mut visited = 1;
-        let mut seen = vec![start];
-        let mut layer: Vec<(u32, Vec<Link>)> = vec![(start, Vec::new())];
-        for _ in 0..CHAIN_DEPTH {
-            let mut next: Vec<(u32, Vec<Link>)> = Vec::new();
-            for (node, links) in &layer {
-                for edge in index.derived.outgoing(*node) {
+        seen[0] = start;
+        queue.clear();
+        queue.push(Visit {
+            site: 0,
+            exact: true,
+            parent: 0,
+            guesses: 0,
+        });
+        let mut first = 0;
+        for depth in 1..=CHAIN_DEPTH {
+            let next = queue.len();
+            for parent in first..next {
+                let from = queue[parent];
+                for edge in index.derived.outgoing(seen[parent]) {
                     if !CHAIN_KINDS.contains(&edge.kind())
                         || !filter.edge(edge)
                         || !filter.includes(index, edge.node)
                     {
                         continue;
                     }
-                    let extended = || {
-                        let mut extended = links.clone();
-                        extended.push(Link {
-                            node: edge.node,
-                            site: edge.line,
-                            exact: edge.is_exact(),
-                        });
-                        extended
+                    let visit = Visit {
+                        site: edge.line,
+                        exact: edge.is_exact(),
+                        parent,
+                        guesses: from.guesses + usize::from(!edge.is_exact()),
                     };
-                    if seen.contains(&edge.node) {
-                        // As short, but with fewer guesses.
-                        let guesses = inferred(links) + usize::from(!edge.is_exact());
-                        let known = next.iter_mut().find(|(known, _)| *known == edge.node);
-                        if let Some((_, known)) = known
-                            && guesses < inferred(known)
+                    if seen[..queue.len()].contains(&edge.node) {
+                        // Only the unfinished layer can still gain a route of equal length.
+                        if let Some(at) =
+                            seen[next..queue.len()].iter().position(|&n| n == edge.node)
+                            && visit.guesses < queue[next + at].guesses
                         {
-                            *known = extended();
+                            queue[next + at] = visit;
                         }
-                        continue;
+                    } else if queue.len() < CHAIN_VISITS {
+                        seen[queue.len()] = edge.node;
+                        queue.push(visit);
                     }
-                    if visited >= CHAIN_VISITS {
-                        continue;
-                    }
-                    visited += 1;
-                    seen.push(edge.node);
-                    next.push((edge.node, extended()));
                 }
             }
-            found.extend(
-                next.iter()
-                    .filter(|(node, _)| hits.contains(node))
-                    .map(|(_, links)| (start, links.clone())),
-            );
-            layer = next;
+            if next == queue.len() {
+                break;
+            }
+            // Only completed paths between hits need their links and tie breakers.
+            for end in next..queue.len() {
+                if !hits.contains(&seen[end]) {
+                    continue;
+                }
+                let mut links = Vec::with_capacity(depth);
+                let mut order = [(0, 0); CHAIN_DEPTH];
+                let mut joined = 1;
+                let mut at = end;
+                for slot in order[..depth].iter_mut().rev() {
+                    let visit = queue[at];
+                    let node = seen[at];
+                    *slot = (rank(node), node);
+                    joined += usize::from(slot.0 < hits.len());
+                    links.push(Link {
+                        node,
+                        site: visit.site,
+                        exact: visit.exact,
+                    });
+                    at = visit.parent;
+                }
+                links.reverse();
+                let key = (
+                    std::cmp::Reverse(joined),
+                    depth,
+                    queue[end].guesses,
+                    rank(start),
+                    order,
+                );
+                found.push((key, start, links));
+            }
+            first = next;
         }
     }
-    let joined = |chain: &(u32, Vec<Link>)| {
-        1 + chain
-            .1
-            .iter()
-            .filter(|link| hits.contains(&link.node))
-            .count()
-    };
-    let rank = |node: u32| {
-        hits.iter()
-            .position(|&hit| hit == node)
-            .unwrap_or(hits.len())
-    };
-    found.sort_by_key(|chain| {
-        (
-            std::cmp::Reverse(joined(chain)),
-            chain.1.len(),
-            chain.1.iter().filter(|link| !link.exact).count(),
-            rank(chain.0),
-            // The better hit first, declaration order only among equals.
-            chain
-                .1
-                .iter()
-                .map(|link| (rank(link.node), link.node))
-                .collect::<Vec<_>>(),
-        )
-    });
-    let mut chosen: Vec<(u32, Vec<Link>)> = Vec::new();
-    for chain in found {
-        // A chain whose hits another chain already joins adds nothing.
-        let members = |chain: &(u32, Vec<Link>)| -> Vec<u32> {
-            std::iter::once(chain.0)
-                .chain(chain.1.iter().map(|link| link.node))
-                .filter(|node| hits.contains(node))
-                .collect()
-        };
-        let own = members(&chain);
-        if chosen.iter().any(|other| {
-            let shown = members(other);
-            own.iter().all(|node| shown.contains(node))
-        }) {
-            continue;
+
+    // Only the first two useful chains are requested. Preserve discovery order on ties.
+    let mut chosen = Vec::new();
+    while chosen.len() < limit && !found.is_empty() {
+        let mut best = 0;
+        for i in 1..found.len() {
+            if found[i].0 < found[best].0 {
+                best = i;
+            }
         }
-        chosen.push(chain);
-        if chosen.len() == limit {
-            break;
+        let (_, start, links) = found.remove(best);
+        if chosen.len() + 1 < limit {
+            let shown = |node| node == start || links.iter().any(|link| link.node == node);
+            found.retain(|(_, other, path)| {
+                !shown(*other)
+                    || path
+                        .iter()
+                        .any(|link| hits.contains(&link.node) && !shown(link.node))
+            });
         }
+        chosen.push((start, links));
     }
     chosen
 }

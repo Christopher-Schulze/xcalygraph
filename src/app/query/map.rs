@@ -688,39 +688,57 @@ fn interface_names(
             .or_default()
             .extend(files);
     }
-    let mut used: Vec<(usize, u32)> = users
-        .into_iter()
-        .map(|(id, files)| (files.len(), id))
-        .collect();
-    used.sort_by(|a, b| {
-        (b.0.cmp(&a.0))
-            .then(rank_of(b.1).total_cmp(&rank_of(a.1)))
-            .then(a.1.cmp(&b.1))
-    });
-    let mut shown: Vec<String> = Vec::new();
-    let mut show = |id: u32| {
-        let name = name_of(id);
-        if shown.len() < MODULE_NAMES && !shown.iter().any(|other| other == name) {
-            shown.push(name.to_owned());
+    // Only three distinct names are shown. Keep the best member for each name in order,
+    // with an outside use always ahead of a rank-only candidate.
+    let mut top = Vec::with_capacity(MODULE_NAMES);
+    let offer = |top: &mut Vec<(usize, f32, u32)>, count: usize, id: u32| {
+        let rank = rank_of(id);
+        let at = top.partition_point(|&(uses, score, node)| {
+            uses.cmp(&count)
+                .then(score.total_cmp(&rank))
+                .then(id.cmp(&node))
+                .is_gt()
+        });
+        if at == MODULE_NAMES {
+            return;
         }
-        shown.len() < MODULE_NAMES
+        let name = name_of(id);
+        if let Some(old) = top.iter().position(|&(_, _, node)| name_of(node) == name) {
+            if old < at {
+                return;
+            }
+            top.remove(old);
+        } else if top.len() == MODULE_NAMES {
+            top.pop();
+        }
+        top.insert(at, (count, rank, id));
     };
-    if used.iter().all(|&(_, id)| show(id)) {
-        let mut others: Vec<u32> = members.to_vec();
-        others.sort_by(|&a, &b| rank_of(b).total_cmp(&rank_of(a)).then(a.cmp(&b)));
-        let plain = |id: &u32| {
-            let kind = symbol_of(*id).map(|symbol| symbol.kind());
-            // An unused macro is the include guard of a header.
-            kind.is_some_and(|kind| {
-                kind.is_type() || (kind.is_callable() && kind != SymKind::Macro)
-            }) && owner(*id).is_none()
-        };
-        let (first, rest): (Vec<u32>, Vec<u32>) = others.into_iter().partition(plain);
-        // A module of values alone still shows them.
-        let rest = if first.is_empty() { rest } else { Vec::new() };
-        let _full = first.into_iter().chain(rest).all(show);
+    for (id, files) in users {
+        offer(&mut top, files.len(), id);
     }
-    shown
+    if top.len() < MODULE_NAMES {
+        let mut has_plain = false;
+        for &id in members {
+            let kind = symbol_of(id).map(|symbol| symbol.kind());
+            // An unused macro is the include guard of a header.
+            if kind.is_some_and(|kind| {
+                kind.is_type() || (kind.is_callable() && kind != SymKind::Macro)
+            }) && owner(id).is_none()
+            {
+                has_plain = true;
+                offer(&mut top, 0, id);
+            }
+        }
+        // A module of values alone still shows them.
+        if !has_plain {
+            for &id in members {
+                offer(&mut top, 0, id);
+            }
+        }
+    }
+    top.into_iter()
+        .map(|(_, _, id)| name_of(id).to_owned())
+        .collect()
 }
 
 /// Symbols and files a start runs or uses, counted up to a limit: what a program is about.
