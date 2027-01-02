@@ -831,7 +831,7 @@ mod support {
     pub fn mutations_agree(
         fixtures: &[(&str, &str)],
         inserts: &[u8],
-        check: impl Fn(&str, &[u8]) -> Result<bool, String>,
+        check: fn(&str, &[u8]) -> Result<bool, String>,
     ) -> Result<(), String> {
         let proof = Proof::of_this_test();
         if proof.holds() {
@@ -841,8 +841,8 @@ mod support {
         let (mut checked, mut identical) = (0, 0);
         let mut failures: Vec<String> = Vec::new();
         for (path, source) in fixtures {
-            for (text, changed) in sections(path, source, &check) {
-                let found = section_agrees(path, text, changed, inserts, &check);
+            for (text, changed) in sections(path, source, check) {
+                let found = section_agrees(path, text, changed, inserts, check);
                 checked += found.checked;
                 identical += found.identical;
                 failures.extend(found.failures);
@@ -869,7 +869,7 @@ mod support {
     fn sections<'s>(
         path: &str,
         source: &'s str,
-        check: impl Fn(&str, &[u8]) -> Result<bool, String>,
+        check: fn(&str, &[u8]) -> Result<bool, String>,
     ) -> Vec<(&'s str, usize)> {
         let whole = |text: &str| check(path, text.as_bytes()) == Ok(true);
         let mut starts = vec![0];
@@ -904,7 +904,7 @@ mod support {
         source: &str,
         changed: usize,
         inserts: &[u8],
-        check: impl Fn(&str, &[u8]) -> Result<bool, String>,
+        check: fn(&str, &[u8]) -> Result<bool, String>,
     ) -> Found {
         let class = |byte: u8| match byte {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' => b'a',
